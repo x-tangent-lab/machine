@@ -1,0 +1,30 @@
+[package]
+name = "machine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Describe state machines, combine them, check them, explore every path they can take, and run them."
+
+[features]
+default = ["command"]
+# The `machine` command, which does what its chain of files and operations
+# describes.
+command = ["dep:cli-support"]
+
+[[bin]]
+name = "machine"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "readme"
+required-features = ["command"]
+
+[dependencies]
+cli-support = { path = "../cli-support", optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+test-support = { path = "../test-support" }
