@@ -3,6 +3,7 @@
 mod check;
 mod combine;
 mod explore;
+mod graph;
 mod run;
 
 use std::collections::BTreeMap;
@@ -128,7 +129,7 @@ pub const TIMEOUT: &str = "timeout";
 
 /// A machine with its calls copied in where they are made, the work of its
 /// routes made into states of their own, and its shared routes given to each
-/// state. It is what is checked, explored and run.
+/// state. It is what is checked, explored, drawn and run.
 ///
 /// A state of a called machine, or of a machine that runs in parallel, is
 /// named by its place: the state that calls it, the last part of the
@@ -137,6 +138,8 @@ pub const TIMEOUT: &str = "timeout";
 /// in `build/ok`. Names are so unique across branches too.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Flat {
+    /// The name of the machine that it is made from.
+    machine: String,
     start: String,
     states: BTreeMap<String, Step>,
 }
@@ -150,6 +153,17 @@ pub struct Step {
     pub on: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visits: Option<u32>,
+    /// The calls that copied the state in, the outermost first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub within: Vec<Call>,
+}
+
+/// A call that copied a machine in: the state that makes it, by its name in
+/// the flat machine, and the machine that it copied.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Call {
+    pub state: String,
+    pub machine: String,
 }
 
 /// What a state of a flat machine does.

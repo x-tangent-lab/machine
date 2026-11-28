@@ -1,6 +1,6 @@
 //! The `machine` command: combines the machines that its chain of files and
 //! operations describes into one flat machine, and checks it, explores it,
-//! prints it or runs it, with a shell command as the work of each state and
+//! prints it, draws it or runs it, with a shell command as the work of each state and
 //! the answers to its waits read on its input.
 
 use std::collections::{HashMap, VecDeque};
@@ -19,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
-    let verbs = ["check", "explore", "flatten", "run"];
+    let verbs = ["check", "explore", "flatten", "graph", "run"];
     let chain = cli_support::chain("machine", &verbs, env::args_os().skip(1));
     let status = chain.map_err(Into::into).and_then(|(verb, chain)| {
         let description: Description = cli_support::described(&chain)?;
@@ -66,6 +66,10 @@ fn act(verb: &str, flat: &Flat) -> Result<u8, Box<dyn Error>> {
             if found.cut_short {
                 print(&json!("cut-short"))?;
             }
+            Ok(0)
+        }
+        "graph" => {
+            print!("{}", flat.graph());
             Ok(0)
         }
         "flatten" => {

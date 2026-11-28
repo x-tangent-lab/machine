@@ -4,14 +4,15 @@
 //!
 //! It goes in two passes. The first copies each state under the name of its
 //! place, and makes each state that only passes the run on, a call or the
-//! end of a called machine, a jump to where the run goes. The second follows
-//! the jumps, so that only work, waits, parallel states and ends are left.
+//! end of a called machine, a jump to where the run goes, and each state
+//! keeps the calls that copied it in. The second follows the jumps, so that
+//! only work, waits, parallel states and ends are left.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step};
+use crate::{Call, Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step};
 
 /// A state of the first pass.
 enum Copied {
@@ -59,7 +60,7 @@ impl Description {
         calling: &mut Vec<String>,
     ) -> Result<Flat, Vec<String>> {
         let mut copies = Copies::default();
-        let start = self.copy(name, prefix, None, calling, &mut copies);
+        let start = self.copy(name, prefix, None, &[], calling, &mut copies);
         let Copies {
             states,
             caps,
@@ -97,6 +98,7 @@ impl Description {
                 does: step.does.clone(),
                 on: on.collect(),
                 visits: step.visits,
+                within: step.within.clone(),
             };
             flat.insert(name.clone(), step);
         }
@@ -116,6 +118,7 @@ impl Description {
         }
         match (start, wrong.is_empty()) {
             (Some(start), true) => Ok(Flat {
+                machine: name.to_owned(),
                 start,
                 states: flat,
             }),
@@ -125,12 +128,14 @@ impl Description {
 
     /// Copies the machine of this name under a prefix, and returns the name
     /// that its start state has there. `exits` are where its ends lead, for
-    /// a called machine, by their outcome.
+    /// a called machine, by their outcome, and `within` the calls that copy
+    /// it in.
     fn copy(
         &self,
         name: &str,
         prefix: &str,
         exits: Option<&BTreeMap<String, String>>,
+        within: &[Call],
         calling: &mut Vec<String>,
         copies: &mut Copies,
     ) -> Option<String> {
@@ -150,6 +155,7 @@ impl Description {
             name,
             machine,
             prefix,
+            within,
         };
         for (state, written) in &machine.states {
             let copied = self.copy_state(&place, state, written, exits, calling, copies);
@@ -181,6 +187,7 @@ impl Description {
             name,
             machine,
             prefix,
+            within,
         } = place;
         let here = format!("{prefix}{state}");
         // Its own routes, then those of its machine that it does not have.
@@ -216,6 +223,7 @@ impl Description {
                 does,
                 on: routes.clone(),
                 visits: written.visits,
+                within: within.to_vec(),
             }))
         };
         if let Some(work) = &written.work {
@@ -230,6 +238,7 @@ impl Description {
                     does: Does::End(outcome.clone()),
                     on: BTreeMap::new(),
                     visits: None,
+                    within: within.to_vec(),
                 };
                 return Some(Copied::Step(end));
             };
@@ -263,8 +272,20 @@ impl Description {
         for called in names.iter().rev() {
             let mut exits = routes.clone();
             exits.insert("ok".to_owned(), ok);
+            let mut inner = within.to_vec();
+            inner.push(Call {
+                state: here.clone(),
+                machine: called.to_string(),
+            });
             // A call that cannot be copied has said why.
-            ok = self.copy(called, &under(&here, called), Some(&exits), calling, copies)?;
+            ok = self.copy(
+                called,
+                &under(&here, called),
+                Some(&exits),
+                &inner,
+                calling,
+                copies,
+            )?;
         }
         if let Some(cap) = written.visits {
             let exhausted = routes.get(EXHAUSTED).cloned();
@@ -348,16 +369,18 @@ impl Description {
 
 /// The prefix of the states of a machine that a state calls or runs: the
 /// state, then the last part of the machine's name.
-fn under(here: &str, called: &str) -> String {
+pub(crate) fn under(here: &str, called: &str) -> String {
     let leaf = called.rsplit('/').next().unwrap_or(called);
     format!("{here}/{leaf}/")
 }
 
-/// The machine that a state is copied from, and the prefix of its copies.
+/// The machine that a state is copied from, the prefix of its copies, and
+/// the calls that copy it in.
 struct Place<'a> {
     name: &'a str,
     machine: &'a Machine,
     prefix: &'a str,
+    within: &'a [Call],
 }
 
 impl Place<'_> {
@@ -376,6 +399,7 @@ impl Place<'_> {
             name,
             machine,
             prefix,
+            ..
         } = self;
         if !machine.states.contains_key(&route.to) {
             let to = &route.to;
@@ -411,6 +435,7 @@ impl Place<'_> {
             does: Does::Work(work.clone()),
             on,
             visits: None,
+            within: self.within.to_vec(),
         }
     }
 }

@@ -507,3 +507,99 @@ fn a_wait_ends_with_what_comes_from_outside() {
             .is_empty()
     );
 }
+
+/// The graph draws each state inside the boxes of the calls that copied it
+/// in, a call inside a call too, and a parallel state as a box that holds a
+/// box for each of its machines, with their own calls inside.
+#[test]
+fn a_graph_draws_each_state_in_the_boxes_of_its_calls() {
+    let call = |called: &str, ok: &str| State {
+        call: Some(called.to_owned()),
+        on: on(&[("ok", ok)]),
+        ..State::default()
+    };
+    let side = State {
+        parallel: Some(vec!["side/*".into()]),
+        on: on(&[("ok", "end")]),
+        ..State::default()
+    };
+    let flat = description(vec![
+        (
+            "main",
+            machine(vec![
+                ("a", call("outer", "b")),
+                ("b", side),
+                ("end", end("ok")),
+            ]),
+        ),
+        (
+            "outer",
+            machine(vec![
+                ("x", call("inner", "y")),
+                ("y", work("y", &[("ok", "done")])),
+                ("done", end("ok")),
+            ]),
+        ),
+        (
+            "inner",
+            machine(vec![
+                ("z", work("z", &[("ok", "done")])),
+                ("done", end("ok")),
+            ]),
+        ),
+        (
+            "side/one",
+            machine(vec![("w", call("inner", "done")), ("done", end("ok"))]),
+        ),
+        (
+            "side/two",
+            machine(vec![
+                ("v", work("v", &[("ok", "done")])),
+                ("done", end("ok")),
+            ]),
+        ),
+    ])
+    .flatten()
+    .unwrap();
+    // The labels of the boxes around each state, read from the nesting of
+    // the text, below the graph itself; a state's tooltip starts with its
+    // full name.
+    let mut boxes: Vec<String> = Vec::new();
+    let mut around = BTreeMap::new();
+    for line in flat.graph().lines() {
+        if line == "digraph {" || line.starts_with("subgraph cluster_") {
+            boxes.push(String::new());
+        } else if line == "}" {
+            boxes.pop();
+        } else if let Some(label) = line.strip_prefix("label=\"") {
+            *boxes.last_mut().unwrap() = label.split('"').next().unwrap().to_owned();
+        } else if let Some((_, tooltip)) = line.split_once("tooltip=\"") {
+            let name = tooltip.split(['\\', '"']).next().unwrap();
+            assert!(
+                around
+                    .insert(name.to_owned(), boxes[1..].to_vec())
+                    .is_none()
+            );
+        }
+    }
+    let expected: BTreeMap<String, Vec<String>> = [
+        ("a/outer/x/inner/z", &["a: outer", "x: inner"][..]),
+        ("a/outer/y", &["a: outer"]),
+        ("b", &[""]),
+        ("b/one/w/inner/z", &["", "side/one", "w: inner"]),
+        ("b/one/done", &["", "side/one"]),
+        ("b/two/v", &["", "side/two"]),
+        ("b/two/done", &["", "side/two"]),
+        ("end", &[]),
+    ]
+    .into_iter()
+    .map(|(name, boxes)| {
+        (
+            name.to_owned(),
+            boxes.iter().map(|b| b.to_string()).collect(),
+        )
+    })
+    .collect();
+    assert_eq!(around, expected);
+    assert!(boxes.is_empty(), "every box and the graph are closed");
+}

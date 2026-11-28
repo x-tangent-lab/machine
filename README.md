@@ -29,6 +29,7 @@ Describe state machines, combine them, check them, explore every path they can t
 
   Every run of a machine that passes ends, whatever the outcomes of its work.
 - Explore the flat machine without doing any work: take each outcome that each state routes in turn, within the caps, and tell for each outcome that the machine can end with how many paths lead to it, the shortest and the longest. Tell also the states that no path reaches and the routes that no path takes. Machines side by side are one move, with each outcome that they can be joined with, and are explored on their own.
+- Draw the flat machine as a graph in DOT, the language of Graphviz, which its viewers draw: each state with what it does and its cap, each route with its outcome, and a box for the states of each call and for each machine side by side.
 - Run the flat machine:
   - step by step: from a position, what it waits for, and the next position once one of them has ended with an outcome, which changes nothing;
   - or a whole run, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine.
@@ -65,6 +66,7 @@ A description is a chain of TOML files and operations, which the `cli-support` c
 machine check flow.toml
 machine explore flow.toml
 machine flatten flow.toml
+machine graph flow.toml
 machine run flow.toml start=other
 ```
 
@@ -73,6 +75,7 @@ Each combines the description first, and says what cannot be combined.
 - `check` says what is wrong with the flat machine, one thing on each line of the standard error.
 - `explore` prints a line of JSON for each outcome that the machine can end with: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and its outcome, as `build:ok`, and the end state is last. Then come the states that no path reaches, the routes that no path takes, and `"cut-short"` when there were too many paths to see them all.
 - `flatten` prints the flat machine as JSON.
+- `graph` prints the flat machine as a graph in DOT. A state's full name, and its work or what it waits for, show when the pointer is on it.
 - `run` runs the machine, once it passes every check, with each work as a shell command. A state whose command can end with an outcome that it does not route is refused too: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
   - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the outcome. An answer can come before its state waits. Once the input has ended, a wait ends with `timeout`.
@@ -145,6 +148,40 @@ $ machine check flow.toml
 $ machine explore flow.toml
 {"end":"fail","paths":30,"shortest":["write:fail","given-up"],"longest":["write:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:fail","given-up"]}
 {"end":"ok","paths":7,"shortest":["write:ok","verify/empty/look:ok","verify/todo/look:ok","verify/ok:ok","done"],"longest":["write:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:ok","verify/ok:ok","done"]}
+```
+
+Its graph, which a viewer of DOT draws, holds each check in a box of the call that copied it in. The cap of the call is on the state that the call starts in:
+
+```console
+$ machine graph flow.toml
+digraph {
+8 [shape=point]
+1 [label="ok" shape=doublecircle tooltip="done"]
+2 [label="fix" shape=box tooltip="fix\ngrep -v TODO note.txt > fixed.txt; mv fixed.txt note.txt"]
+3 [label="fail" shape=doublecircle tooltip="given-up"]
+5 [label="verify/ok" shape=box tooltip="verify/ok\ncp note.txt published.txt"]
+7 [label="write" shape=box tooltip="write\nprintf 'hello\\nTODO: say goodbye\\n' > note.txt"]
+subgraph cluster_9 {
+label="verify: checks/empty" style=rounded
+4 [label="look\nvisits 3" shape=box tooltip="verify/empty/look\ntest -s note.txt"]
+}
+subgraph cluster_10 {
+label="verify: checks/todo" style=rounded
+6 [label="look" shape=box tooltip="verify/todo/look\n! grep -q TODO note.txt"]
+}
+8 -> 7
+2 -> 3 [label="fail"]
+2 -> 4 [label="ok"]
+4 -> 3 [label="exhausted" style=dashed]
+4 -> 2 [label="fail"]
+4 -> 6 [label="ok"]
+5 -> 3 [label="fail"]
+5 -> 1 [label="ok"]
+6 -> 2 [label="fail"]
+6 -> 5 [label="ok"]
+7 -> 3 [label="fail"]
+7 -> 4 [label="ok"]
+}
 ```
 
 Running it does the work. The second check fails once, the fix removes the line it found, and the checks pass the second time:
@@ -230,6 +267,9 @@ fn main() {
     let found = flat.explore();
     assert_eq!(found.ends["ok"].paths, 7);
     assert_eq!(found.ends["fail"].paths, 30);
+
+    // Its graph in DOT, with each check in a box.
+    assert!(flat.graph().contains("label=\"verify: checks/todo\""));
 
     // A whole run, with the work done here. It has no wait.
     let done = Mutex::new(Vec::new());
