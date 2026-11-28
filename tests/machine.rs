@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use machine::{At, Description, Does, Flat, Machine, Route, State, Stopped, Values, Wait};
+use machine::{
+    At, Description, Does, Flat, Machine, Position, Ran, Route, State, Stopped, Values, Wait,
+};
 use serde_json::json;
 
 /// A route to a state.
@@ -472,13 +474,14 @@ fn parallel_branches_run_together_and_join_on_the_first_other_outcome() {
     // A run does the work of both branches at the same time.
     let started = Mutex::new(Vec::new());
     let ended = flat.run(
+        flat.start().unwrap(),
         |state, _| {
             started.lock().unwrap().push(state.to_owned());
             "ok".to_owned()
         },
         |_, _| unreachable!("nothing waits"),
     );
-    assert_eq!(ended.unwrap(), "fail");
+    assert_eq!(ended.unwrap(), Ran::Ended("fail".into()));
     let mut started = started.into_inner().unwrap();
     started.sort();
     assert_eq!(started, ["both/build/do", "both/lint/do"]);
@@ -539,10 +542,16 @@ fn a_wait_ends_with_what_comes_from_outside() {
     let approved = flat.next(&position, "approve", "approved").unwrap();
     assert_eq!(flat.at(&approved), At::End("ok"));
     let ended = flat.run(
+        flat.start().unwrap(),
         |_, _| unreachable!("no work"),
-        |state, _| format!("{}d", if state == "approve" { "denie" } else { "" }),
+        |state, _| {
+            Some(format!(
+                "{}d",
+                if state == "approve" { "denie" } else { "" }
+            ))
+        },
     );
-    assert_eq!(ended.unwrap(), "fail");
+    assert_eq!(ended.unwrap(), Ran::Ended("fail".into()));
 
     let unrouted = approve(hour, &[("approved", "done"), ("denied", "stopped")]);
     assert_eq!(
@@ -670,7 +679,11 @@ fn an_open_state_is_checked_and_explored_and_not_run() {
     assert!(flat.check().is_empty(), "{:?}", flat.check());
     let ends: Vec<String> = flat.explore().ends.into_keys().collect();
     assert_eq!(ends, ["fail", "ok"]);
-    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    let ran = flat.run(
+        flat.start().unwrap(),
+        |_, _| unreachable!(),
+        |_, _| unreachable!(),
+    );
     assert_eq!(ran, Err(Stopped::Open("fill".into())));
 
     let side = State {
@@ -683,7 +696,11 @@ fn an_open_state_is_checked_and_explored_and_not_run() {
         .flatten()
         .unwrap();
     assert!(flat.check().is_empty(), "{:?}", flat.check());
-    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    let ran = flat.run(
+        flat.start().unwrap(),
+        |_, _| unreachable!(),
+        |_, _| unreachable!(),
+    );
     assert_eq!(ran, Err(Stopped::Open("side/main/fill".into())));
 }
 
@@ -902,7 +919,11 @@ fn values_fill_the_text_of_work_and_waits() {
     };
     assert_eq!(work["command"], "gh pr ready {{PR}} the state");
     assert!(flat.check().is_empty(), "{:?}", flat.check());
-    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    let ran = flat.run(
+        flat.start().unwrap(),
+        |_, _| unreachable!(),
+        |_, _| unreachable!(),
+    );
     let missing = Stopped::Missing {
         state: "ask".into(),
         value: "PR".into(),
@@ -965,4 +986,68 @@ fn items_run_the_machines_of_a_state_once_for_each() {
         flatten(json!({"work": "x", "each": each, "on": on})).unwrap_err(),
         ["the state `go` has items, and runs no machine"]
     );
+}
+
+/// A run stops once nothing is left to do but waits that have no answer
+/// yet, after the work beside them, and gives its position. The machine and
+/// the position are written and read as data, and a run goes on from them.
+#[test]
+fn a_run_stops_at_waits_without_an_answer_and_goes_on_later() {
+    let approve = State {
+        wait: Some(Wait::default()),
+        on: on(&[("yes", "done"), ("no", "done")]),
+        ..State::default()
+    };
+    let asking = machine(vec![("ask", approve), ("done", end("ok"))]);
+    let both = State {
+        parallel: Some(vec!["asking".into(), "building".into()]),
+        on: on(&[("ok", "published"), ("fail", "stopped")]),
+        ..State::default()
+    };
+    let main = machine(vec![
+        ("both", both),
+        ("published", end("ok")),
+        ("stopped", end("fail")),
+    ]);
+    let building = machine(vec![
+        ("build", work("build", &[("ok", "done")])),
+        ("done", end("ok")),
+    ]);
+    let flat = description(vec![
+        ("main", main),
+        ("asking", asking),
+        ("building", building),
+    ])
+    .flatten()
+    .unwrap();
+    let built = Mutex::new(false);
+    let ran = flat.run(
+        flat.start().unwrap(),
+        |_, _| {
+            *built.lock().unwrap() = true;
+            "ok".to_owned()
+        },
+        |_, _| None,
+    );
+    let Ok(Ran::Waiting(position)) = ran else {
+        panic!("it waits: {ran:?}")
+    };
+    assert!(
+        *built.lock().unwrap(),
+        "the work beside the wait is done first"
+    );
+    let At::Pending(tasks) = flat.at(&position) else {
+        panic!("a wait is left")
+    };
+    let left: Vec<&str> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(left, ["both/asking/ask"]);
+
+    let kept = serde_json::to_string(&(&flat, &position)).unwrap();
+    let (flat, position): (Flat, Position) = serde_json::from_str(&kept).unwrap();
+    let ran = flat.run(
+        position,
+        |_, _| unreachable!("the work is done"),
+        |state, _| (state == "both/asking/ask").then(|| "yes".to_owned()),
+    );
+    assert_eq!(ran.unwrap(), Ran::Ended("ok".into()));
 }

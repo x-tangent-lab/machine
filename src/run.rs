@@ -1,43 +1,65 @@
-//! Running a flat machine to its end: its work and its waits are done by the
-//! caller, at the same time in the branches of a parallel state. And work as
-//! a shell command, whose exit status is its outcome.
+//! Running a flat machine from a position: its work and its waits are done
+//! by the caller, at the same time in the branches of a parallel state, to
+//! the end of the machine, or until nothing is left but waits that have no
+//! answer yet. And work as a shell command, whose exit status is its
+//! outcome, and the answer to a wait from a shell command.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::{fmt, io};
+use std::time::Duration;
 
+use humantime_serde::re::humantime;
 use serde_json::Value;
 
-use crate::{At, Does, Flat, Refused, Wait, routed};
+use crate::{At, Does, Flat, Position, Refused, TIMEOUT, Wait, routed, text};
+
+/// How a whole run stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ran {
+    /// The machine ended, with this outcome.
+    Ended(String),
+    /// Nothing is left to do but waits that have no answer yet, at this
+    /// position, from which a run can go on later.
+    Waiting(Position),
+}
 
 impl Flat {
-    /// Runs the machine to its end, and returns the outcome it ends with.
-    /// `work` does the work of a state, and `wait` waits for the outcome of
-    /// a state that waits, each with the name of the state, and each gives
-    /// the outcome it ended with. The branches of a parallel state have
-    /// theirs done at the same time, each on a thread of its own. A machine
-    /// with an open state, or a state that misses a value, is refused
-    /// before anything runs.
+    /// Runs the machine from a position, such as its start, and tells how
+    /// it stopped. `work` does the work of a state, and gives the outcome
+    /// it ended with. `wait` waits for the outcome of a state that waits,
+    /// or gives none when it has no answer yet: the run then goes on with
+    /// what else there is to do, and stops once only such waits are left.
+    /// Each is given the name of the state. The branches of a parallel
+    /// state have theirs done at the same time, each on a thread of its
+    /// own. A machine with an open state, or a state that misses a value,
+    /// is refused before anything runs.
     pub fn run(
         &self,
+        from: Position,
         work: impl Fn(&str, &Value) -> String + Sync,
-        wait: impl Fn(&str, &Wait) -> String + Sync,
-    ) -> Result<String, Stopped> {
+        wait: impl Fn(&str, &Wait) -> Option<String> + Sync,
+    ) -> Result<Ran, Stopped> {
         if let Some(stopped) = self.unrunnable() {
             return Err(stopped);
         }
         thread::scope(|scope| {
             let (done, results) = mpsc::channel();
-            let mut position = self.start()?;
+            let mut position = from;
+            // The states whose task was started and has not ended with an
+            // outcome, and how many of those tasks still run.
             let mut started = BTreeSet::new();
+            let mut running = 0;
             loop {
                 let tasks = match self.at(&position) {
-                    At::End(outcome) => return Ok(outcome.to_owned()),
+                    At::End(outcome) => return Ok(Ran::Ended(outcome.to_owned())),
                     At::Pending(tasks) => tasks,
                 };
                 for task in tasks.into_iter().filter(|task| started.insert(task.state)) {
+                    running += 1;
                     let told = Told {
                         state: task.state.to_owned(),
                         done: Some(done.clone()),
@@ -45,7 +67,7 @@ impl Flat {
                     let (work, wait) = (&work, &wait);
                     scope.spawn(move || {
                         let outcome = match task.does {
-                            Does::Work(what) => work(task.state, what),
+                            Does::Work(what) => Some(work(task.state, what)),
                             Does::Wait(what) => wait(task.state, what),
                             Does::Parallel(_) | Does::End(_) | Does::Open {} | Does::Call {} => {
                                 unreachable!("a task works or waits")
@@ -54,9 +76,15 @@ impl Flat {
                         told.tell(outcome);
                     });
                 }
-                let (state, outcome) = results.recv().expect("each task tells how it ended");
-                let Some(outcome) = outcome else {
-                    panic!("the work of the state `{state}` panicked");
+                if running == 0 {
+                    return Ok(Ran::Waiting(position));
+                }
+                let (state, ending) = results.recv().expect("each task tells how it ended");
+                running -= 1;
+                let outcome = match ending {
+                    Ending::Outcome(outcome) => outcome,
+                    Ending::Unanswered => continue,
+                    Ending::Panicked => panic!("the task of the state `{state}` panicked"),
                 };
                 started.remove(state.as_str());
                 position = self.next(&position, &state, &outcome)?;
@@ -79,6 +107,25 @@ impl Flat {
                 _ => None,
             }
         })
+    }
+
+    /// What keeps the waits of the machine from being answered by
+    /// [`answer`], with the names involved: a wait that does not route
+    /// `fail`, which a command that fails ends with.
+    pub fn answer_check(&self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (name, step) in &self.states {
+            match &step.does {
+                Does::Wait(_) if routed(&step.on, "fail").is_none() => wrong.push(format!(
+                    "the state `{name}` has no route for `fail`, which its answer may end with"
+                )),
+                Does::Parallel(branches) => {
+                    wrong.extend(branches.iter().flat_map(Flat::answer_check))
+                }
+                _ => {}
+            }
+        }
+        wrong
     }
 
     /// What keeps the machine from running with [`shell`] as its work, with
@@ -152,16 +199,25 @@ impl fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// How the task of a state ended.
+enum Ending {
+    Outcome(String),
+    /// A wait that has no answer yet.
+    Unanswered,
+    Panicked,
+}
+
 /// Tells how the task of a state ended, or, when it panicked, that it did.
 struct Told {
     state: String,
-    done: Option<Sender<(String, Option<String>)>>,
+    done: Option<Sender<(String, Ending)>>,
 }
 
 impl Told {
-    fn tell(mut self, outcome: String) {
+    fn tell(mut self, outcome: Option<String>) {
         if let Some(done) = self.done.take() {
-            let _ = done.send((self.state.clone(), Some(outcome)));
+            let ending = outcome.map_or(Ending::Unanswered, Ending::Outcome);
+            let _ = done.send((self.state.clone(), ending));
         }
     }
 }
@@ -170,7 +226,7 @@ impl Drop for Told {
     fn drop(&mut self) {
         // It is dropped without having told only when its task panicked.
         if let Some(done) = self.done.take() {
-            let _ = done.send((self.state.clone(), None));
+            let _ = done.send((self.state.clone(), Ending::Panicked));
         }
     }
 }
@@ -218,5 +274,65 @@ pub fn shell(work: &Value) -> String {
             eprintln!("machine: {line}: {error}");
             "fail".to_owned()
         }
+    }
+}
+
+/// Asks a shell command, with `/bin/sh`, for the outcome of a state that
+/// waits, for as long as `limit` allows: the first line that it writes on
+/// its standard output, or none when it writes nothing, having asked for an
+/// answer that comes later. The outcome is `fail` when the command fails or
+/// cannot start, and `timeout` once the limit has passed, when the command
+/// is stopped. The command finds the name of the state in `MACHINE_STATE`,
+/// what the wait is about in `MACHINE_ABOUT`, text as it is and anything
+/// else as JSON, and the limit of the wait in `MACHINE_LIMIT`. It reads
+/// nothing, and what it writes on its standard error goes to the caller's.
+pub fn answer(command: &str, state: &str, wait: &Wait, limit: Option<Duration>) -> Option<String> {
+    let mut asking = Command::new("/bin/sh");
+    asking
+        .args(["-c", command])
+        .env("MACHINE_STATE", state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    if let Some(about) = &wait.about {
+        asking.env("MACHINE_ABOUT", text(about));
+    }
+    if let Some(limit) = wait.limit {
+        asking.env(
+            "MACHINE_LIMIT",
+            humantime::format_duration(limit).to_string(),
+        );
+    }
+    let mut asked = match asking.spawn() {
+        Ok(asked) => asked,
+        Err(error) => {
+            eprintln!("machine: {command}: {error}");
+            return Some("fail".to_owned());
+        }
+    };
+    let mut said = asked
+        .stdout
+        .take()
+        .expect("the standard output of the command");
+    let (heard, hearing) = mpsc::channel();
+    thread::spawn(move || {
+        let mut answer = String::new();
+        let _ = said.read_to_string(&mut answer);
+        let _ = heard.send(answer);
+    });
+    let answer = match limit {
+        Some(limit) => hearing.recv_timeout(limit).ok(),
+        None => hearing.recv().ok(),
+    };
+    let Some(answer) = answer else {
+        let _ = asked.kill();
+        let _ = asked.wait();
+        return Some(TIMEOUT.to_owned());
+    };
+    match asked.wait() {
+        Ok(status) if status.success() => {
+            let line = answer.lines().map(str::trim).find(|line| !line.is_empty());
+            line.map(str::to_owned)
+        }
+        _ => Some("fail".to_owned()),
     }
 }

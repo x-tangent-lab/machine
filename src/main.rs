@@ -1,30 +1,64 @@
 //! The `machine` command: combines the machines that its chain of files and
 //! operations describes into one flat machine, and checks it, explores it,
-//! prints it, draws it or runs it, with a shell command as the work of each state and
-//! the answers to its waits read on its input.
+//! prints it, draws it or runs it, with a shell command as the work of each
+//! state, and the answers to its waits read on its input or given by a
+//! command. A run can save itself to a file where only waits without an
+//! answer are left, and resume from it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::error::Error;
-use std::io::{self, BufRead, Write};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use machine::{Description, Ending, Flat, TIMEOUT};
-use serde::Serialize;
+use machine::{Description, Ending, Flat, Machine, Position, Ran, TIMEOUT, Values};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// The status of a run that saved itself, to resume later: the one that
+/// `sysexits` has for "try again later".
+const SAVED: u8 = 75;
+
+/// What the command reads: the description, under the names that the
+/// library gives its parts, and how a run answers its waits and keeps
+/// itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Described {
+    start: String,
+    machines: BTreeMap<String, Machine>,
+    #[serde(default)]
+    values: Values,
+    /// A command line that answers each wait, in place of the input.
+    answer: Option<String>,
+    /// The file where a run saves itself once nothing is left to do but
+    /// waits without an answer, in place of waiting for one.
+    save: Option<PathBuf>,
+}
+
 fn main() -> ExitCode {
-    let verbs = ["check", "explore", "flatten", "graph", "run"];
+    let verbs = ["check", "explore", "flatten", "graph", "run", "resume"];
     let chain = cli_support::chain("machine", &verbs, env::args_os().skip(1));
     let status = chain.map_err(Into::into).and_then(|(verb, chain)| {
-        let description: Description = cli_support::described(&chain)?;
+        if verb == "resume" {
+            return resume(&chain);
+        }
+        let described: Described = cli_support::described(&chain)?;
+        let description = Description {
+            start: described.start.clone(),
+            machines: described.machines.clone(),
+            values: described.values.clone(),
+        };
         Ok(match description.flatten() {
-            Ok(flat) => act(verb, &flat)?,
+            Ok(flat) => act(verb, &flat, &described)?,
             Err(wrong) => said(&wrong),
         })
     });
@@ -36,7 +70,7 @@ fn main() -> ExitCode {
 
 /// Does what the verb says with a flat machine, and returns the status to
 /// end with.
-fn act(verb: &str, flat: &Flat) -> Result<u8, Box<dyn Error>> {
+fn act(verb: &str, flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
     match verb {
         "check" => Ok(said(&flat.check())),
         "explore" => {
@@ -78,19 +112,146 @@ fn act(verb: &str, flat: &Flat) -> Result<u8, Box<dyn Error>> {
             writeln!(printed)?;
             Ok(0)
         }
-        _ => run(flat),
+        _ => run(flat, described),
     }
 }
 
 /// Runs a machine whose work is shell commands, once it has passed every
-/// check, and prints when each state starts and ends, with its outcome, and
-/// the outcome of the machine. Ends with 0 when that is `ok`.
-fn run(flat: &Flat) -> Result<u8, Box<dyn Error>> {
+/// check, from its start. A run that saves itself starts a file of its own,
+/// which may not be there yet.
+fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
     let mut wrong = flat.check();
     wrong.extend(flat.shell_check());
+    if described.answer.is_some() {
+        wrong.extend(flat.answer_check());
+    }
     if !wrong.is_empty() {
         return Ok(said(&wrong));
     }
+    let kept = match &described.save {
+        Some(path) => {
+            let kept = Kept::lock(path)?;
+            if path.exists() {
+                let path = path.display();
+                return Err(format!("{path} holds a run already: resume it, or remove it").into());
+            }
+            Some(kept)
+        }
+        None => None,
+    };
+    let start = flat.start()?;
+    let answer = described.answer.as_deref();
+    go(flat, start, answer, kept, BTreeMap::new())
+}
+
+/// Goes on with the run that a file keeps, from where it stopped, and
+/// keeps it there again. A run that has ended says so again.
+fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
+    let [path] = chain else {
+        return Err("resume takes the file that a run saved, alone".into());
+    };
+    let path = Path::new(path);
+    let kept = Kept::lock(path)?;
+    let read = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let saved: Saved =
+        serde_json::from_slice(&read).map_err(|error| format!("{}: {error}", path.display()))?;
+    match saved.run {
+        Progress::Ended(ended) => {
+            print(&json!({ "ended": ended }))?;
+            Ok(status(&ended))
+        }
+        Progress::Waiting { position, waits } => {
+            let answer = saved.answer.as_deref();
+            go(&saved.machine, position, answer, Some(kept), waits)
+        }
+    }
+}
+
+/// A run that a file keeps.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    /// The machine that the run started with.
+    machine: Flat,
+    /// The command line that answers its waits.
+    answer: Option<String>,
+    run: Progress,
+}
+
+/// How far a run that a file keeps has gone.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Progress {
+    /// It waits at this position, and since when each of its waits does.
+    Waiting {
+        position: Position,
+        waits: BTreeMap<String, Since>,
+    },
+    /// It ended, with this outcome.
+    Ended(String),
+}
+
+/// Since when a state waits, and until when it may, if it has a limit.
+#[derive(Clone, Serialize, Deserialize)]
+struct Since {
+    #[serde(with = "humantime_serde")]
+    since: SystemTime,
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    until: Option<SystemTime>,
+}
+
+/// The file of a run, locked for as long as this lives, so that two runs
+/// never go on with it at once: the lock is a file of its own, next to it,
+/// so that the run's file can be replaced in one step.
+struct Kept {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Kept {
+    /// Locks the file of a run, waiting for another run that holds it.
+    fn lock(path: &Path) -> Result<Kept, Box<dyn Error>> {
+        let mut named = path.as_os_str().to_owned();
+        named.push(".lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&named);
+        let lock = lock.map_err(|error| format!("{}: {error}", Path::new(&named).display()))?;
+        lock.lock()?;
+        Ok(Kept {
+            path: path.to_owned(),
+            _lock: lock,
+        })
+    }
+
+    /// Writes the run in its file, in one step.
+    fn keep(&self, saved: &Saved) -> Result<(), Box<dyn Error>> {
+        let mut new = self.path.as_os_str().to_owned();
+        new.push(".new");
+        fs::write(&new, serde_json::to_vec_pretty(saved)?)?;
+        fs::rename(&new, &self.path)?;
+        Ok(())
+    }
+}
+
+/// Runs a machine whose work is shell commands from a position, and prints
+/// when each state starts and ends, with its outcome, and the outcome of
+/// the machine. Ends with 0 when that is `ok`. A run that a file keeps
+/// waits for no answer that is not there: once only such waits are left,
+/// it saves itself, and ends with 75. `waits` are the states that waited
+/// already, and since when.
+fn go(
+    flat: &Flat,
+    from: Position,
+    answer: Option<&str>,
+    kept: Option<Kept>,
+    waits: BTreeMap<String, Since>,
+) -> Result<u8, Box<dyn Error>> {
     /// A state that has ended, with its outcome.
     #[derive(Serialize)]
     struct Done<'a> {
@@ -104,10 +265,13 @@ fn run(flat: &Flat) -> Result<u8, Box<dyn Error>> {
         #[serde(skip_serializing_if = "Option::is_none")]
         about: Option<&'a Value>,
     }
-    let answers = Answers::listen();
+    let saving = kept.is_some();
+    let answers = Answers::listen(saving);
+    let waits = Mutex::new(waits);
     // A reader that has left misses what it would have read: the run goes
     // on, as the work it started does.
     let ran = flat.run(
+        from,
         |state, work| {
             let _ = print(&json!({ "start": state }));
             let outcome = machine::shell(work);
@@ -122,22 +286,66 @@ fn run(flat: &Flat) -> Result<u8, Box<dyn Error>> {
                 wait: state,
                 about: wait.about.as_ref(),
             });
-            let outcome = answers.wait(state, wait.limit);
-            let _ = print(&Done {
-                state,
-                outcome: &outcome,
-            });
+            let since = locked(&waits)
+                .entry(state.to_owned())
+                .or_insert_with(|| {
+                    let since = SystemTime::now();
+                    let until = wait.limit.map(|limit| since + limit);
+                    Since { since, until }
+                })
+                .clone();
+            // How long the wait may go on, from now.
+            let left = || {
+                let until = since.until?;
+                Some(until.duration_since(SystemTime::now()).unwrap_or_default())
+            };
+            let outcome = answers
+                .early(state)
+                .or_else(|| (left() == Some(Duration::ZERO)).then(|| TIMEOUT.to_owned()))
+                .or_else(|| {
+                    answer.and_then(|command| machine::answer(command, state, wait, left()))
+                })
+                .or_else(|| (!saving).then(|| answers.wait(state, left())));
+            if let Some(outcome) = &outcome {
+                locked(&waits).remove(state);
+                let _ = print(&Done { state, outcome });
+            }
             outcome
         },
     );
-    // An open state, or an answer that no route takes, is said as what is
-    // wrong.
-    let ended = match ran {
-        Ok(ended) => ended,
+    // An open state, a state that misses a value, or an answer that no
+    // route takes, is said as what is wrong.
+    let ran = match ran {
+        Ok(ran) => ran,
         Err(stopped) => return Ok(said(&[stopped.to_string()])),
     };
-    print(&json!({ "ended": ended }))?;
-    Ok(if ended == "ok" { 0 } else { 1 })
+    let (run, ended) = match ran {
+        Ran::Ended(ended) => {
+            print(&json!({ "ended": ended }))?;
+            let status = status(&ended);
+            (Progress::Ended(ended), status)
+        }
+        Ran::Waiting(position) => {
+            let waits = waits.into_inner().unwrap_or_else(PoisonError::into_inner);
+            (Progress::Waiting { position, waits }, SAVED)
+        }
+    };
+    if let Some(kept) = kept {
+        let machine = flat.clone();
+        let answer = answer.map(str::to_owned);
+        kept.keep(&Saved {
+            machine,
+            answer,
+            run,
+        })?;
+    }
+    Ok(ended)
+}
+
+/// The status of a run that ended with this outcome: 0 for `ok`, and 1
+/// otherwise.
+fn status(ended: &str) -> u8 {
+    u8::from(ended != "ok")
 }
 
 /// The answers to the waits of a run, which the input of the command gives,
@@ -159,45 +367,60 @@ struct Waiting {
 }
 
 impl Answers {
-    /// Reads the answers on the input of the command, on a thread of its
-    /// own, until the input ends.
-    fn listen() -> Arc<Answers> {
+    /// Reads the answers on the input of the command: all of them at once,
+    /// before anything runs, when `first`, and nothing from a terminal
+    /// then; otherwise on a thread of its own, as they come, until the
+    /// input ends.
+    fn listen(first: bool) -> Arc<Answers> {
         let answers = Arc::new(Answers {
             waiting: Mutex::new(Waiting::default()),
             over: AtomicBool::new(false),
         });
+        if first {
+            if !io::stdin().is_terminal() {
+                for line in io::stdin().lock().lines().map_while(Result::ok) {
+                    answers.heard(&line);
+                }
+            }
+            answers.over.store(true, Ordering::SeqCst);
+            return answers;
+        }
         let listening = Arc::clone(&answers);
         thread::spawn(move || {
             for line in io::stdin().lock().lines().map_while(Result::ok) {
-                let Some((state, outcome)) = line.trim().split_once(' ') else {
-                    eprintln!("machine: an answer is a state, a space and an outcome: {line}");
-                    continue;
-                };
-                let mut waiting = listening
-                    .waiting
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let outcome = outcome.trim().to_owned();
-                match waiting.states.get(state) {
-                    Some(answer) => {
-                        let _ = answer.send(outcome);
-                    }
-                    None => waiting
-                        .early
-                        .entry(state.to_owned())
-                        .or_default()
-                        .push_back(outcome),
-                }
+                listening.heard(&line);
             }
             listening.over.store(true, Ordering::SeqCst);
             // The waits that are left end at once.
-            let mut waiting = listening
-                .waiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            waiting.states.clear();
+            locked(&listening.waiting).states.clear();
         });
         answers
+    }
+
+    /// Takes a line of the input: an answer for the state that waits for
+    /// it, or one that it keeps until its state waits.
+    fn heard(&self, line: &str) {
+        let Some((state, outcome)) = line.trim().split_once(' ') else {
+            eprintln!("machine: an answer is a state, a space and an outcome: {line}");
+            return;
+        };
+        let mut waiting = locked(&self.waiting);
+        let outcome = outcome.trim().to_owned();
+        match waiting.states.get(state) {
+            Some(answer) => {
+                let _ = answer.send(outcome);
+            }
+            None => waiting
+                .early
+                .entry(state.to_owned())
+                .or_default()
+                .push_back(outcome),
+        }
+    }
+
+    /// The first answer that came for a state before it waited, if one did.
+    fn early(&self, state: &str) -> Option<String> {
+        locked(&self.waiting).early.get_mut(state)?.pop_front()
     }
 
     /// Waits for the answer to a state, for as long as the limit says, and
@@ -206,7 +429,7 @@ impl Answers {
     fn wait(&self, state: &str, limit: Option<Duration>) -> String {
         let (answer, answered) = mpsc::channel();
         {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = locked(&self.waiting);
             let early = waiting.early.get_mut(state).and_then(VecDeque::pop_front);
             if let Some(outcome) = early {
                 return outcome;
@@ -220,10 +443,15 @@ impl Answers {
             Some(limit) => answered.recv_timeout(limit).ok(),
             None => answered.recv().ok(),
         };
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        waiting.states.remove(state);
+        locked(&self.waiting).states.remove(state);
         outcome.unwrap_or_else(|| TIMEOUT.to_owned())
     }
+}
+
+/// What a mutex holds, which a thread that panicked does not keep from the
+/// others.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Prints one line of JSON, at once, so that it comes before what the next

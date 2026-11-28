@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
-pub use crate::run::{Stopped, shell};
+pub use crate::run::{Ran, Stopped, answer, shell};
 
 /// What a description holds: machines under their names, and the one to
 /// start.
@@ -172,6 +172,14 @@ pub const TIMEOUT: &str = "timeout";
 /// route: an answer, or a label, that is none of those it expects.
 pub const OTHER: &str = "other";
 
+/// Some data as text: a string as it is, anything else as JSON.
+pub(crate) fn text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
 /// Where an outcome leads among the routes of a state: its own route, or
 /// else the route for `other`.
 pub(crate) fn routed<'a>(on: &'a BTreeMap<String, String>, outcome: &str) -> Option<&'a String> {
@@ -188,49 +196,52 @@ pub(crate) fn routed<'a>(on: &'a BTreeMap<String, String>, outcome: &str) -> Opt
 /// as in `verify/lint/run`. The work of a route is a state named after the
 /// state it leaves and the outcome, as in `build/ok`. Names are so unique
 /// across branches too. Its work and waits have their values filled in.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// It is written and read as data, so that a run can be kept and go on
+/// later, with the machine it started with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flat {
     /// The name of the machine that it is made from.
     machine: String,
     /// The item that it runs for, as a branch of a state with items.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     item: Option<String>,
     start: String,
     states: BTreeMap<String, Step>,
 }
 
 /// A state of a flat machine.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     #[serde(flatten)]
     pub does: Does,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub on: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visits: Option<u32>,
     /// The calls that copied the state in, the outermost first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub within: Vec<Call>,
     /// The names that the text of its work, or of what it waits for, uses
     /// and that no value gives, which stay as they are written: no run can
     /// do it.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub missing: BTreeSet<String>,
 }
 
 /// A call that copied a machine in: the state that makes it, by its name in
 /// the flat machine, the machine that it copied, and the item that it runs
 /// it for, if the state has items.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Call {
     pub state: String,
     pub machine: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
 }
 
 /// What a state of a flat machine does.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Does {
     Work(Value),
@@ -249,8 +260,9 @@ pub enum Does {
 }
 
 /// Where a run is: in a state, how many times it entered each state of its
-/// machine, and, in a parallel state, where each of its branches is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// machine, and, in a parallel state, where each of its branches is. It is
+/// written and read as data, so that a run can go on later from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub state: String,
     pub visits: BTreeMap<String, u32>,

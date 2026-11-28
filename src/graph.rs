@@ -5,10 +5,9 @@
 use std::collections::BTreeMap;
 
 use humantime_serde::re::humantime;
-use serde_json::Value;
 
 use crate::combine::placed;
-use crate::{Call, Does, EXHAUSTED, Flat, OTHER, Step, TIMEOUT};
+use crate::{Call, Does, EXHAUSTED, Flat, OTHER, Step, TIMEOUT, text};
 
 impl Flat {
     /// The graph of the machine in DOT, which Graphviz and the viewers of
@@ -179,14 +178,6 @@ fn named(machine: &str, item: &Option<String>) -> String {
 /// A name without the prefix of where it is drawn.
 fn short<'a>(name: &'a str, prefix: &str) -> &'a str {
     name.strip_prefix(prefix).unwrap_or(name)
-}
-
-/// Some data as text: a string as it is, anything else as JSON.
-fn text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        value => value.to_string(),
-    }
 }
 
 /// A string of DOT, whose lines are centred.

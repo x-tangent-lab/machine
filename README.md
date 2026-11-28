@@ -38,8 +38,9 @@ Describe state machines, combine them, check them, explore every path they can t
 - Draw the flat machine as a graph in DOT, the language of Graphviz, which its viewers draw: each state with what it does and its cap, each route with its outcome, and a box for the states of each call and for each machine side by side.
 - Run the flat machine, once no state is open or misses a value:
   - step by step: from a position, what it waits for, and the next position once one of them has ended with an outcome, which changes nothing;
-  - or a whole run, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine.
+  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are data that can be kept.
 - Run work as shell commands: a command line, whose exit status is its outcome, `ok` for 0 and `fail` for anything else, unless the work gives an exit status an outcome of its own.
+- Answer a wait with a shell command, which writes the outcome, or writes nothing when it asked for an answer that comes later.
 
 ## What it does not do
 
@@ -77,6 +78,8 @@ machine explore flow.toml
 machine flatten flow.toml
 machine graph flow.toml
 machine run flow.toml start=other
+machine run flow.toml save=run.json
+machine resume run.json
 ```
 
 Each combines the description first, and says what cannot be combined.
@@ -88,8 +91,11 @@ Each combines the description first, and says what cannot be combined.
 - `run` runs the machine, once it passes every check, with each work as a shell command. An open state is refused, a state that misses a value too, and so is a state whose command can end with an outcome that it does not route: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
   - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the outcome. An answer can come before its state waits. Once the input has ended, a wait ends with `timeout`.
+  - `answer` is a command line that is asked first, each time a state waits. It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, as text or JSON, and its limit in `MACHINE_LIMIT`. The first line that it writes is the outcome; when it writes nothing, it has asked elsewhere, and the answer comes on the input. It ends the wait with `fail` when it fails, which each wait must route, and with `timeout` when the limit passes while it runs.
+  - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer`, where the run is, and since when each wait waits, and until when.
+- `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
-The command ends with 0 when it found nothing wrong, or when the machine it ran ended with `ok`, with 1 otherwise, and with 125 when it cannot read what it is given.
+The command ends with 0 when it found nothing wrong, or when the machine it ran ended with `ok`, with 1 otherwise, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
 
 ## Requirements
 
@@ -266,7 +272,7 @@ The work here is data that the caller reads: each state says the outcome it ends
 ```rust
 use std::sync::Mutex;
 
-use machine::{At, Description, Flat, Stopped};
+use machine::{At, Description, Flat, Ran, Stopped};
 use serde_json::{Value, json};
 
 fn main() {
@@ -301,7 +307,7 @@ fn main() {
     // Open, it passes the checks, and cannot run.
     let open = flatten(&written);
     assert!(open.check().is_empty());
-    let ran = open.run(|_, _| unreachable!(), |_, _| unreachable!());
+    let ran = open.run(open.start().unwrap(), |_, _| unreachable!(), |_, _| unreachable!());
     assert_eq!(ran, Err(Stopped::Open("verify".to_owned())));
 
     // Filled with two checks, the first with a new name for its outcome.
@@ -331,6 +337,7 @@ fn main() {
     // A whole run, with the work done here. It has no wait.
     let done = Mutex::new(Vec::new());
     let ended = flat.run(
+        flat.start().unwrap(),
         |state, work| {
             let mut done = done.lock().unwrap();
             done.push(state.to_owned());
@@ -339,7 +346,7 @@ fn main() {
         },
         |_, _| unreachable!("nothing waits"),
     );
-    assert_eq!(ended.unwrap(), "ok");
+    assert_eq!(ended.unwrap(), Ran::Ended("ok".into()));
     assert_eq!(done.into_inner().unwrap().len(), 7);
 
     // Or one step at a time, from positions that change nothing.
@@ -433,4 +440,28 @@ $ echo 'approve yes' | machine run release.toml values.VERSION=1.3 | grep wait
 $ machine check release.toml -values.VERSION
 $ machine run release.toml -values.VERSION
 machine: the state `approve` uses `{{VERSION}}`, which no value gives
+```
+
+The same release can ask elsewhere, and go on later. The command that answers writes the question down, as a page would show it, and writes no answer: the run saves itself instead of waiting, and the answer, once it comes, resumes it:
+
+```console
+$ machine run release.toml save=run.json 'answer=echo "$MACHINE_STATE: $MACHINE_ABOUT" >> asked.txt' | tail -n 1
+{"wait":"approve","about":"Release 1.2?"}
+$ cat asked.txt
+approve: Release 1.2?
+$ echo 'approve yes' | machine resume run.json | tail -n 2
+{"state":"approve","outcome":"yes"}
+{"ended":"ok"}
+$ machine resume run.json
+{"ended":"ok"}
+```
+
+A wait whose limit passes while the run is kept ends with `timeout` when the run resumes:
+
+```console
+$ machine run release.toml save=late.json machines.release.states.approve.wait.limit=1s | tail -n 1
+{"wait":"approve","about":"Release 1.2?"}
+$ sleep 2; machine resume late.json | tail -n 2
+{"state":"approve","outcome":"timeout"}
+{"ended":"fail"}
 ```
