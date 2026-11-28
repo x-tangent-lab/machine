@@ -7,6 +7,7 @@ mod run;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +16,7 @@ pub use crate::explore::{Ending, Exploration};
 pub use crate::run::shell;
 
 /// What a description holds: machines under their names, and the one to
-/// start. A name can have slashes, as in `checks/lint`: a call of
+/// start. A name can have slashes, as in `checks/lint`: a group of
 /// `checks/*` takes every machine whose name starts with `checks/`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,25 +39,51 @@ pub struct Machine {
     pub on: BTreeMap<String, Route>,
 }
 
-/// One state. It does one of three things: work, given as data that the
-/// library does not read, which ends with an outcome; a call of another
-/// machine, whose end is its outcome; or the end of its machine, with the
-/// outcome that the machine ends with.
+/// One state, as it is written. It does exactly one thing:
+///
+/// - `work`, given as data that the library does not read, which ends with
+///   an outcome;
+/// - a `wait` for an outcome that comes from outside;
+/// - a `call` of another machine, or of a group, whose end is its outcome;
+/// - machines run side by side, `parallel`, joined once they have all
+///   ended;
+/// - the `end` of its machine, with the outcome the machine ends with.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub work: Option<Value>,
+    pub wait: Option<Wait>,
     /// The name of a machine, or a group of them, as `checks/*`: each in
     /// the order of their names, until one ends with another outcome than
     /// `ok`. A group of none ends with `ok` at once.
     pub call: Option<String>,
+    /// Machines, or groups of them, that run side by side. The state ends
+    /// once they all have: with `ok` when they all ended with `ok`, and
+    /// otherwise with the first other outcome, in their order.
+    pub parallel: Option<Vec<String>>,
     pub end: Option<String>,
     /// Where each outcome leads.
     #[serde(default)]
     pub on: BTreeMap<String, Route>,
-    /// How many times one run may enter the state. Once it has, entering it
-    /// again ends it with the outcome `exhausted` instead.
+    /// How many times one run of its machine may enter the state. Once it
+    /// has, entering it again ends it with the outcome `exhausted` instead.
     pub visits: Option<u32>,
+}
+
+/// A wait for an outcome that comes from outside: what it waits for, as
+/// data that the library does not read, and how long it waits at most,
+/// after which it ends with `timeout`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wait {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<Value>,
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<Duration>,
 }
 
 /// Where an outcome leads: a state of the same machine, with work to do on
@@ -96,50 +123,76 @@ impl From<Written> for Route {
 
 /// The outcome that a state takes when it is entered once more than it may.
 pub const EXHAUSTED: &str = "exhausted";
+/// The outcome of a wait that has waited as long as it may.
+pub const TIMEOUT: &str = "timeout";
 
 /// A machine with its calls copied in where they are made, the work of its
 /// routes made into states of their own, and its shared routes given to each
 /// state. It is what is checked, explored and run.
+///
+/// A state of a called machine, or of a machine that runs in parallel, is
+/// named by its place: the state that calls it, the last part of the
+/// machine's name, then its own name, as in `verify/lint/run`. The work of
+/// a route is a state named after the state it leaves and the outcome, as
+/// in `build/ok`. Names are so unique across branches too.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Flat {
     start: String,
     states: BTreeMap<String, Step>,
 }
 
-/// A state of a flat machine. A state of a called machine is named by its
-/// place: the calling state, the last part of the machine's name, then its
-/// own name, as in `verify/lint/run`. The work of a route is a state named
-/// after the state it leaves and the outcome, as in `build/ok`.
+/// A state of a flat machine.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Step {
-    Work {
-        work: Value,
-        on: BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        visits: Option<u32>,
-    },
-    /// The end of the machine, with its outcome.
-    End { end: String },
+pub struct Step {
+    #[serde(flatten)]
+    pub does: Does,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub on: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visits: Option<u32>,
 }
 
-/// Where a run is: in a state, and how many times it entered each one.
+/// What a state of a flat machine does.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Does {
+    Work(Value),
+    Wait(Wait),
+    /// The flat machines that run side by side, in their order.
+    Parallel(Vec<Flat>),
+    /// The end of the machine, with its outcome.
+    End(String),
+}
+
+/// Where a run is: in a state, how many times it entered each state of its
+/// machine, and, in a parallel state, where each of its branches is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
     pub state: String,
     pub visits: BTreeMap<String, u32>,
+    pub branches: Vec<Position>,
 }
 
 /// What there is to do at a position.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum At<'a> {
-    /// The work of this state, which ends with an outcome.
-    Work { state: &'a str, work: &'a Value },
+    /// What the run waits for: the work or the wait of each state it is in,
+    /// one for each branch that has not ended. Each ends with an outcome,
+    /// in any order.
+    Pending(Vec<Task<'a>>),
     /// The machine has ended with this outcome.
     End(&'a str),
 }
 
-/// An outcome that leads nowhere from the state that ended with it.
+/// The work or the wait of one state that a run is in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Task<'a> {
+    pub state: &'a str,
+    pub does: &'a Does,
+}
+
+/// An outcome that leads nowhere from the state that ended with it, or the
+/// outcome of a state that the run is not in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub state: String,
@@ -151,7 +204,7 @@ impl fmt::Display for Refused {
         let Refused { state, outcome } = self;
         write!(
             formatter,
-            "the state `{state}` has no route for the outcome `{outcome}`"
+            "the run cannot take the outcome `{outcome}` of the state `{state}`"
         )
     }
 }
@@ -171,34 +224,101 @@ impl Flat {
 
     /// Where a run starts: the start state, entered once.
     pub fn start(&self) -> Result<Position, Refused> {
-        let position = Position {
-            state: self.start.clone(),
-            visits: BTreeMap::new(),
-        };
-        self.enter(position)
+        self.enter(&self.start, BTreeMap::new())
     }
 
     /// What there is to do at a position.
     pub fn at<'a>(&'a self, position: &Position) -> At<'a> {
-        let (name, step) = self
-            .states
-            .get_key_value(&position.state)
-            .expect("a state of the machine");
-        match step {
-            Step::Work { work, .. } => At::Work { state: name, work },
-            Step::End { end } => At::End(end),
+        match &self.states[&position.state].does {
+            Does::End(outcome) => At::End(outcome),
+            _ => At::Pending(self.tasks(position)),
         }
     }
 
-    /// Where the run goes once the work of its state has ended with this
-    /// outcome. It changes nothing: the position it gives is a new one.
-    pub fn next(&self, position: &Position, outcome: &str) -> Result<Position, Refused> {
-        let to = self.route(&position.state, outcome)?;
-        let next = Position {
-            state: to.to_owned(),
-            visits: position.visits.clone(),
+    /// The tasks of a position.
+    fn tasks<'a>(&'a self, position: &Position) -> Vec<Task<'a>> {
+        let (state, step) = self
+            .states
+            .get_key_value(&position.state)
+            .expect("a state of the machine");
+        match &step.does {
+            Does::End(_) => Vec::new(),
+            Does::Parallel(branches) => {
+                let each = branches.iter().zip(&position.branches);
+                each.flat_map(|(branch, position)| branch.tasks(position))
+                    .collect()
+            }
+            does => vec![Task { state, does }],
+        }
+    }
+
+    /// Where the run goes once the work or the wait of a state that the run
+    /// is in has ended with this outcome. It changes nothing: the position
+    /// it gives is a new one.
+    pub fn next(
+        &self,
+        position: &Position,
+        state: &str,
+        outcome: &str,
+    ) -> Result<Position, Refused> {
+        let refused = || Refused {
+            state: state.to_owned(),
+            outcome: outcome.to_owned(),
         };
-        self.enter(next)
+        self.advance(position, state, outcome)?.ok_or_else(refused)
+    }
+
+    /// The position once a state of this position, or of one of its
+    /// branches, has ended with an outcome. `None` when the run is not in
+    /// that state.
+    fn advance(
+        &self,
+        position: &Position,
+        state: &str,
+        outcome: &str,
+    ) -> Result<Option<Position>, Refused> {
+        match &self.states[&position.state].does {
+            Does::End(_) => Ok(None),
+            Does::Parallel(branches) => {
+                for (index, branch) in branches.iter().enumerate() {
+                    let moved = branch.advance(&position.branches[index], state, outcome)?;
+                    let Some(moved) = moved else { continue };
+                    let mut position = position.clone();
+                    position.branches[index] = moved;
+                    return match self.joined(&position) {
+                        Some(outcome) => self.follow(&position, &outcome).map(Some),
+                        None => Ok(Some(position)),
+                    };
+                }
+                Ok(None)
+            }
+            _ if position.state == state => self.follow(position, outcome).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The outcome of a parallel state whose branches have all ended: `ok`
+    /// when they all ended with it, and the first other one otherwise.
+    fn joined(&self, position: &Position) -> Option<String> {
+        let Does::Parallel(branches) = &self.states[&position.state].does else {
+            return None;
+        };
+        let mut outcomes = Vec::new();
+        for (branch, position) in branches.iter().zip(&position.branches) {
+            match branch.at(position) {
+                At::End(outcome) => outcomes.push(outcome),
+                At::Pending(_) => return None,
+            }
+        }
+        let other = outcomes.into_iter().find(|outcome| *outcome != "ok");
+        Some(other.unwrap_or("ok").to_owned())
+    }
+
+    /// The position once the state of a position has ended with an outcome:
+    /// where its route leads, entered.
+    pub(crate) fn follow(&self, position: &Position, outcome: &str) -> Result<Position, Refused> {
+        let to = self.route(&position.state, outcome)?;
+        self.enter(to, position.visits.clone())
     }
 
     /// Where an outcome leads from a state.
@@ -207,47 +327,46 @@ impl Flat {
             state: state.to_owned(),
             outcome: outcome.to_owned(),
         };
-        match &self.states[state] {
-            Step::Work { on, .. } => on.get(outcome).map(String::as_str).ok_or_else(refused),
-            Step::End { .. } => Err(refused()),
-        }
+        let on = &self.states[state].on;
+        on.get(outcome).map(String::as_str).ok_or_else(refused)
     }
 
-    /// Enters the state of a position: once more, or, past its cap, not at
-    /// all, by taking its `exhausted` route instead.
-    fn enter(&self, mut position: Position) -> Result<Position, Refused> {
+    /// Enters a state: once more, or, past its cap, not at all, by taking
+    /// its `exhausted` route instead. A parallel state starts its branches,
+    /// each counting its own visits, and ends at once if they all have.
+    fn enter(&self, state: &str, mut visits: BTreeMap<String, u32>) -> Result<Position, Refused> {
+        let mut state = state.to_owned();
         // A cap that leads to itself would go round for ever: each state is
         // passed by at most once here.
         for _ in 0..=self.states.len() {
-            let Step::Work { visits: cap, .. } = &self.states[&position.state] else {
-                return Ok(position);
-            };
-            let entered = position.visits.get(&position.state).copied().unwrap_or(0);
-            if cap.is_none_or(|cap| entered < cap) {
-                position.visits.insert(position.state.clone(), entered + 1);
-                return Ok(position);
+            let step = &self.states[&state];
+            let ends = matches!(step.does, Does::End(_));
+            let entered = visits.get(&state).copied().unwrap_or(0);
+            if ends || step.visits.is_none_or(|cap| entered < cap) {
+                if !ends {
+                    visits.insert(state.clone(), entered + 1);
+                }
+                let branches = match &step.does {
+                    Does::Parallel(branches) => {
+                        branches.iter().map(Flat::start).collect::<Result<_, _>>()?
+                    }
+                    _ => Vec::new(),
+                };
+                let position = Position {
+                    state,
+                    visits,
+                    branches,
+                };
+                return match self.joined(&position) {
+                    Some(outcome) => self.follow(&position, &outcome),
+                    None => Ok(position),
+                };
             }
-            position.state = self.route(&position.state, EXHAUSTED)?.to_owned();
+            state = self.route(&state, EXHAUSTED)?.to_owned();
         }
         Err(Refused {
-            state: position.state,
+            state,
             outcome: EXHAUSTED.to_owned(),
         })
-    }
-
-    /// Runs the machine to its end, with the work of each state done by
-    /// `work`, which gives the outcome it ended with. Returns the outcome of
-    /// the machine.
-    pub fn run(&self, mut work: impl FnMut(&str, &Value) -> String) -> Result<String, Refused> {
-        let mut position = self.start()?;
-        loop {
-            match self.at(&position) {
-                At::End(outcome) => return Ok(outcome.to_owned()),
-                At::Work { state, work: what } => {
-                    let outcome = work(state, what);
-                    position = self.next(&position, &outcome)?;
-                }
-            }
-        }
     }
 }

@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use machine::{Description, Flat, Machine, Route, State, Step};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use machine::{At, Description, Does, Flat, Machine, Route, State, Wait};
 use serde_json::json;
 
 /// A route to a state.
@@ -75,15 +78,21 @@ fn check() -> Machine {
     ])
 }
 
-/// The outcome that a run takes, and the work it did, when each work ends
-/// with the outcome that `outcomes` gives it.
+/// The outcome that a run takes, and the states whose work it did, one step
+/// at a time, when the work of each state ends with the outcome that
+/// `outcomes` gives it, or `ok`.
 fn run(flat: &Flat, outcomes: &BTreeMap<&str, &str>) -> (String, Vec<String>) {
     let mut done = Vec::new();
-    let ended = flat.run(|state, _| {
-        done.push(state.to_owned());
-        outcomes.get(state).copied().unwrap_or("ok").to_owned()
-    });
-    (ended.unwrap(), done)
+    let mut position = flat.start().unwrap();
+    loop {
+        let task = match flat.at(&position) {
+            At::End(outcome) => return (outcome.to_owned(), done),
+            At::Pending(tasks) => tasks[0],
+        };
+        done.push(task.state.to_owned());
+        let outcome = outcomes.get(task.state).copied().unwrap_or("ok");
+        position = flat.next(&position, task.state, outcome).unwrap();
+    }
 }
 
 /// A call copies the machine in under the name of its place. A group calls
@@ -144,10 +153,9 @@ fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
             "verify/b/look"
         ]
     );
-    let Step::Work { on, visits, .. } = &flat.states()["verify/a/look"] else {
-        panic!()
-    };
-    assert_eq!(*visits, Some(2));
+    let step = &flat.states()["verify/a/look"];
+    let on = &step.on;
+    assert_eq!(step.visits, Some(2));
     assert_eq!(on["exhausted"], "stuck");
     // The machine's shared `fail` does not reach the check: it routes its
     // own `fail` to its end, which the call routes to `fix`.
@@ -217,7 +225,9 @@ fn what_cannot_be_combined_is_refused_with_its_names() {
     let wrong = refused(vec![("main", machine(vec![("both", two)]))]);
     assert_eq!(
         wrong,
-        ["the state `both` of `main` must have one of `work`, `call` and `end`"]
+        [
+            "the state `both` of `main` must have one of `work`, `wait`, `call`, `parallel` and `end`"
+        ]
     );
 }
 
@@ -325,22 +335,175 @@ fn every_run_of_a_checked_machine_ends_within_what_exploring_finds() {
             .unwrap();
         for _ in 0..20 {
             let mut moves = 0;
-            let ended = flat.run(|state, _| {
+            let mut position = flat.start().unwrap();
+            let ended = loop {
+                let task = match flat.at(&position) {
+                    At::End(outcome) => break outcome,
+                    At::Pending(tasks) => tasks[0],
+                };
                 moves += 1;
                 assert!(moves <= longest, "{flat:?}");
-                let Step::Work { on, .. } = &flat.states()[state] else {
-                    unreachable!()
-                };
+                let on = &flat.states()[task.state].on;
                 let outcomes: Vec<&String> = on
                     .keys()
                     .filter(|outcome| *outcome != "exhausted")
                     .collect();
-                outcomes[dice.below(outcomes.len())].clone()
-            });
-            let ended = ended.unwrap();
-            assert!(found.ends.contains_key(&ended), "{flat:?}");
+                let outcome = outcomes[dice.below(outcomes.len())];
+                position = flat.next(&position, task.state, outcome).unwrap();
+            };
+            assert!(found.ends.contains_key(ended), "{flat:?}");
         }
     }
     // The generator makes enough machines that pass to say something.
     assert!(checked > 400, "{checked}");
+}
+
+/// A machine that ends with `outcome`, after work named after it.
+fn ending(name: &str, outcome: &str) -> Machine {
+    machine(vec![
+        ("do", work(name, &[("ok", "done"), ("fail", "done")])),
+        ("done", end(outcome)),
+    ])
+}
+
+/// The branches of a parallel state run at the same time: the run waits on
+/// all of them at once, and joins them once they have all ended, with `ok`
+/// when they all did, and otherwise with the first other outcome, in their
+/// order. Each outcome that a branch can end with needs a route.
+#[test]
+fn parallel_branches_run_together_and_join_on_the_first_other_outcome() {
+    let both = |outcomes: &[(&str, &str)]| {
+        let state = State {
+            parallel: Some(vec!["build".into(), "lint".into()]),
+            on: on(outcomes),
+            ..State::default()
+        };
+        description(vec![
+            (
+                "main",
+                machine(vec![
+                    ("both", state),
+                    ("done", end("ok")),
+                    ("broken", end("fail")),
+                    ("asked", end("changes")),
+                ]),
+            ),
+            ("build", ending("build", "fail")),
+            ("lint", ending("lint", "changes")),
+        ])
+    };
+    let routes = [("ok", "done"), ("fail", "broken"), ("changes", "asked")];
+    let flat = both(&routes).flatten().unwrap();
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let position = flat.start().unwrap();
+    let At::Pending(tasks) = flat.at(&position) else {
+        panic!("both work")
+    };
+    let pending: Vec<&str> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(pending, ["both/build/do", "both/lint/do"]);
+    // One branch ending leaves the run in the other.
+    let position = flat.next(&position, "both/lint/do", "ok").unwrap();
+    assert!(matches!(flat.at(&position), At::Pending(tasks) if tasks.len() == 1));
+    let position = flat.next(&position, "both/build/do", "ok").unwrap();
+    assert_eq!(flat.at(&position), At::End("fail"));
+    // A state that the run is not in cannot end.
+    assert!(flat.next(&position, "both/build/do", "ok").is_err());
+    // Exploring knows the outcomes that the branches can join with: the
+    // first branch always fails, so the run never gets past it.
+    let found = flat.explore();
+    let ends: Vec<&String> = found.ends.keys().collect();
+    assert_eq!(ends, ["fail"]);
+    assert_eq!(
+        found.untaken,
+        [
+            ("both".to_owned(), "changes".to_owned()),
+            ("both".to_owned(), "ok".to_owned())
+        ]
+    );
+
+    // A run does the work of both branches at the same time.
+    let started = Mutex::new(Vec::new());
+    let ended = flat.run(
+        |state, _| {
+            started.lock().unwrap().push(state.to_owned());
+            "ok".to_owned()
+        },
+        |_, _| unreachable!("nothing waits"),
+    );
+    assert_eq!(ended.unwrap(), "fail");
+    let mut started = started.into_inner().unwrap();
+    started.sort();
+    assert_eq!(started, ["both/build/do", "both/lint/do"]);
+
+    let wrong = both(&[("ok", "done"), ("fail", "broken")])
+        .flatten()
+        .unwrap_err();
+    assert_eq!(
+        wrong,
+        ["the state `both` runs a machine that can end with `changes`, and has no route for it"]
+    );
+}
+
+/// A wait ends with an outcome that comes from outside, through the step
+/// or the run's own waiting. One that waits for a while routes `timeout`.
+#[test]
+fn a_wait_ends_with_what_comes_from_outside() {
+    let approve = |limit: Option<Duration>, routes: &[(&str, &str)]| {
+        let wait = Wait {
+            about: Some(json!("release?")),
+            limit,
+        };
+        let state = State {
+            wait: Some(wait),
+            on: on(routes),
+            ..State::default()
+        };
+        let states = vec![
+            ("approve", state),
+            ("done", end("ok")),
+            ("stopped", end("fail")),
+        ];
+        description(vec![("main", machine(states))])
+            .flatten()
+            .unwrap()
+    };
+    let hour = Some(Duration::from_secs(3600));
+    let flat = approve(
+        hour,
+        &[
+            ("approved", "done"),
+            ("denied", "stopped"),
+            ("timeout", "stopped"),
+        ],
+    );
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let position = flat.start().unwrap();
+    let At::Pending(tasks) = flat.at(&position) else {
+        panic!("it waits")
+    };
+    let Does::Wait(wait) = tasks[0].does else {
+        panic!("a wait")
+    };
+    assert_eq!(
+        (wait.about.clone(), wait.limit),
+        (Some(json!("release?")), hour)
+    );
+    let approved = flat.next(&position, "approve", "approved").unwrap();
+    assert_eq!(flat.at(&approved), At::End("ok"));
+    let ended = flat.run(
+        |_, _| unreachable!("no work"),
+        |state, _| format!("{}d", if state == "approve" { "denie" } else { "" }),
+    );
+    assert_eq!(ended.unwrap(), "fail");
+
+    let unrouted = approve(hour, &[("approved", "done"), ("denied", "stopped")]);
+    assert_eq!(
+        unrouted.check(),
+        ["the state `approve` waits for a while and has no route for `timeout`"]
+    );
+    assert!(
+        approve(None, &[("approved", "done"), ("denied", "stopped")])
+            .check()
+            .is_empty()
+    );
 }

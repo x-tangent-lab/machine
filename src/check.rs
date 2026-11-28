@@ -1,10 +1,11 @@
 //! What a flat machine must be before it runs: every state can be reached,
-//! and can reach an end, a capped state says where its cap leads, and every
-//! loop passes a cap that leads out of it.
+//! and can reach an end, a capped state says where its cap leads, a wait
+//! with a limit says where its timeout leads, every loop passes a cap that
+//! leads out of it, and so is each branch of a parallel state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{EXHAUSTED, Flat, Step};
+use crate::{Does, EXHAUSTED, Flat, TIMEOUT};
 
 impl Flat {
     /// What is wrong with the machine, each with the names involved: none
@@ -20,45 +21,45 @@ impl Flat {
             wrong.push(format!("no run reaches the state `{name}`"));
         }
         for (name, step) in &self.states {
-            let ends = reach(self, name)
+            let reachable = reach(self, name);
+            let ends = reachable
                 .iter()
-                .any(|state| matches!(self.states[*state], Step::End { .. }));
+                .any(|state| matches!(self.states[*state].does, Does::End(_)));
             if !ends {
                 wrong.push(format!("no run ends from the state `{name}`"));
             }
-            if let Step::Work {
-                visits: Some(_),
-                on,
-                ..
-            } = step
-                && !on.contains_key(EXHAUSTED)
-            {
+            if step.visits.is_some() && !step.on.contains_key(EXHAUSTED) {
                 wrong.push(format!(
                     "the state `{name}` has a cap and no route for `{EXHAUSTED}`"
                 ));
             }
+            match &step.does {
+                Does::Wait(wait) if wait.limit.is_some() && !step.on.contains_key(TIMEOUT) => {
+                    wrong.push(format!(
+                        "the state `{name}` waits for a while and has no route for `{TIMEOUT}`"
+                    ));
+                }
+                Does::Parallel(branches) => {
+                    wrong.extend(branches.iter().flat_map(Flat::check));
+                }
+                _ => {}
+            }
         }
         for group in loops(self) {
-            let capped: Vec<&str> = group
-                .iter()
-                .copied()
-                .filter(|state| self.cap(state).is_some())
-                .collect();
             // The loops of the group that pass no cap go round for ever.
             let uncapped: BTreeSet<&str> = group
                 .iter()
                 .copied()
-                .filter(|state| self.cap(state).is_none())
+                .filter(|state| self.states[*state].visits.is_none())
                 .collect();
             if let Some(state) = circle(self, &uncapped) {
                 wrong.push(format!(
                     "a loop through `{state}` passes no state with a cap of visits"
                 ));
             }
-            for state in capped {
-                let out = self.edges(state).find(|(outcome, _)| *outcome == EXHAUSTED);
-                if let Some((_, to)) = out
-                    && group.contains(to)
+            for state in group.iter().filter(|state| !uncapped.contains(*state)) {
+                if let Some(to) = self.states[*state].on.get(EXHAUSTED)
+                    && group.contains(to.as_str())
                 {
                     wrong.push(format!(
                         "the cap of `{state}` leads back into its loop, through `{to}`"
@@ -69,22 +70,10 @@ impl Flat {
         wrong
     }
 
-    /// The cap of visits of a state.
-    fn cap(&self, state: &str) -> Option<u32> {
-        match &self.states[state] {
-            Step::Work { visits, .. } => *visits,
-            Step::End { .. } => None,
-        }
-    }
-
     /// The routes out of a state: each outcome and where it leads.
     pub(crate) fn edges<'a>(&'a self, state: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        let on = match &self.states[state] {
-            Step::Work { on, .. } => Some(on),
-            Step::End { .. } => None,
-        };
-        on.into_iter()
-            .flatten()
+        let on = &self.states[state].on;
+        on.iter()
             .map(|(outcome, to)| (outcome.as_str(), to.as_str()))
     }
 }

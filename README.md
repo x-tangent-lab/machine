@@ -4,24 +4,44 @@ Describe state machines, combine them, check them, explore every path they can t
 
 ## Scope
 
-- Describe machines in files: each machine has a start state and states. A state does one of three things: work, which ends with an outcome; a call of another machine, whose end is its outcome; or the end of its machine, with the outcome that the machine ends with, whatever its name.
+- Describe machines in files: each machine has a start state and states. A state does one of five things:
+  - work, which ends with an outcome;
+  - a wait for an outcome that comes from outside, for as long as a limit allows;
+  - a call of another machine, whose end is its outcome;
+  - machines side by side, which run at the same time and are joined once they all have ended;
+  - the end of its machine, with the outcome that the machine ends with, whatever its name.
 - Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself.
 - Cap how many times one run may enter a state. Once it has, entering it again takes the outcome `exhausted` instead, which the state routes like any other.
-- Combine machines into one flat machine: a call copies the machine it names in, where it is made, and a group, as `checks/*`, copies each machine under that name, one after the other in the order of their names, until one ends with another outcome than `ok`. A group of none passes with `ok`. A state of a called machine is named by its place, as `verify/lint/run`.
-- Refuse what cannot be combined, with the names involved: a machine or a state that is not there, a call that calls itself again, an outcome of a called machine that its call does not route, a state that does not do exactly one thing.
-- Check the flat machine: every state can be reached and can reach an end, a capped state routes `exhausted`, and every loop passes a cap that leads out of it. A machine that passes every run of which ends, whatever the outcomes of its work.
-- Explore the flat machine without doing any work: take each outcome that each state routes in turn, within the caps, and tell for each outcome that the machine can end with how many paths lead to it, the shortest and the longest, with the states that no path reaches and the routes that no path takes.
-- Run the flat machine: from a position, the next one once the work of its state has ended with an outcome, which changes nothing; or a whole run, with the work of each state done by the caller, to the outcome of the machine.
-- Run work as shell commands: a command line, whose exit status is its outcome, `ok` for 0 and `fail` for anything else.
+- Combine machines into one flat machine:
+  - A call copies the machine it names in, where it is made.
+  - A group, as `checks/*`, copies each machine under that name, one after the other in the order of their names, until one ends with another outcome than `ok`. A group of none passes with `ok`.
+  - Machines side by side end with `ok` when they all did, and with the first other outcome, in their order, otherwise.
+  - A state of a called machine, or of a machine side by side, is named by its place, as `verify/lint/run`.
+- Refuse what cannot be combined, with the names involved:
+  - a machine or a state that is not there;
+  - a call that calls itself again;
+  - an outcome of a called machine, or of one side by side, that its state does not route;
+  - a state that does not do exactly one thing.
+- Check the flat machine and each machine side by side:
+  - every state can be reached, and can reach an end;
+  - a capped state routes `exhausted`, and a wait with a limit routes `timeout`;
+  - every loop passes a cap that leads out of it.
+
+  Every run of a machine that passes ends, whatever the outcomes of its work.
+- Explore the flat machine without doing any work: take each outcome that each state routes in turn, within the caps, and tell for each outcome that the machine can end with how many paths lead to it, the shortest and the longest. Tell also the states that no path reaches and the routes that no path takes. Machines side by side are one move, with each outcome that they can be joined with, and are explored on their own.
+- Run the flat machine:
+  - step by step: from a position, what it waits for, and the next position once one of them has ended with an outcome, which changes nothing;
+  - or a whole run, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine.
+- Run work as shell commands: a command line, whose exit status is its outcome, `ok` for 0 and `fail` for anything else, unless the work gives an exit status an outcome of its own.
 
 ## What it does not do
 
-- Know what work means, but for a shell command. Work is data that the caller gives a meaning to.
+- Know what work means, but for a shell command, or what a wait is for. Both are data that the caller gives a meaning to.
 - Pass values to a called machine, or let work name what it hands on to the next state.
-- Route an outcome back to the state that ended with it in a shared route, or give a command other outcomes than `ok` and `fail`.
-- Limit how long work takes, or wait for something to happen outside.
-- Do two things at once. A run is in one state at a time.
-- Count the visits of a called machine apart from those of the run: a cap counts every entry of its state in the run, through every call.
+- Route an outcome back to the state that ended with it in a shared route.
+- Limit how long work takes. A wait has a limit.
+- Let machines side by side tell each other anything, or join them in another way than on all of them.
+- Count the visits of a called machine apart from those of the run that calls it: a cap counts every entry of its state in the run, through every call. Machines side by side each count their own, from the start each time their state is entered.
 
 ## A description
 
@@ -30,8 +50,10 @@ A description is a chain of TOML files and operations, which the `cli-support` c
 - `start` is the name of the machine to start.
 - `[machines.<name>]` is a machine. A name can hold slashes, as `"checks/lint"`, which a group of `checks/*` takes.
 - `start` of a machine is its start state, and `[machines.<name>.states.<state>]` is one of its states, with one of:
-  - `work`: any value, which the caller reads, and the command runs as a command line;
+  - `work`: any value, which the caller reads. The command runs a command line, or a table with the `command` and its `codes`, which give exit statuses an outcome each, as `{ 2 = "changes" }`;
+  - `wait`: a table with `about`, any value, and `limit`, a length of time such as `"1h"`, both of which can be left out;
   - `call`: the name of a machine, or a group;
+  - `parallel`: a list of names of machines, or groups;
   - `end`: the outcome of the machine.
 - `on.<outcome>` of a state is the state that the outcome leads to: its name, or `{ to = "<state>", work = … }` for work on the way. That work goes on to the state with `ok`, and its other outcomes go where the machine's shared routes say.
 - `visits` of a state caps how many times one run enters it. A cap on a call caps the state that the call starts in.
@@ -49,9 +71,11 @@ machine run flow.toml start=other
 Each combines the description first, and says what cannot be combined.
 
 - `check` says what is wrong with the flat machine, one thing on each line of the standard error.
-- `explore` prints a line of JSON for each outcome that the machine can end with: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and the outcome of its work, as `build:ok`, and the end state is last. Then come the states that no path reaches, the routes that no path takes, and `"cut-short"` when there were too many paths to see them all.
+- `explore` prints a line of JSON for each outcome that the machine can end with: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and its outcome, as `build:ok`, and the end state is last. Then come the states that no path reaches, the routes that no path takes, and `"cut-short"` when there were too many paths to see them all.
 - `flatten` prints the flat machine as JSON.
-- `run` runs the machine, with each work as a shell command, once it passes every check: one that does not route both `ok` and `fail` from a state with work is refused too. It prints a line of JSON when a state starts, with the outcome of its work, and with the outcome of the machine. What the commands write goes to the standard error.
+- `run` runs the machine, once it passes every check, with each work as a shell command. A state whose command can end with an outcome that it does not route is refused too: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
+  - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
+  - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the outcome. An answer can come before its state waits. Once the input has ended, a wait ends with `timeout`.
 
 The command ends with 0 when it found nothing wrong, or when the machine it ran ended with `ok`, with 1 otherwise, and with 125 when it cannot read what it is given.
 
@@ -61,7 +85,7 @@ The command ends with 0 when it found nothing wrong, or when the machine it ran 
 
 ## Examples
 
-`cargo test` runs this example, and the same in code below it.
+`cargo test` runs these examples, and the same in code below the first.
 
 ### Write, check, fix, and publish
 
@@ -127,20 +151,20 @@ Running it does the work. The second check fails once, the fix removes the line 
 
 ```console
 $ machine run flow.toml
-{"state":"write"}
-{"outcome":"ok"}
-{"state":"verify/empty/look"}
-{"outcome":"ok"}
-{"state":"verify/todo/look"}
-{"outcome":"fail"}
-{"state":"fix"}
-{"outcome":"ok"}
-{"state":"verify/empty/look"}
-{"outcome":"ok"}
-{"state":"verify/todo/look"}
-{"outcome":"ok"}
-{"state":"verify/ok"}
-{"outcome":"ok"}
+{"start":"write"}
+{"state":"write","outcome":"ok"}
+{"start":"verify/empty/look"}
+{"state":"verify/empty/look","outcome":"ok"}
+{"start":"verify/todo/look"}
+{"state":"verify/todo/look","outcome":"fail"}
+{"start":"fix"}
+{"state":"fix","outcome":"ok"}
+{"start":"verify/empty/look"}
+{"state":"verify/empty/look","outcome":"ok"}
+{"start":"verify/todo/look"}
+{"state":"verify/todo/look","outcome":"ok"}
+{"start":"verify/ok"}
+{"state":"verify/ok","outcome":"ok"}
 {"ended":"ok"}
 $ cat published.txt
 hello
@@ -159,6 +183,8 @@ machine: a loop through `fix` passes no state with a cap of visits
 The work here is data that the caller reads: each state says the outcome it ends with, and the second check fails once.
 
 ```rust
+use std::sync::Mutex;
+
 use machine::{At, Description};
 use serde_json::json;
 
@@ -205,27 +231,90 @@ fn main() {
     assert_eq!(found.ends["ok"].paths, 7);
     assert_eq!(found.ends["fail"].paths, 30);
 
-    // A whole run, with the work done here.
-    let mut done = Vec::new();
-    let mut found_todo = false;
-    let ended = flat.run(|state, work| {
-        done.push(state.to_owned());
-        let fails = work == "look for a TODO" && !found_todo;
-        found_todo |= fails;
-        if fails { "fail" } else { "ok" }.to_owned()
-    });
+    // A whole run, with the work done here. It has no wait.
+    let done = Mutex::new(Vec::new());
+    let ended = flat.run(
+        |state, work| {
+            let mut done = done.lock().unwrap();
+            done.push(state.to_owned());
+            let first_look = work == "look for a TODO" && !done[..done.len() - 1].contains(&state.to_owned());
+            if first_look { "fail" } else { "ok" }.to_owned()
+        },
+        |_, _| unreachable!("nothing waits"),
+    );
     assert_eq!(ended.unwrap(), "ok");
-    assert_eq!(done.len(), 7);
+    assert_eq!(done.into_inner().unwrap().len(), 7);
 
     // Or one step at a time, from positions that change nothing.
     let start = flat.start().unwrap();
-    let At::Work { state, .. } = flat.at(&start) else { panic!("work first") };
-    assert_eq!(state, "write");
-    let failed = flat.next(&start, "fail").unwrap();
+    let At::Pending(tasks) = flat.at(&start) else { panic!("work first") };
+    assert_eq!(tasks[0].state, "write");
+    let failed = flat.next(&start, "write", "fail").unwrap();
     assert_eq!(flat.at(&failed), At::End("fail"));
     // An outcome that the state does not route is refused.
-    assert!(flat.next(&start, "maybe").is_err());
+    assert!(flat.next(&start, "write", "maybe").is_err());
 }
 ```
 
 </details>
+
+### Check side by side, then ask
+
+Two checks run at the same time, and the release waits for an answer once both have passed. The style check has an outcome of its own for one exit status, which stops the release.
+
+```toml
+# release.toml
+start = "release"
+
+[machines.release]
+start = "checks"
+on.fail = "stopped"
+
+[machines.release.states.checks]
+# Side by side: every machine under `checks`, joined once they all ended.
+parallel = ["checks/*"]
+on.ok = "approve"
+on.changes = "stopped"
+
+[machines.release.states.approve]
+# An outcome that comes from outside, which `machine run` reads on its
+# input, and `timeout` after an hour.
+wait = { about = "Release 1.2?", limit = "1h" }
+on.yes = "done"
+on.no = "stopped"
+on.timeout = "stopped"
+
+[machines.release.states.done]
+end = "ok"
+
+[machines.release.states.stopped]
+end = "fail"
+
+[machines."checks/build"]
+start = "run"
+states.run = { work = "sleep 0.2", on = { ok = "passed", fail = "failed" } }
+states.passed = { end = "ok" }
+states.failed = { end = "fail" }
+
+[machines."checks/style"]
+start = "run"
+# An exit status of 2 has an outcome of its own.
+states.run = { work = { command = "sleep 0.1", codes = { 2 = "changes" } }, on = { ok = "passed", fail = "failed", changes = "asked" } }
+states.passed = { end = "ok" }
+states.failed = { end = "fail" }
+states.asked = { end = "changes" }
+```
+
+Both checks start before either ends, in an order that varies, sorted here. The answer, typed here too, is read once the release waits for it:
+
+```console
+$ echo 'approve yes' | machine run release.toml | sed -n 1,2p | sort
+{"start":"checks/build/run"}
+{"start":"checks/style/run"}
+$ echo 'approve yes' | machine run release.toml | tail -n 3
+{"wait":"approve","about":"Release 1.2?"}
+{"state":"approve","outcome":"yes"}
+{"ended":"ok"}
+$ echo 'approve no' | machine run release.toml | tail -n 1
+{"ended":"fail"}
+```

@@ -1,20 +1,151 @@
-//! Work as shell commands: a line of text in each state, run by `/bin/sh`,
-//! whose exit status is its outcome.
+//! Running a flat machine to its end: its work and its waits are done by the
+//! caller, at the same time in the branches of a parallel state. And work as
+//! a shell command, whose exit status is its outcome.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 
 use serde_json::Value;
 
-use crate::{Flat, Step};
+use crate::{At, Does, Flat, Refused, Wait};
 
-/// Runs the work of a state as a shell command: `ok` when it exits with 0,
-/// and `fail` otherwise, or when it cannot start, which it says on the
-/// standard error. What the command writes goes to the standard error too,
-/// and it reads the standard input of the caller.
+impl Flat {
+    /// Runs the machine to its end, and returns the outcome it ends with.
+    /// `work` does the work of a state, and `wait` waits for the outcome of
+    /// a state that waits, each with the name of the state, and each gives
+    /// the outcome it ended with. The branches of a parallel state have
+    /// theirs done at the same time, each on a thread of its own.
+    pub fn run(
+        &self,
+        work: impl Fn(&str, &Value) -> String + Sync,
+        wait: impl Fn(&str, &Wait) -> String + Sync,
+    ) -> Result<String, Refused> {
+        thread::scope(|scope| {
+            let (done, results) = mpsc::channel();
+            let mut position = self.start()?;
+            let mut started = BTreeSet::new();
+            loop {
+                let tasks = match self.at(&position) {
+                    At::End(outcome) => return Ok(outcome.to_owned()),
+                    At::Pending(tasks) => tasks,
+                };
+                for task in tasks.into_iter().filter(|task| started.insert(task.state)) {
+                    let told = Told {
+                        state: task.state.to_owned(),
+                        done: Some(done.clone()),
+                    };
+                    let (work, wait) = (&work, &wait);
+                    scope.spawn(move || {
+                        let outcome = match task.does {
+                            Does::Work(what) => work(task.state, what),
+                            Does::Wait(what) => wait(task.state, what),
+                            Does::Parallel(_) | Does::End(_) => {
+                                unreachable!("a task works or waits")
+                            }
+                        };
+                        told.tell(outcome);
+                    });
+                }
+                let (state, outcome) = results.recv().expect("each task tells how it ended");
+                let Some(outcome) = outcome else {
+                    panic!("the work of the state `{state}` panicked");
+                };
+                started.remove(state.as_str());
+                position = self.next(&position, &state, &outcome)?;
+            }
+        })
+    }
+
+    /// What keeps the machine from running with [`shell`] as its work, with
+    /// the names involved: work that is not a command, and a state that does
+    /// not route each outcome that its command may end with: those of its
+    /// codes, `fail`, and `ok` unless a code gives 0 another one.
+    pub fn shell_check(&self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (name, step) in &self.states {
+            let codes = match &step.does {
+                Does::Work(work) => command(work).map(|(_, codes)| codes),
+                Does::Parallel(branches) => {
+                    wrong.extend(branches.iter().flat_map(Flat::shell_check));
+                    continue;
+                }
+                Does::Wait(_) | Does::End(_) => continue,
+            };
+            let Some(codes) = codes else {
+                wrong.push(format!("the work of `{name}` is not a command"));
+                continue;
+            };
+            let mut outcomes: BTreeSet<&str> = codes.values().map(String::as_str).collect();
+            outcomes.insert("fail");
+            if !codes.contains_key("0") {
+                outcomes.insert("ok");
+            }
+            for outcome in outcomes
+                .into_iter()
+                .filter(|outcome| !step.on.contains_key(*outcome))
+            {
+                wrong.push(format!(
+                    "the state `{name}` has no route for `{outcome}`, which its command may end with"
+                ));
+            }
+        }
+        wrong
+    }
+}
+
+/// Tells how the task of a state ended, or, when it panicked, that it did.
+struct Told {
+    state: String,
+    done: Option<Sender<(String, Option<String>)>>,
+}
+
+impl Told {
+    fn tell(mut self, outcome: String) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send((self.state.clone(), Some(outcome)));
+        }
+    }
+}
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        // It is dropped without having told only when its task panicked.
+        if let Some(done) = self.done.take() {
+            let _ = done.send((self.state.clone(), None));
+        }
+    }
+}
+
+/// The command of some work: a command line alone, or a table with the
+/// `command` and its `codes`, the outcome of each exit status that it names.
+fn command(work: &Value) -> Option<(&str, BTreeMap<String, String>)> {
+    if let Some(line) = work.as_str() {
+        return Some((line, BTreeMap::new()));
+    }
+    let line = work.get("command")?.as_str()?;
+    let codes = match work.get("codes") {
+        None => BTreeMap::new(),
+        Some(codes) => serde_json::from_value(codes.clone()).ok()?,
+    };
+    let known = work
+        .as_object()?
+        .keys()
+        .all(|key| key == "command" || key == "codes");
+    known.then_some((line, codes))
+}
+
+/// Runs some work as a shell command, with `/bin/sh`: the outcome that its
+/// codes give its exit status, or else `ok` for 0 and `fail` for anything
+/// else, or when it cannot start, which it says on the standard error. The
+/// work is a command line, or a table with the `command` and its `codes`.
+/// What the command writes goes to the standard error, and it reads the
+/// standard input of the caller.
 pub fn shell(work: &Value) -> String {
-    let Some(line) = work.as_str() else {
-        eprintln!("machine: the work {work} is not a command line");
+    let Some((line, codes)) = command(work) else {
+        eprintln!("machine: the work {work} is not a command");
         return "fail".to_owned();
     };
     let ran = Command::new("/bin/sh")
@@ -22,35 +153,14 @@ pub fn shell(work: &Value) -> String {
         .stdout(Stdio::from(io::stderr()))
         .status();
     match ran {
-        Ok(status) if status.success() => "ok".to_owned(),
-        Ok(_) => "fail".to_owned(),
+        Ok(status) => {
+            let code = status.code().map(|code| code.to_string());
+            let named = code.as_ref().and_then(|code| codes.get(code)).cloned();
+            named.unwrap_or_else(|| if status.success() { "ok" } else { "fail" }.to_owned())
+        }
         Err(error) => {
             eprintln!("machine: {line}: {error}");
             "fail".to_owned()
         }
-    }
-}
-
-impl Flat {
-    /// What keeps the machine from running with [`shell`], with the names
-    /// involved: work that is not a command line, and a state that does not
-    /// route both `ok` and `fail`, the two outcomes that a command has.
-    pub fn shell_check(&self) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (name, step) in &self.states {
-            let Step::Work { work, on, .. } = step else {
-                continue;
-            };
-            if !work.is_string() {
-                wrong.push(format!("the work of `{name}` is not a command line"));
-            }
-            for outcome in ["ok", "fail"]
-                .into_iter()
-                .filter(|outcome| !on.contains_key(*outcome))
-            {
-                wrong.push(format!("the state `{name}` has no route for `{outcome}`, which its command may end with"));
-            }
-        }
-        wrong
     }
 }
