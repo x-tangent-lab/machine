@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use humantime_serde::re::humantime;
 use serde_json::Value;
 
-use crate::combine::under;
+use crate::combine::placed;
 use crate::{Call, Does, EXHAUSTED, Flat, OTHER, Step, TIMEOUT};
 
 impl Flat {
@@ -22,9 +22,10 @@ impl Flat {
     /// - each route is an arrow with its outcome, dashed for `exhausted`,
     ///   `timeout` and `other`;
     /// - the states that a call copied in are in a box named after the
-    ///   calling state and the machine, as `verify: checks/todo`;
+    ///   calling state and the machine, with the item it runs for, as
+    ///   `verify: todo` or `round: bot (claude)`;
     /// - a parallel state is a box that holds a dashed box for each of its
-    ///   machines;
+    ///   machines, and each of their items;
     /// - a state shows its full name when the pointer is on it, with its
     ///   work, or what it waits for.
     pub fn graph(&self) -> String {
@@ -61,7 +62,7 @@ impl Flat {
             open.truncate(kept);
             for call in &step.within[kept..] {
                 let caller = short(&call.state, &inside(prefix, &open));
-                let label = format!("{caller}: {}", call.machine);
+                let label = format!("{caller}: {}", named(&call.machine, &call.item));
                 let cluster = next(ids);
                 dot.push_str(&format!(
                     "subgraph cluster_{cluster} {{\nlabel={} style=rounded\n",
@@ -142,9 +143,10 @@ impl Flat {
             dot.push_str(&format!(
                 "subgraph cluster_{} {{\nlabel={} style=dashed\n",
                 next(ids),
-                quoted(&branch.machine)
+                quoted(&named(&branch.machine, &branch.item))
             ));
-            branch.draw(&under(name, &branch.machine), ids, dot);
+            let item = branch.item.as_deref();
+            branch.draw(&placed(name, &branch.machine, item), ids, dot);
             dot.push_str("}\n");
         }
         dot.push_str("}\n");
@@ -161,8 +163,16 @@ fn next(ids: &mut usize) -> usize {
 /// machine's own states, outside any.
 fn inside(prefix: &str, open: &[&Call]) -> String {
     match open.last() {
-        Some(call) => under(&call.state, &call.machine),
+        Some(call) => placed(&call.state, &call.machine, call.item.as_deref()),
         None => prefix.to_owned(),
+    }
+}
+
+/// A machine, with the item that it runs for, as in `bot (claude)`.
+fn named(machine: &str, item: &Option<String>) -> String {
+    match item {
+        Some(item) => format!("{machine} ({item})"),
+        None => machine.to_owned(),
     }
 }
 

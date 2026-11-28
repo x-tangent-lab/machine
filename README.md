@@ -13,17 +13,21 @@ Describe state machines, combine them, check them, explore every path they can t
 
   Or it does nothing yet: it is open, and another file fills it with any of these. Its routes say which outcomes it takes.
 - Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself. Route `other` for any outcome that a state does not route: an answer, or a label, that is none of those it expects.
+- Give values to work and waits: `{{NAME}}` in the text of a state's work, or of what a wait is about, stands for the value of that name. The description gives values to every state, a state gives its own to what it does and to the machines it runs, and each item of a state that runs its machines once for each item gives its own to that run. Values are filled in when the machines are combined, and a name that no value gives is refused before anything runs.
 - Cap how many times one run may enter a state. Once it has, entering it again takes the outcome `exhausted` instead, which the state routes like any other.
 - Combine machines into one flat machine:
   - A call copies each machine it names in, where it is made, one after the other in its order, until one ends with another outcome than `ok`. A call of none passes with `ok`.
   - Machines side by side end with `ok` when they all did, and with the first other outcome, in their order, otherwise.
   - Any machine fits a state that routes each outcome it ends with. The state can give some of them new names, so that a machine fits where its names differ.
-  - A state of a called machine, or of a machine side by side, is named by its place, as `verify/lint/run`.
+  - A state with items runs its machines once for each item, in the order of their names: one after the other for a call, side by side for machines in parallel.
+  - A state of a called machine, or of a machine side by side, is named by its place, as `verify/lint/run`, with the item it runs for after the machine's name.
 - Refuse what cannot be combined, with the names involved:
   - a machine or a state that is not there;
   - a call that calls itself again;
   - an outcome of a called machine, or of one side by side, that its state does not route;
   - a new name for an outcome that the machine does not end with, or that the state does not route;
+  - a `{{NAME}}` that no value gives;
+  - items on a state that runs no machine;
   - a state that does more than one thing.
 - Check the flat machine and each machine side by side:
   - every state can reach an end;
@@ -41,7 +45,7 @@ Describe state machines, combine them, check them, explore every path they can t
 ## What it does not do
 
 - Know what work means, but for a shell command, or what a wait is for. Both are data that the caller gives a meaning to.
-- Pass values to a called machine, or let work name what it hands on to the next state.
+- Let work name a value that it hands on to the next state: values are filled in when the machines are combined, before anything runs.
 - Route an outcome back to the state that ended with it in a shared route.
 - Limit how long work takes. A wait has a limit.
 - Let machines side by side tell each other anything, or join them in another way than on all of them.
@@ -52,6 +56,7 @@ Describe state machines, combine them, check them, explore every path they can t
 A description is a chain of TOML files and operations, which the `cli-support` crate reads.
 
 - `start` is the name of the machine to start.
+- `values.<NAME>` is a value that every state is given: text, a number or a boolean.
 - `[machines.<name>]` is a machine.
 - `start` of a machine is its start state, and `[machines.<name>.states.<state>]` is one of its states, with one of these, or none for an open state:
   - `work`: any value, which the caller reads. The command runs a command line, or a table with the `command` and its `codes`, which give exit statuses an outcome each, as `{ 2 = "changes" }`;
@@ -61,6 +66,8 @@ A description is a chain of TOML files and operations, which the `cli-support` c
   - `end`: the outcome of the machine.
 - `on.<outcome>` of a state is the state that the outcome leads to: its name, or `{ to = "<state>", work = … }` for work on the way. That work goes on to the state with `ok`, and its other outcomes go where the machine's shared routes say. `on.other` takes each outcome that has no route of its own.
 - `visits` of a state caps how many times one run enters it. A cap on a call counts the entries of the call.
+- `values.<NAME>` of a state is a value for what it does, the work of its routes and the machines it runs, over the one that it is given.
+- `each.<item>.<NAME>` of a state that calls machines, or runs them side by side, is an item with its values: the state runs its machines once for each.
 - `on.<outcome>` of a machine is a shared route, for each of its states that does not route that outcome itself. It reaches no state of a machine that it calls.
 
 ## The command
@@ -351,26 +358,31 @@ fn main() {
 
 ### Check side by side, then ask
 
-Two checks run at the same time, and the release waits for an answer once both have passed. The style check has an outcome of its own for one exit status, which stops the release. An answer that is none of those the release expects asks again, three times at most.
+The same check runs twice at the same time, once for each of its items, with a command of its own, and the release waits for an answer once both have passed. The check has an outcome of its own for one exit status, which stops the release. An answer that is none of those the release expects asks again, three times at most. The question names the version, a value that the command line can change.
 
 ```toml
 # release.toml
 start = "release"
+# A value, which `{{VERSION}}` stands for. It is a default, which a later
+# file or the command line can replace.
+values.VERSION = "1.2"
 
 [machines.release]
 start = "checks"
 on.fail = "stopped"
 
 [machines.release.states.checks]
-# Side by side: these machines, joined once they all ended.
-parallel = ["build", "style"]
+# Side by side: the machine `check` once for each item, with its values.
+parallel = ["check"]
+each.build.COMMAND = "sleep 0.2"
+each.style.COMMAND = "sleep 0.1"
 on.ok = "approve"
 on.changes = "stopped"
 
 [machines.release.states.approve]
 # An outcome that comes from outside, which `machine run` reads on its
 # input, and `timeout` after an hour.
-wait = { about = "Release 1.2?", limit = "1h" }
+wait = { about = "Release {{VERSION}}?", limit = "1h" }
 visits = 3
 on.exhausted = "stopped"
 on.yes = "done"
@@ -385,16 +397,10 @@ end = "ok"
 [machines.release.states.stopped]
 end = "fail"
 
-[machines.build]
-start = "run"
-states.run = { work = "sleep 0.2", on = { ok = "passed", fail = "failed" } }
-states.passed = { end = "ok" }
-states.failed = { end = "fail" }
-
-[machines.style]
+[machines.check]
 start = "run"
 # An exit status of 2 has an outcome of its own.
-states.run = { work = { command = "sleep 0.1", codes = { 2 = "changes" } }, on = { ok = "passed", fail = "failed", changes = "asked" } }
+states.run = { work = { command = "{{COMMAND}}", codes = { 2 = "changes" } }, on = { ok = "passed", fail = "failed", changes = "asked" } }
 states.passed = { end = "ok" }
 states.failed = { end = "fail" }
 states.asked = { end = "changes" }
@@ -404,8 +410,8 @@ Both checks start before either ends, in an order that varies, sorted here. The 
 
 ```console
 $ echo 'approve yes' | machine run release.toml | sed -n 1,2p | sort
-{"start":"checks/build/run"}
-{"start":"checks/style/run"}
+{"start":"checks/check/build/run"}
+{"start":"checks/check/style/run"}
 $ echo 'approve yes' | machine run release.toml | tail -n 3
 {"wait":"approve","about":"Release 1.2?"}
 {"state":"approve","outcome":"yes"}
@@ -418,4 +424,13 @@ $ printf 'approve maybe\napprove yes\n' | machine run release.toml | tail -n 5
 {"wait":"approve","about":"Release 1.2?"}
 {"state":"approve","outcome":"yes"}
 {"ended":"ok"}
+```
+
+A value on the command line replaces the one of the file, and one that no file gives is refused:
+
+```console
+$ echo 'approve yes' | machine run release.toml values.VERSION=1.3 | grep wait
+{"wait":"approve","about":"Release 1.3?"}
+$ machine check release.toml -values.VERSION
+machine: the state `approve` uses `{{VERSION}}`, which no value gives
 ```

@@ -5,12 +5,14 @@ mod combine;
 mod explore;
 mod graph;
 mod run;
+mod values;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
@@ -24,6 +26,30 @@ pub struct Description {
     /// The name of the machine to start.
     pub start: String,
     pub machines: BTreeMap<String, Machine>,
+    /// The values that every state is given, unless a state that runs it
+    /// gives another.
+    #[serde(default)]
+    pub values: Values,
+}
+
+/// Values under their names, which `{{NAME}}` stands for in the text of
+/// work, and of what a wait is about. A value is written as text, a number
+/// or a boolean, and stands as it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Values(pub BTreeMap<String, String>);
+
+impl<'de> Deserialize<'de> for Values {
+    fn deserialize<D: Deserializer<'de>>(data: D) -> Result<Values, D::Error> {
+        let written = BTreeMap::<String, Value>::deserialize(data)?;
+        let each = written.into_iter().map(|(name, value)| match value {
+            Value::String(text) => Ok((name, text)),
+            Value::Number(_) | Value::Bool(_) => Ok((name, value.to_string())),
+            _ => Err(D::Error::custom(format!(
+                "the value `{name}` is not text, a number or a boolean"
+            ))),
+        });
+        each.collect::<Result<_, _>>().map(Values)
+    }
 }
 
 /// One machine: its states, the one it starts in, and the routes that its
@@ -69,6 +95,15 @@ pub struct State {
     /// place of its own.
     #[serde(default)]
     pub rename: BTreeMap<String, BTreeMap<String, String>>,
+    /// Values for what the state does, its routes' work and the machines
+    /// it runs, over those that it is given.
+    #[serde(default)]
+    pub values: Values,
+    /// Items, each with values over those of the state: the state runs its
+    /// machines once for each, in the order of their names, one after the
+    /// other for a call and side by side for machines in parallel. None
+    /// runs nothing, and passes with `ok`.
+    pub each: Option<BTreeMap<String, Values>>,
     /// Where each outcome leads.
     #[serde(default)]
     pub on: BTreeMap<String, Route>,
@@ -148,13 +183,17 @@ pub(crate) fn routed<'a>(on: &'a BTreeMap<String, String>, outcome: &str) -> Opt
 ///
 /// A state of a called machine, or of a machine that runs in parallel, is
 /// named by its place: the state that calls it, the last part of the
-/// machine's name, then its own name, as in `verify/lint/run`. The work of
-/// a route is a state named after the state it leaves and the outcome, as
-/// in `build/ok`. Names are so unique across branches too.
+/// machine's name, the item it runs for if there is one, then its own name,
+/// as in `verify/lint/run`. The work of a route is a state named after the
+/// state it leaves and the outcome, as in `build/ok`. Names are so unique
+/// across branches too. Its work and waits have their values filled in.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Flat {
     /// The name of the machine that it is made from.
     machine: String,
+    /// The item that it runs for, as a branch of a state with items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item: Option<String>,
     start: String,
     states: BTreeMap<String, Step>,
 }
@@ -174,11 +213,14 @@ pub struct Step {
 }
 
 /// A call that copied a machine in: the state that makes it, by its name in
-/// the flat machine, and the machine that it copied.
+/// the flat machine, the machine that it copied, and the item that it runs
+/// it for, if the state has items.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Call {
     pub state: String,
     pub machine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 /// What a state of a flat machine does.

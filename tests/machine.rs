@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use machine::{At, Description, Does, Flat, Machine, Route, State, Stopped, Wait};
+use machine::{At, Description, Does, Flat, Machine, Route, State, Stopped, Values, Wait};
 use serde_json::json;
 
 /// A route to a state.
@@ -63,7 +63,11 @@ fn description(machines: Vec<(&str, Machine)>) -> Description {
         .into_iter()
         .map(|(name, machine)| (name.to_owned(), machine))
         .collect();
-    Description { start, machines }
+    Description {
+        start,
+        machines,
+        values: Values::default(),
+    }
 }
 
 /// A check that ends with `ok` when it passes, `fail` otherwise.
@@ -831,4 +835,118 @@ fn filling_open_states_with_machines_that_fit_keeps_the_checks_passing() {
     }
     // The generator fills enough machines to say something.
     assert!(filled > 1_000, "{filled}");
+}
+
+/// `{{NAME}}` in any text of work, of the work of a route, or of what a
+/// wait is about, stands for its value: the description's, under a state's
+/// own, under an item's. Anything else between braces stays as it is, and
+/// a name that no value gives is refused, with its state.
+#[test]
+fn values_fill_the_text_of_work_and_waits() {
+    let written = |values: serde_json::Value| {
+        let description: Description = serde_json::from_value(json!({
+            "start": "main",
+            "values": values,
+            "machines": {
+                "main": {"start": "go", "states": {
+                    "go": {
+                        "call": ["inner"],
+                        "values": {"WHO": "the state"},
+                        "on": {"ok": {"to": "ask", "work": "publish {{PR}}"}},
+                    },
+                    "ask": {
+                        "wait": {"about": {"text": "Merge #{{PR}}?", "for": ["{{WHO}}"]}},
+                        "on": {"yes": "done"},
+                    },
+                    "done": {"end": "ok"},
+                }},
+                "inner": {"start": "run", "states": {
+                    "run": {
+                        "work": {"command": "gh pr ready {{PR}} {{WHO}}", "codes": {"2": "{{.Id}} {{ PR }} {PR} {{PR} {{"}},
+                        "on": {"ok": "done", "fail": "done"},
+                    },
+                    "done": {"end": "ok"},
+                }},
+            },
+        }))
+        .unwrap();
+        description.flatten()
+    };
+    let flat = written(json!({"PR": 108, "WHO": "the description"})).unwrap();
+    let states = flat.states();
+    let work = json!({"command": "gh pr ready 108 the state", "codes": {"2": "{{.Id}} {{ PR }} {PR} {{PR} {{"}});
+    assert_eq!(states["go/inner/run"].does, Does::Work(work));
+    assert_eq!(states["go/ok"].does, Does::Work(json!("publish 108")));
+    let Does::Wait(wait) = &states["ask"].does else {
+        panic!("a wait")
+    };
+    // The state's own value is for what it runs, and the wait is given
+    // the description's.
+    let about = json!({"text": "Merge #108?", "for": ["the description"]});
+    assert_eq!(wait.about, Some(about));
+    assert_eq!(
+        written(json!({"WHO": true})).unwrap_err(),
+        [
+            "the state `ask` uses `{{PR}}`, which no value gives",
+            "the state `go` uses `{{PR}}`, which no value gives",
+            "the state `go/inner/run` uses `{{PR}}`, which no value gives",
+        ]
+    );
+}
+
+/// A state with items runs its machines once for each, in the order of
+/// their names, with the item's values: one after the other in a call,
+/// side by side in parallel, each in a box of its own in the graph. Items
+/// of none run nothing, and items on a state that runs no machine are
+/// refused.
+#[test]
+fn items_run_the_machines_of_a_state_once_for_each() {
+    let flatten = |go: serde_json::Value| {
+        let description: Description = serde_json::from_value(json!({
+            "start": "main",
+            "machines": {
+                "main": {"start": "go", "states": {
+                    "go": go,
+                    "done": {"end": "ok"},
+                    "stopped": {"end": "fail"},
+                }},
+                "bot": {"start": "look", "states": {
+                    "look": {"work": "review as {{BOT}}", "on": {"ok": "done", "fail": "failed"}},
+                    "done": {"end": "ok"},
+                    "failed": {"end": "fail"},
+                }},
+            },
+        }))
+        .unwrap();
+        description.flatten()
+    };
+    let each = json!({"two": {"BOT": "codex"}, "one": {"BOT": "claude"}});
+    let on = json!({"ok": "done", "fail": "stopped"});
+    let call = flatten(json!({"call": ["bot"], "each": each, "on": on})).unwrap();
+    let (ended, done) = run(&call, &BTreeMap::new());
+    assert_eq!(ended, "ok");
+    assert_eq!(done, ["go/bot/one/look", "go/bot/two/look"]);
+    let work = &call.states()["go/bot/two/look"].does;
+    assert_eq!(work, &Does::Work(json!("review as codex")));
+    assert!(call.graph().contains("label=\"go: bot (one)\""));
+
+    let parallel = flatten(json!({"parallel": ["bot"], "each": each, "on": on})).unwrap();
+    let Does::Parallel(branches) = &parallel.states()["go"].does else {
+        panic!("side by side")
+    };
+    assert_eq!(branches.len(), 2);
+    let position = parallel.start().unwrap();
+    let At::Pending(tasks) = parallel.at(&position) else {
+        panic!("both look")
+    };
+    let states: Vec<&str> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(states, ["go/bot/one/look", "go/bot/two/look"]);
+    assert!(parallel.graph().contains("label=\"bot (two)\""));
+
+    let none = flatten(json!({"call": ["bot"], "each": {}, "on": on})).unwrap();
+    assert_eq!(run(&none, &BTreeMap::new()), ("ok".into(), Vec::new()));
+    assert_eq!(
+        flatten(json!({"work": "x", "each": each, "on": on})).unwrap_err(),
+        ["the state `go` has items, and runs no machine"]
+    );
 }

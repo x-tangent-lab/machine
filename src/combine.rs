@@ -13,13 +13,21 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Call, Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step, routed};
+use crate::values::Filling;
+use crate::{Call, Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step, Wait, routed};
 
 /// A state of the first pass.
 enum Copied {
     Step(Step),
     /// A state that passes the run on to another one at once.
     Jump(String),
+}
+
+/// What the copies of a machine are under: the calls that copy it in, and
+/// the values that its states are given.
+struct Under {
+    within: Vec<Call>,
+    values: BTreeMap<String, String>,
 }
 
 /// What the first pass makes.
@@ -45,22 +53,29 @@ impl Description {
     /// machine that is not there, a state that is not there, a call that
     /// calls itself again, an outcome of a called machine that its call
     /// does not route, a new name for an outcome that the machine does not
-    /// end with, or that the state does not route, and a state that does
+    /// end with, or that the state does not route, a value that no one
+    /// gives, items on a state that runs no machine, and a state that does
     /// more than one thing. A state that does nothing stays open.
     pub fn flatten(&self) -> Result<Flat, Vec<String>> {
-        self.build(&self.start, "", &mut Vec::new())
+        self.build(&self.start, "", &self.values.0, &mut Vec::new())
     }
 
     /// The flat machine of a machine, whose states are named under a
-    /// prefix, and which the machines of `calling` call.
+    /// prefix and given these values, and which the machines of `calling`
+    /// call.
     fn build(
         &self,
         name: &str,
         prefix: &str,
+        values: &BTreeMap<String, String>,
         calling: &mut Vec<String>,
     ) -> Result<Flat, Vec<String>> {
         let mut copies = Copies::default();
-        let start = self.copy(name, prefix, None, &[], calling, &mut copies);
+        let under = Under {
+            within: Vec::new(),
+            values: values.clone(),
+        };
+        let start = self.copy(name, prefix, None, &under, calling, &mut copies);
         let Copies { states, mut wrong } = copies;
         if !wrong.is_empty() {
             return Err(wrong);
@@ -102,6 +117,7 @@ impl Description {
         match (start, wrong.is_empty()) {
             (Some(start), true) => Ok(Flat {
                 machine: name.to_owned(),
+                item: None,
                 start,
                 states: flat,
             }),
@@ -111,14 +127,13 @@ impl Description {
 
     /// Copies the machine of this name under a prefix, and returns the name
     /// that its start state has there. `exits` are where its ends lead, for
-    /// a called machine, by their outcome, and `within` the calls that copy
-    /// it in.
+    /// a called machine, by their outcome.
     fn copy(
         &self,
         name: &str,
         prefix: &str,
         exits: Option<&BTreeMap<String, String>>,
-        within: &[Call],
+        under: &Under,
         calling: &mut Vec<String>,
         copies: &mut Copies,
     ) -> Option<String> {
@@ -138,7 +153,7 @@ impl Description {
             name,
             machine,
             prefix,
-            within,
+            under,
         };
         for (state, written) in &machine.states {
             let copied = self.copy_state(&place, state, written, exits, calling, copies);
@@ -170,9 +185,13 @@ impl Description {
             name,
             machine,
             prefix,
-            within,
+            under,
         } = place;
         let here = format!("{prefix}{state}");
+        // The values that it is given, and its own over them.
+        let mut values = under.values.clone();
+        values.extend(written.values.0.clone());
+        let mut filling = Filling::new(values);
         // Its own routes, then those of its machine that it does not have.
         let mut routes: BTreeMap<String, String> = BTreeMap::new();
         for (outcome, route) in written.on.iter().chain(&machine.on) {
@@ -180,8 +199,18 @@ impl Description {
                 continue;
             }
             let shared = !written.on.contains_key(outcome);
-            let to = place.route(&here, outcome, route, shared, copies)?;
+            let to = place.route(&here, outcome, route, shared, &mut filling, copies)?;
             routes.insert(outcome.clone(), to);
+        }
+        let work = written.work.as_ref().map(|work| filling.fill(work));
+        let wait = written.wait.as_ref().map(|wait| Wait {
+            about: wait.about.as_ref().map(|about| filling.fill(about)),
+            limit: wait.limit,
+        });
+        for name in &filling.missing {
+            copies.wrong.push(format!(
+                "the state `{here}` uses `{{{{{name}}}}}`, which no value gives"
+            ));
         }
         let doing = [
             written.work.is_some(),
@@ -208,6 +237,12 @@ impl Description {
                 "the state `{here}` renames outcomes of `{machine}`, which it does not run"
             ));
         }
+        let runs_machines = written.call.is_some() || written.parallel.is_some();
+        if written.each.is_some() && does == 1 && !runs_machines {
+            copies
+                .wrong
+                .push(format!("the state `{here}` has items, and runs no machine"));
+        }
         if written.visits == Some(0) {
             copies.wrong.push(format!(
                 "the state `{here}` may be entered `0` times, which is never"
@@ -218,17 +253,17 @@ impl Description {
                 does,
                 on: routes.clone(),
                 visits: written.visits,
-                within: within.to_vec(),
+                within: under.within.clone(),
             }))
         };
         if does == 0 {
             return step(Does::Open {});
         }
-        if let Some(work) = &written.work {
-            return step(Does::Work(work.clone()));
+        if let Some(work) = work {
+            return step(Does::Work(work));
         }
-        if let Some(wait) = &written.wait {
-            return step(Does::Wait(wait.clone()));
+        if let Some(wait) = wait {
+            return step(Does::Wait(wait));
         }
         if let Some(outcome) = &written.end {
             let Some(exits) = exits else {
@@ -236,7 +271,7 @@ impl Description {
                     does: Does::End(outcome.clone()),
                     on: BTreeMap::new(),
                     visits: None,
-                    within: within.to_vec(),
+                    within: under.within.clone(),
                 };
                 return Some(Copied::Step(end));
             };
@@ -252,11 +287,18 @@ impl Description {
             ));
             return None;
         }
-        if let Some(parallel) = &written.parallel {
-            let does = self.parallel(&here, parallel, &written.rename, &routes, calling, copies)?;
+        if written.parallel.is_some() {
+            let values = &filling.values;
+            let does = self.parallel(&here, written, values, &routes, calling, copies)?;
             return step(does);
         }
         let called = written.call.as_deref().unwrap_or_default();
+        let items = items(written, &filling.values).into_iter();
+        let runs = items.flat_map(|(item, values)| {
+            let each = called.iter();
+            each.map(move |machine| (machine, item.clone(), values.clone()))
+        });
+        let runs: Vec<_> = runs.collect();
         // Each machine goes on to the next one when it ends with `ok`: they
         // are copied from the last, whose `ok` is that of the call, so that
         // each knows where the next one starts.
@@ -266,7 +308,8 @@ impl Description {
             ));
             return None;
         };
-        for machine in called.iter().rev() {
+        for (machine, item, values) in runs.iter().rev() {
+            let machine: &String = machine;
             let mut exits = routes.clone();
             exits.insert("ok".to_owned(), ok);
             let rename = written.rename.get(machine);
@@ -277,15 +320,20 @@ impl Description {
                 let to = routed(&before, renamed).expect("a new name that the state routes");
                 exits.insert(outcome.clone(), to.clone());
             }
-            let mut inner = within.to_vec();
-            inner.push(Call {
+            let mut within = under.within.clone();
+            within.push(Call {
                 state: here.clone(),
                 machine: machine.clone(),
+                item: item.clone(),
             });
+            let inner = Under {
+                within,
+                values: values.clone(),
+            };
             // A call that cannot be copied has said why.
             ok = self.copy(
                 machine,
-                &under(&here, machine),
+                &placed(&here, machine, item.as_deref()),
                 Some(&exits),
                 &inner,
                 calling,
@@ -295,7 +343,7 @@ impl Description {
         match written.visits {
             // A call with a cap stays a state of its own, which counts the
             // entries of the call and goes on at once to where it starts.
-            Some(cap) if !called.is_empty() => {
+            Some(cap) if !runs.is_empty() => {
                 let mut on = BTreeMap::from([("ok".to_owned(), ok)]);
                 if let Some(exhausted) = routed(&routes, EXHAUSTED) {
                     on.insert(EXHAUSTED.to_owned(), exhausted.clone());
@@ -304,7 +352,7 @@ impl Description {
                     does: Does::Call {},
                     on,
                     visits: Some(cap),
-                    within: within.to_vec(),
+                    within: under.within.clone(),
                 }))
             }
             _ => Some(Copied::Jump(ok)),
@@ -351,13 +399,14 @@ impl Description {
     }
 
     /// The branches of a parallel state: the flat machine of each machine it
-    /// names, in their order, with its outcomes renamed. Each outcome that a
-    /// branch can end with, and `ok`, must have a route.
+    /// names, in their order, for each of its items, with its outcomes
+    /// renamed and its values. Each outcome that a branch can end with, and
+    /// `ok`, must have a route.
     fn parallel(
         &self,
         here: &str,
-        parallel: &[String],
-        renames: &BTreeMap<String, BTreeMap<String, String>>,
+        written: &State,
+        values: &BTreeMap<String, String>,
         routes: &BTreeMap<String, String>,
         calling: &mut Vec<String>,
         copies: &mut Copies,
@@ -365,14 +414,22 @@ impl Description {
         let mut branches = Vec::new();
         let mut outcomes = vec!["ok".to_owned()];
         let mut built = true;
-        for machine in parallel {
-            let rename = renames.get(machine);
+        let parallel = written.parallel.as_deref().unwrap_or_default();
+        let items = items(written, values).into_iter();
+        let runs = items.flat_map(|(item, values)| {
+            let each = parallel.iter();
+            each.map(move |machine| (machine, item.clone(), values.clone()))
+        });
+        for (machine, item, values) in runs {
+            let rename = written.rename.get(machine);
             if self.fits(here, machine, rename, routes, copies).is_none() {
                 built = false;
                 continue;
             }
-            match self.build(machine, &under(here, machine), calling) {
+            let prefix = placed(here, machine, item.as_deref());
+            match self.build(machine, &prefix, &values, calling) {
                 Ok(mut branch) => {
+                    branch.item = item;
                     for step in branch.states.values_mut() {
                         if let Does::End(outcome) = &mut step.does {
                             if let Some(renamed) = rename.and_then(|rename| rename.get(outcome)) {
@@ -403,20 +460,41 @@ impl Description {
     }
 }
 
+/// The runs of the machines of a state: once with its values, or once for
+/// each of its items, in the order of their names, with the item's values
+/// over them.
+fn items(
+    written: &State,
+    values: &BTreeMap<String, String>,
+) -> Vec<(Option<String>, BTreeMap<String, String>)> {
+    let Some(each) = &written.each else {
+        return vec![(None, values.clone())];
+    };
+    let each = each.iter().map(|(item, own)| {
+        let mut values = values.clone();
+        values.extend(own.0.clone());
+        (Some(item.clone()), values)
+    });
+    each.collect()
+}
+
 /// The prefix of the states of a machine that a state calls or runs: the
-/// state, then the last part of the machine's name.
-pub(crate) fn under(here: &str, called: &str) -> String {
+/// state, the last part of the machine's name, then the item it runs for.
+pub(crate) fn placed(here: &str, called: &str, item: Option<&str>) -> String {
     let leaf = called.rsplit('/').next().unwrap_or(called);
-    format!("{here}/{leaf}/")
+    match item {
+        Some(item) => format!("{here}/{leaf}/{item}/"),
+        None => format!("{here}/{leaf}/"),
+    }
 }
 
 /// The machine that a state is copied from, the prefix of its copies, and
-/// the calls that copy it in.
+/// what they are under.
 struct Place<'a> {
     name: &'a str,
     machine: &'a Machine,
     prefix: &'a str,
-    within: &'a [Call],
+    under: &'a Under,
 }
 
 impl Place<'_> {
@@ -429,6 +507,7 @@ impl Place<'_> {
         outcome: &str,
         route: &Route,
         shared: bool,
+        filling: &mut Filling,
         copies: &mut Copies,
     ) -> Option<String> {
         let Place {
@@ -455,23 +534,24 @@ impl Place<'_> {
             return None;
         }
         let hidden = format!("{here}/{outcome}");
+        let work = filling.fill(work);
         copies.keep(hidden.clone(), Copied::Step(self.work(to, work)));
         Some(hidden)
     }
 
     /// The state of the work of a route: `ok` goes to the route's state, and
     /// the rest as the machine's shared routes say.
-    fn work(&self, to: String, work: &Value) -> Step {
+    fn work(&self, to: String, work: Value) -> Step {
         let shared = self.machine.on.iter();
         let mut on: BTreeMap<String, String> = shared
             .map(|(outcome, route)| (outcome.clone(), format!("{}{}", self.prefix, route.to)))
             .collect();
         on.insert("ok".to_owned(), to);
         Step {
-            does: Does::Work(work.clone()),
+            does: Does::Work(work),
             on,
             visits: None,
-            within: self.within.to_vec(),
+            within: self.under.within.clone(),
         }
     }
 }
