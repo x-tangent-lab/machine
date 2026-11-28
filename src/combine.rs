@@ -3,16 +3,17 @@
 //! the flat machine of each branch of a parallel state.
 //!
 //! It goes in two passes. The first copies each state under the name of its
-//! place, and makes each state that only passes the run on, a call or the
-//! end of a called machine, a jump to where the run goes, and each state
-//! keeps the calls that copied it in. The second follows the jumps, so that
-//! only work, waits, parallel states and ends are left.
+//! place, and makes each state that only passes the run on, a call without
+//! a cap or the end of a called machine, a jump to where the run goes, and
+//! each state keeps the calls that copied it in. The second follows the
+//! jumps, so that only work, waits, parallel states, capped calls, open
+//! states and ends are left.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Call, Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step};
+use crate::{Call, Description, Does, EXHAUSTED, Flat, Machine, Route, State, Step, routed};
 
 /// A state of the first pass.
 enum Copied {
@@ -25,9 +26,6 @@ enum Copied {
 #[derive(Default)]
 struct Copies {
     states: BTreeMap<String, Copied>,
-    /// The caps of calling states, which go to the state that each call
-    /// starts in, with where their `exhausted` leads.
-    caps: Vec<(String, u32, Option<String>)>,
     wrong: Vec<String>,
 }
 
@@ -46,7 +44,9 @@ impl Description {
     /// The errors say each thing that is wrong, with the names involved: a
     /// machine that is not there, a state that is not there, a call that
     /// calls itself again, an outcome of a called machine that its call
-    /// does not route, and a state that does not do exactly one thing.
+    /// does not route, a new name for an outcome that the machine does not
+    /// end with, or that the state does not route, and a state that does
+    /// more than one thing. A state that does nothing stays open.
     pub fn flatten(&self) -> Result<Flat, Vec<String>> {
         self.build(&self.start, "", &mut Vec::new())
     }
@@ -61,11 +61,7 @@ impl Description {
     ) -> Result<Flat, Vec<String>> {
         let mut copies = Copies::default();
         let start = self.copy(name, prefix, None, &[], calling, &mut copies);
-        let Copies {
-            states,
-            caps,
-            mut wrong,
-        } = copies;
+        let Copies { states, mut wrong } = copies;
         if !wrong.is_empty() {
             return Err(wrong);
         }
@@ -103,19 +99,6 @@ impl Description {
             flat.insert(name.clone(), step);
         }
         let start = resolve(&start, &mut wrong);
-        for (called, cap, exhausted) in caps {
-            let exhausted = exhausted.and_then(|to| resolve(&to, &mut wrong));
-            let entry = resolve(&called, &mut wrong).and_then(|name| flat.get_mut(&name));
-            let Some(step) = entry else { continue };
-            // The cap of the call counts, with its route, unless the state
-            // that the call starts in has a smaller one of its own.
-            if step.visits.is_none_or(|visits| cap <= visits) {
-                step.visits = Some(cap);
-                if let Some(exhausted) = exhausted {
-                    step.on.insert(EXHAUSTED.to_owned(), exhausted);
-                }
-            }
-        }
         match (start, wrong.is_empty()) {
             (Some(start), true) => Ok(Flat {
                 machine: name.to_owned(),
@@ -207,11 +190,23 @@ impl Description {
             written.parallel.is_some(),
             written.end.is_some(),
         ];
-        if doing.iter().filter(|does| **does).count() != 1 {
+        let does = doing.iter().filter(|does| **does).count();
+        if does > 1 {
             copies.wrong.push(format!(
-                "the state `{here}` of `{name}` must have one of `work`, `wait`, `call`, `parallel` and `end`"
+                "the state `{here}` of `{name}` has more than one of `work`, `wait`, `call`, `parallel` and `end`"
             ));
             return None;
+        }
+        let runs = written.call.iter().chain(&written.parallel).flatten();
+        let runs: Vec<&String> = runs.collect();
+        for machine in written
+            .rename
+            .keys()
+            .filter(|machine| !runs.contains(machine))
+        {
+            copies.wrong.push(format!(
+                "the state `{here}` renames outcomes of `{machine}`, which it does not run"
+            ));
         }
         if written.visits == Some(0) {
             copies.wrong.push(format!(
@@ -226,6 +221,9 @@ impl Description {
                 within: within.to_vec(),
             }))
         };
+        if does == 0 {
+            return step(Does::Open {});
+        }
         if let Some(work) = &written.work {
             return step(Does::Work(work.clone()));
         }
@@ -242,7 +240,7 @@ impl Description {
                 };
                 return Some(Copied::Step(end));
             };
-            if let Some(to) = exits.get(outcome) {
+            if let Some(to) = routed(exits, outcome) {
                 return Some(Copied::Jump(to.clone()));
             }
             // The prefix is the calling state, then the last part of this
@@ -255,96 +253,134 @@ impl Description {
             return None;
         }
         if let Some(parallel) = &written.parallel {
-            let does = self.parallel(&here, parallel, &routes, calling, copies)?;
+            let does = self.parallel(&here, parallel, &written.rename, &routes, calling, copies)?;
             return step(does);
         }
         let called = written.call.as_deref().unwrap_or_default();
-        let names = self.named(&here, called, copies)?;
-        // Each machine of a group goes on to the next one when it ends with
-        // `ok`: they are copied from the last, whose `ok` is that of the
-        // call, so that each knows where the next one starts.
-        let Some(mut ok) = routes.get("ok").cloned() else {
+        // Each machine goes on to the next one when it ends with `ok`: they
+        // are copied from the last, whose `ok` is that of the call, so that
+        // each knows where the next one starts.
+        let Some(mut ok) = routed(&routes, "ok").cloned() else {
             copies.wrong.push(format!(
-                "the state `{here}` calls `{called}`, and has no route for `ok`"
+                "the state `{here}` has a call, and no route for `ok`"
             ));
             return None;
         };
-        for called in names.iter().rev() {
+        for machine in called.iter().rev() {
             let mut exits = routes.clone();
             exits.insert("ok".to_owned(), ok);
+            let rename = written.rename.get(machine);
+            self.fits(&here, machine, rename, &exits, copies)?;
+            // A renamed outcome takes the route of its new name.
+            let before = exits.clone();
+            for (outcome, renamed) in rename.into_iter().flatten() {
+                let to = routed(&before, renamed).expect("a new name that the state routes");
+                exits.insert(outcome.clone(), to.clone());
+            }
             let mut inner = within.to_vec();
             inner.push(Call {
                 state: here.clone(),
-                machine: called.to_string(),
+                machine: machine.clone(),
             });
             // A call that cannot be copied has said why.
             ok = self.copy(
-                called,
-                &under(&here, called),
+                machine,
+                &under(&here, machine),
                 Some(&exits),
                 &inner,
                 calling,
                 copies,
             )?;
         }
-        if let Some(cap) = written.visits {
-            let exhausted = routes.get(EXHAUSTED).cloned();
-            copies.caps.push((here.clone(), cap, exhausted));
+        match written.visits {
+            // A call with a cap stays a state of its own, which counts the
+            // entries of the call and goes on at once to where it starts.
+            Some(cap) if !called.is_empty() => {
+                let mut on = BTreeMap::from([("ok".to_owned(), ok)]);
+                if let Some(exhausted) = routed(&routes, EXHAUSTED) {
+                    on.insert(EXHAUSTED.to_owned(), exhausted.clone());
+                }
+                Some(Copied::Step(Step {
+                    does: Does::Call {},
+                    on,
+                    visits: Some(cap),
+                    within: within.to_vec(),
+                }))
+            }
+            _ => Some(Copied::Jump(ok)),
         }
-        Some(Copied::Jump(ok))
     }
 
-    /// The machines that a name stands for: itself, or those of a group, in
-    /// the order of their names. `None` when the machine it names is not
-    /// there, which is said.
-    fn named<'a>(
-        &'a self,
+    /// Whether a state can call a machine, or run it side by side: the
+    /// machine is there, and each outcome that it renames is one that it
+    /// ends with, renamed to one that the state routes. What does not fit
+    /// is said.
+    fn fits(
+        &self,
         here: &str,
-        called: &str,
+        name: &str,
+        rename: Option<&BTreeMap<String, String>>,
+        routes: &BTreeMap<String, String>,
         copies: &mut Copies,
-    ) -> Option<Vec<&'a String>> {
-        if let Some(group) = called.strip_suffix("/*") {
-            let group = format!("{group}/");
-            let under = self.machines.keys().filter(|each| each.starts_with(&group));
-            return Some(under.collect());
-        }
-        match self.machines.get_key_value(called) {
-            Some((name, _)) => Some(vec![name]),
-            None => {
+    ) -> Option<()> {
+        let Some(machine) = self.machines.get(name) else {
+            copies.wrong.push(format!(
+                "the state `{here}` calls `{name}`, which is not there"
+            ));
+            return None;
+        };
+        let mut fits = true;
+        for (outcome, renamed) in rename.into_iter().flatten() {
+            let ends = machine
+                .states
+                .values()
+                .any(|state| state.end.as_ref() == Some(outcome));
+            if !ends {
                 copies.wrong.push(format!(
-                    "the state `{here}` calls `{called}`, which is not there"
+                    "the state `{here}` renames `{outcome}`, which `{name}` does not end with"
                 ));
-                None
+                fits = false;
+            } else if routed(routes, renamed).is_none() {
+                copies.wrong.push(format!(
+                    "the state `{here}` renames `{outcome}` of `{name}` to `{renamed}`, which it does not route"
+                ));
+                fits = false;
             }
         }
+        fits.then_some(())
     }
 
     /// The branches of a parallel state: the flat machine of each machine it
-    /// names, in their order. Each outcome that a branch can end with, and
-    /// `ok`, must have a route.
+    /// names, in their order, with its outcomes renamed. Each outcome that a
+    /// branch can end with, and `ok`, must have a route.
     fn parallel(
         &self,
         here: &str,
         parallel: &[String],
+        renames: &BTreeMap<String, BTreeMap<String, String>>,
         routes: &BTreeMap<String, String>,
         calling: &mut Vec<String>,
         copies: &mut Copies,
     ) -> Option<Does> {
-        let mut names = Vec::new();
-        for called in parallel {
-            names.extend(self.named(here, called, copies)?);
-        }
         let mut branches = Vec::new();
         let mut outcomes = vec!["ok".to_owned()];
         let mut built = true;
-        for called in names {
-            match self.build(called, &under(here, called), calling) {
-                Ok(branch) => {
-                    let ends = branch.states.values().filter_map(|step| match &step.does {
-                        Does::End(outcome) => Some(outcome.clone()),
-                        _ => None,
-                    });
-                    outcomes.extend(ends);
+        for machine in parallel {
+            let rename = renames.get(machine);
+            if self.fits(here, machine, rename, routes, copies).is_none() {
+                built = false;
+                continue;
+            }
+            match self.build(machine, &under(here, machine), calling) {
+                Ok(mut branch) => {
+                    for step in branch.states.values_mut() {
+                        if let Does::End(outcome) = &mut step.does {
+                            if let Some(renamed) = rename.and_then(|rename| rename.get(outcome)) {
+                                *outcome = renamed.clone();
+                            }
+                            outcomes.push(outcome.clone());
+                        }
+                    }
                     branches.push(branch);
                 }
                 Err(wrong) => {
@@ -357,7 +393,7 @@ impl Description {
         outcomes.dedup();
         for outcome in outcomes
             .iter()
-            .filter(|outcome| !routes.contains_key(*outcome))
+            .filter(|outcome| routed(routes, outcome).is_none())
         {
             copies.wrong.push(format!(
                 "the state `{here}` runs a machine that can end with `{outcome}`, and has no route for it"

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{At, Does, EXHAUSTED, Flat, Position};
+use crate::{At, Does, EXHAUSTED, Flat, OTHER, Position};
 
 /// How many moves an exploration makes at most, over all its paths.
 const MOVES: u64 = 1_000_000;
@@ -85,7 +85,9 @@ impl Flat {
             .keys()
             .filter(|name| !reached.contains(name.as_str()));
         found.unreached.extend(unreached.cloned());
-        for name in self.states.keys() {
+        // A call goes on with `ok` whenever a run enters it.
+        let calls = |name: &str| matches!(self.states[name].does, Does::Call {});
+        for name in self.states.keys().filter(|name| !calls(name)) {
             for (outcome, _) in self.edges(name) {
                 if outcome != EXHAUSTED && !taken.contains(&(name.as_str(), outcome)) {
                     found.untaken.push((name.clone(), outcome.to_owned()));
@@ -139,6 +141,10 @@ impl<'a> Exploring<'a> {
             .get_key_value(&position.state)
             .expect("a state of the machine");
         self.reached.insert(state);
+        // And each state that the run passed on the way, as a call does.
+        let entered = position.visits.keys();
+        let entered = entered.filter_map(|name| flat.states.get_key_value(name));
+        self.reached.extend(entered.map(|(name, _)| name.as_str()));
         if path.len() >= LONGEST {
             self.found.cut_short = true;
             return;
@@ -156,12 +162,18 @@ impl<'a> Exploring<'a> {
             path.pop();
             return;
         }
-        // The outcomes, as the routes of the state name them.
+        // The outcomes, as the routes of the state name them: `other` for
+        // those it does not route itself.
         let outcomes: Vec<&'a String> = match &step.does {
             Does::Parallel(_) => {
                 let joins = self.joins[state.as_str()].iter();
-                let routed = joins.filter_map(|outcome| step.on.get_key_value(outcome));
-                routed.map(|(outcome, _)| outcome).collect()
+                let routed = joins.filter_map(|outcome| {
+                    let on = &step.on;
+                    on.get_key_value(outcome)
+                        .or_else(|| on.get_key_value(OTHER))
+                });
+                let routed: BTreeSet<&'a String> = routed.map(|(outcome, _)| outcome).collect();
+                routed.into_iter().collect()
             }
             _ => step
                 .on

@@ -7,30 +7,33 @@ Describe state machines, combine them, check them, explore every path they can t
 - Describe machines in files: each machine has a start state and states. A state does one of five things:
   - work, which ends with an outcome;
   - a wait for an outcome that comes from outside, for as long as a limit allows;
-  - a call of another machine, whose end is its outcome;
+  - a call of machines, one after the other, whose end is its outcome;
   - machines side by side, which run at the same time and are joined once they all have ended;
   - the end of its machine, with the outcome that the machine ends with, whatever its name.
-- Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself.
+
+  Or it does nothing yet: it is open, and another file fills it with any of these. Its routes say which outcomes it takes.
+- Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself. Route `other` for any outcome that a state does not route: an answer, or a label, that is none of those it expects.
 - Cap how many times one run may enter a state. Once it has, entering it again takes the outcome `exhausted` instead, which the state routes like any other.
 - Combine machines into one flat machine:
-  - A call copies the machine it names in, where it is made.
-  - A group, as `checks/*`, copies each machine under that name, one after the other in the order of their names, until one ends with another outcome than `ok`. A group of none passes with `ok`.
+  - A call copies each machine it names in, where it is made, one after the other in its order, until one ends with another outcome than `ok`. A call of none passes with `ok`.
   - Machines side by side end with `ok` when they all did, and with the first other outcome, in their order, otherwise.
+  - Any machine fits a state that routes each outcome it ends with. The state can give some of them new names, so that a machine fits where its names differ.
   - A state of a called machine, or of a machine side by side, is named by its place, as `verify/lint/run`.
 - Refuse what cannot be combined, with the names involved:
   - a machine or a state that is not there;
   - a call that calls itself again;
   - an outcome of a called machine, or of one side by side, that its state does not route;
-  - a state that does not do exactly one thing.
+  - a new name for an outcome that the machine does not end with, or that the state does not route;
+  - a state that does more than one thing.
 - Check the flat machine and each machine side by side:
-  - every state can be reached, and can reach an end;
+  - every state can reach an end;
   - a capped state routes `exhausted`, and a wait with a limit routes `timeout`;
-  - every loop passes a cap that leads out of it.
+  - no loop is left once every cap is used up: past its cap, a state is passed by through its `exhausted` route.
 
-  Every run of a machine that passes ends, whatever the outcomes of its work.
+  Every run of a machine that passes ends, whatever the outcomes of its work. An open state counts as one that can end with any outcome that it routes, so a machine can be checked, explored and drawn before anything fills it: filled with machines that pass and fit, it passes too. A state that no run reaches is no error, since a machine that fills an open state may end with only some of the outcomes that it routes. Exploring tells those states.
 - Explore the flat machine without doing any work: take each outcome that each state routes in turn, within the caps, and tell for each outcome that the machine can end with how many paths lead to it, the shortest and the longest. Tell also the states that no path reaches and the routes that no path takes. Machines side by side are one move, with each outcome that they can be joined with, and are explored on their own.
 - Draw the flat machine as a graph in DOT, the language of Graphviz, which its viewers draw: each state with what it does and its cap, each route with its outcome, and a box for the states of each call and for each machine side by side.
-- Run the flat machine:
+- Run the flat machine, once no state is open:
   - step by step: from a position, what it waits for, and the next position once one of them has ended with an outcome, which changes nothing;
   - or a whole run, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine.
 - Run work as shell commands: a command line, whose exit status is its outcome, `ok` for 0 and `fail` for anything else, unless the work gives an exit status an outcome of its own.
@@ -49,15 +52,15 @@ Describe state machines, combine them, check them, explore every path they can t
 A description is a chain of TOML files and operations, which the `cli-support` crate reads.
 
 - `start` is the name of the machine to start.
-- `[machines.<name>]` is a machine. A name can hold slashes, as `"checks/lint"`, which a group of `checks/*` takes.
-- `start` of a machine is its start state, and `[machines.<name>.states.<state>]` is one of its states, with one of:
+- `[machines.<name>]` is a machine.
+- `start` of a machine is its start state, and `[machines.<name>.states.<state>]` is one of its states, with one of these, or none for an open state:
   - `work`: any value, which the caller reads. The command runs a command line, or a table with the `command` and its `codes`, which give exit statuses an outcome each, as `{ 2 = "changes" }`;
   - `wait`: a table with `about`, any value, and `limit`, a length of time such as `"1h"`, both of which can be left out;
-  - `call`: the name of a machine, or a group;
-  - `parallel`: a list of names of machines, or groups;
+  - `call`: a list of machines, each its name, or `{ machine = "<name>", rename = { <outcome> = "<new name>" } }`;
+  - `parallel`: a list of machines, in the same way;
   - `end`: the outcome of the machine.
-- `on.<outcome>` of a state is the state that the outcome leads to: its name, or `{ to = "<state>", work = … }` for work on the way. That work goes on to the state with `ok`, and its other outcomes go where the machine's shared routes say.
-- `visits` of a state caps how many times one run enters it. A cap on a call caps the state that the call starts in.
+- `on.<outcome>` of a state is the state that the outcome leads to: its name, or `{ to = "<state>", work = … }` for work on the way. That work goes on to the state with `ok`, and its other outcomes go where the machine's shared routes say. `on.other` takes each outcome that has no route of its own.
+- `visits` of a state caps how many times one run enters it. A cap on a call counts the entries of the call.
 - `on.<outcome>` of a machine is a shared route, for each of its states that does not route that outcome itself. It reaches no state of a machine that it calls.
 
 ## The command
@@ -76,7 +79,7 @@ Each combines the description first, and says what cannot be combined.
 - `explore` prints a line of JSON for each outcome that the machine can end with: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and its outcome, as `build:ok`, and the end state is last. Then come the states that no path reaches, the routes that no path takes, and `"cut-short"` when there were too many paths to see them all.
 - `flatten` prints the flat machine as JSON.
 - `graph` prints the flat machine as a graph in DOT. A state's full name, and its work or what it waits for, show when the pointer is on it.
-- `run` runs the machine, once it passes every check, with each work as a shell command. A state whose command can end with an outcome that it does not route is refused too: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
+- `run` runs the machine, once it passes every check, with each work as a shell command. An open state is refused, and so is a state whose command can end with an outcome that it does not route: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
   - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the outcome. An answer can come before its state waits. Once the input has ended, a wait ends with `timeout`.
 
@@ -92,7 +95,7 @@ The command ends with 0 when it found nothing wrong, or when the machine it ran 
 
 ### Write, check, fix, and publish
 
-A note is written, then checked by every machine under `checks`, and fixed until the checks pass, three times at most. It is published on the way to its end. Any failure that a state does not route itself gives up.
+A note is written, then checked, and fixed until the checks pass, three times at most. It is published on the way to its end. Any failure that a state does not route itself gives up. The state that checks is left open in `flow.toml`, and `checks.toml` fills it.
 
 ```toml
 # flow.toml
@@ -109,8 +112,8 @@ work = "printf 'hello\\nTODO: say goodbye\\n' > note.txt"
 on.ok = "verify"
 
 [machines.change.states.verify]
-# A group: each machine under `checks`, in the order of their names.
-call = "checks/*"
+# An open state: it does nothing yet, and another file fills it. Its routes
+# say which outcomes it takes.
 # A cap, and where it leads once it is reached.
 visits = 3
 on.exhausted = "given-up"
@@ -127,67 +130,95 @@ end = "ok"
 
 [machines.change.states.given-up]
 end = "fail"
+```
 
-[machines."checks/empty"]
+```toml
+# checks.toml
+# Fills `verify` with two machines, one after the other.
+[machines.change.states.verify]
+call = ["empty", "todo"]
+# A new name: `empty` ends with `blank` for an empty note, which `verify`
+# takes as `fail`.
+rename.empty.blank = "fail"
+
+[machines.empty]
 start = "look"
-states.look = { work = "test -s note.txt", on = { ok = "passed", fail = "failed" } }
-states.passed = { end = "ok" }
-states.failed = { end = "fail" }
+states.look = { work = "test -s note.txt", on = { ok = "written", fail = "nothing" } }
+states.written = { end = "ok" }
+states.nothing = { end = "blank" }
 
-[machines."checks/todo"]
+[machines.todo]
 start = "look"
 states.look = { work = "! grep -q TODO note.txt", on = { ok = "passed", fail = "failed" } }
 states.passed = { end = "ok" }
 states.failed = { end = "fail" }
 ```
 
-It passes the checks, and exploring it tells every way it can end, before anything runs. The calls are copied in where they are made, as `verify/todo/look`, and the work on the way to `done` is the state `verify/ok`:
+Open, it passes the checks already, and exploring it tells every way it can end, before anything fills it. The open state takes each outcome that it routes:
 
 ```console
 $ machine check flow.toml
 $ machine explore flow.toml
+{"end":"fail","paths":8,"shortest":["write:fail","given-up"],"longest":["write:ok","verify:fail","fix:ok","verify:fail","fix:ok","verify:fail","fix:fail","given-up"]}
+{"end":"ok","paths":3,"shortest":["write:ok","verify:ok","verify/ok:ok","done"],"longest":["write:ok","verify:fail","fix:ok","verify:fail","fix:ok","verify:ok","verify/ok:ok","done"]}
+```
+
+It cannot run open:
+
+```console
+$ machine run flow.toml
+machine: the state `verify` is open: nothing fills it
+```
+
+Filled, it passes the checks too. The calls are copied in where they are made, as `verify/todo/look`, and the work on the way to `done` is the state `verify/ok`:
+
+```console
+$ machine check flow.toml checks.toml
+$ machine explore flow.toml checks.toml
 {"end":"fail","paths":30,"shortest":["write:fail","given-up"],"longest":["write:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:fail","given-up"]}
 {"end":"ok","paths":7,"shortest":["write:ok","verify/empty/look:ok","verify/todo/look:ok","verify/ok:ok","done"],"longest":["write:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:fail","fix:ok","verify/empty/look:ok","verify/todo/look:ok","verify/ok:ok","done"]}
 ```
 
-Its graph, which a viewer of DOT draws, holds each check in a box of the call that copied it in. The cap of the call is on the state that the call starts in:
+Its graph, which a viewer of DOT draws, holds each check in a box of the call that copied it in. The call has a cap, so it stays a state of its own, a circle that counts its entries:
 
 ```console
-$ machine graph flow.toml
+$ machine graph flow.toml checks.toml
 digraph {
-8 [shape=point]
+9 [shape=point]
 1 [label="ok" shape=doublecircle tooltip="done"]
 2 [label="fix" shape=box tooltip="fix\ngrep -v TODO note.txt > fixed.txt; mv fixed.txt note.txt"]
 3 [label="fail" shape=doublecircle tooltip="given-up"]
-5 [label="verify/ok" shape=box tooltip="verify/ok\ncp note.txt published.txt"]
-7 [label="write" shape=box tooltip="write\nprintf 'hello\\nTODO: say goodbye\\n' > note.txt"]
-subgraph cluster_9 {
-label="verify: checks/empty" style=rounded
-4 [label="look\nvisits 3" shape=box tooltip="verify/empty/look\ntest -s note.txt"]
-}
+4 [label="verify\nvisits 3" shape=circle tooltip="verify"]
+6 [label="verify/ok" shape=box tooltip="verify/ok\ncp note.txt published.txt"]
+8 [label="write" shape=box tooltip="write\nprintf 'hello\\nTODO: say goodbye\\n' > note.txt"]
 subgraph cluster_10 {
-label="verify: checks/todo" style=rounded
-6 [label="look" shape=box tooltip="verify/todo/look\n! grep -q TODO note.txt"]
+label="verify: empty" style=rounded
+5 [label="look" shape=box tooltip="verify/empty/look\ntest -s note.txt"]
 }
-8 -> 7
+subgraph cluster_11 {
+label="verify: todo" style=rounded
+7 [label="look" shape=box tooltip="verify/todo/look\n! grep -q TODO note.txt"]
+}
+9 -> 8
 2 -> 3 [label="fail"]
 2 -> 4 [label="ok"]
 4 -> 3 [label="exhausted" style=dashed]
-4 -> 2 [label="fail"]
-4 -> 6 [label="ok"]
-5 -> 3 [label="fail"]
-5 -> 1 [label="ok"]
-6 -> 2 [label="fail"]
-6 -> 5 [label="ok"]
-7 -> 3 [label="fail"]
-7 -> 4 [label="ok"]
+4 -> 5 [label="ok"]
+5 -> 2 [label="fail"]
+5 -> 7 [label="ok"]
+6 -> 3 [label="fail"]
+6 -> 1 [label="ok"]
+7 -> 2 [label="fail"]
+7 -> 6 [label="ok"]
+8 -> 3 [label="fail"]
+8 -> 4 [label="ok"]
 }
 ```
 
 Running it does the work. The second check fails once, the fix removes the line it found, and the checks pass the second time:
 
 ```console
-$ machine run flow.toml
+$ machine run flow.toml checks.toml
 {"start":"write"}
 {"state":"write","outcome":"ok"}
 {"start":"verify/empty/look"}
@@ -207,11 +238,18 @@ $ cat published.txt
 hello
 ```
 
-A loop with no cap could go round for ever, and is refused:
+A new name must be one that the state routes, for an outcome that the machine ends with:
+
+```console
+$ machine check flow.toml checks.toml machines.change.states.verify.rename.empty.blank=changes
+machine: the state `verify` renames `blank` of `empty` to `changes`, which it does not route
+```
+
+A loop with no cap could go round for ever, and is refused, filled or not:
 
 ```console
 $ machine check flow.toml -machines.change.states.verify.visits -machines.change.states.verify.on.exhausted
-machine: a loop through `fix` passes no state with a cap of visits
+machine: a loop through `fix` can go round for ever: it passes no cap that leads out of it
 ```
 
 <details>
@@ -222,18 +260,11 @@ The work here is data that the caller reads: each state says the outcome it ends
 ```rust
 use std::sync::Mutex;
 
-use machine::{At, Description};
-use serde_json::json;
+use machine::{At, Description, Flat, Stopped};
+use serde_json::{Value, json};
 
 fn main() {
-    let check = |work: &str| {
-        json!({"start": "look", "states": {
-            "look": {"work": work, "on": {"ok": "passed", "fail": "failed"}},
-            "passed": {"end": "ok"},
-            "failed": {"end": "fail"},
-        }})
-    };
-    let written = json!({
+    let mut written = json!({
         "start": "change",
         "machines": {
             "change": {
@@ -242,7 +273,6 @@ fn main() {
                 "states": {
                     "write": {"work": "write", "on": {"ok": "verify"}},
                     "verify": {
-                        "call": "checks/*",
                         "visits": 3,
                         "on": {
                             "exhausted": "given-up",
@@ -255,12 +285,33 @@ fn main() {
                     "given-up": {"end": "fail"},
                 },
             },
-            "checks/empty": check("look for text"),
-            "checks/todo": check("look for a TODO"),
         },
     });
-    let description: Description = serde_json::from_value(written).unwrap();
-    let flat = description.flatten().unwrap();
+    let flatten = |written: &Value| -> Flat {
+        let description: Description = serde_json::from_value(written.clone()).unwrap();
+        description.flatten().unwrap()
+    };
+
+    // Open, it passes the checks, and cannot run.
+    let open = flatten(&written);
+    assert!(open.check().is_empty());
+    let ran = open.run(|_, _| unreachable!(), |_, _| unreachable!());
+    assert_eq!(ran, Err(Stopped::Open("verify".to_owned())));
+
+    // Filled with two checks, the first with a new name for its outcome.
+    let check = |work: &str, failed: &str| {
+        json!({"start": "look", "states": {
+            "look": {"work": work, "on": {"ok": "passed", "fail": "failed"}},
+            "passed": {"end": "ok"},
+            "failed": {"end": failed},
+        }})
+    };
+    written["machines"]["empty"] = check("look for text", "blank");
+    written["machines"]["todo"] = check("look for a TODO", "fail");
+    let verify = &mut written["machines"]["change"]["states"]["verify"];
+    verify["call"] = json!(["empty", "todo"]);
+    verify["rename"] = json!({"empty": {"blank": "fail"}});
+    let flat = flatten(&written);
     assert!(flat.check().is_empty());
 
     // Exploring finds both ends.
@@ -269,7 +320,7 @@ fn main() {
     assert_eq!(found.ends["fail"].paths, 30);
 
     // Its graph in DOT, with each check in a box.
-    assert!(flat.graph().contains("label=\"verify: checks/todo\""));
+    assert!(flat.graph().contains("label=\"verify: todo\""));
 
     // A whole run, with the work done here. It has no wait.
     let done = Mutex::new(Vec::new());
@@ -300,7 +351,7 @@ fn main() {
 
 ### Check side by side, then ask
 
-Two checks run at the same time, and the release waits for an answer once both have passed. The style check has an outcome of its own for one exit status, which stops the release.
+Two checks run at the same time, and the release waits for an answer once both have passed. The style check has an outcome of its own for one exit status, which stops the release. An answer that is none of those the release expects asks again, three times at most.
 
 ```toml
 # release.toml
@@ -311,8 +362,8 @@ start = "checks"
 on.fail = "stopped"
 
 [machines.release.states.checks]
-# Side by side: every machine under `checks`, joined once they all ended.
-parallel = ["checks/*"]
+# Side by side: these machines, joined once they all ended.
+parallel = ["build", "style"]
 on.ok = "approve"
 on.changes = "stopped"
 
@@ -320,9 +371,13 @@ on.changes = "stopped"
 # An outcome that comes from outside, which `machine run` reads on its
 # input, and `timeout` after an hour.
 wait = { about = "Release 1.2?", limit = "1h" }
+visits = 3
+on.exhausted = "stopped"
 on.yes = "done"
 on.no = "stopped"
 on.timeout = "stopped"
+# Any other answer.
+on.other = "approve"
 
 [machines.release.states.done]
 end = "ok"
@@ -330,13 +385,13 @@ end = "ok"
 [machines.release.states.stopped]
 end = "fail"
 
-[machines."checks/build"]
+[machines.build]
 start = "run"
 states.run = { work = "sleep 0.2", on = { ok = "passed", fail = "failed" } }
 states.passed = { end = "ok" }
 states.failed = { end = "fail" }
 
-[machines."checks/style"]
+[machines.style]
 start = "run"
 # An exit status of 2 has an outcome of its own.
 states.run = { work = { command = "sleep 0.1", codes = { 2 = "changes" } }, on = { ok = "passed", fail = "failed", changes = "asked" } }
@@ -357,4 +412,10 @@ $ echo 'approve yes' | machine run release.toml | tail -n 3
 {"ended":"ok"}
 $ echo 'approve no' | machine run release.toml | tail -n 1
 {"ended":"fail"}
+$ printf 'approve maybe\napprove yes\n' | machine run release.toml | tail -n 5
+{"wait":"approve","about":"Release 1.2?"}
+{"state":"approve","outcome":"maybe"}
+{"wait":"approve","about":"Release 1.2?"}
+{"state":"approve","outcome":"yes"}
+{"ended":"ok"}
 ```

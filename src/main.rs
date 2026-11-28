@@ -107,7 +107,7 @@ fn run(flat: &Flat) -> Result<u8, Box<dyn Error>> {
     let answers = Answers::listen();
     // A reader that has left misses what it would have read: the run goes
     // on, as the work it started does.
-    let ended = flat.run(
+    let ran = flat.run(
         |state, work| {
             let _ = print(&json!({ "start": state }));
             let outcome = machine::shell(work);
@@ -129,7 +129,13 @@ fn run(flat: &Flat) -> Result<u8, Box<dyn Error>> {
             });
             outcome
         },
-    )?;
+    );
+    // An open state, or an answer that no route takes, is said as what is
+    // wrong.
+    let ended = match ran {
+        Ok(ended) => ended,
+        Err(stopped) => return Ok(said(&[stopped.to_string()])),
+    };
     print(&json!({ "ended": ended }))?;
     Ok(if ended == "ok" { 0 } else { 1 })
 }

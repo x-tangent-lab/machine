@@ -8,7 +8,7 @@ use humantime_serde::re::humantime;
 use serde_json::Value;
 
 use crate::combine::under;
-use crate::{Call, Does, EXHAUSTED, Flat, Step, TIMEOUT};
+use crate::{Call, Does, EXHAUSTED, Flat, OTHER, Step, TIMEOUT};
 
 impl Flat {
     /// The graph of the machine in DOT, which Graphviz and the viewers of
@@ -16,10 +16,11 @@ impl Flat {
     ///
     /// - a dot points at the state that the machine starts in;
     /// - a state is a box with its name, rounded for a wait with its limit,
-    ///   and with the cap of its visits; an end is a double circle with its
-    ///   outcome;
-    /// - each route is an arrow with its outcome, dashed for `exhausted` and
-    ///   `timeout`;
+    ///   dashed for an open state, and with the cap of its visits; a call
+    ///   with a cap is a circle that counts its entries; an end is a double
+    ///   circle with its outcome;
+    /// - each route is an arrow with its outcome, dashed for `exhausted`,
+    ///   `timeout` and `other`;
     /// - the states that a call copied in are in a box named after the
     ///   calling state and the machine, as `verify: checks/todo`;
     /// - a parallel state is a box that holds a dashed box for each of its
@@ -77,7 +78,7 @@ impl Flat {
         dot.push_str(&format!("{start} -> {}\n", id[self.start.as_str()]));
         for (name, step) in &self.states {
             for (outcome, to) in &step.on {
-                let dashed = [EXHAUSTED, TIMEOUT].contains(&outcome.as_str());
+                let dashed = [EXHAUSTED, TIMEOUT, OTHER].contains(&outcome.as_str());
                 let style = if dashed { " style=dashed" } else { "" };
                 dot.push_str(&format!(
                     "{} -> {} [label={}{style}]\n",
@@ -114,6 +115,11 @@ impl Flat {
                 "shape=doublecircle"
             }
             Does::Parallel(_) => "shape=box style=bold",
+            Does::Open {} => {
+                label = format!("{label}\nopen");
+                "shape=box style=dashed"
+            }
+            Does::Call {} => "shape=circle",
         };
         if let Some(visits) = step.visits {
             label = format!("{label}\nvisits {visits}");

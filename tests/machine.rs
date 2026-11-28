@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use machine::{At, Description, Does, Flat, Machine, Route, State, Wait};
+use machine::{At, Description, Does, Flat, Machine, Route, State, Stopped, Wait};
 use serde_json::json;
 
 /// A route to a state.
@@ -95,19 +95,18 @@ fn run(flat: &Flat, outcomes: &BTreeMap<&str, &str>) -> (String, Vec<String>) {
     }
 }
 
-/// A call copies the machine in under the name of its place. A group calls
-/// each of its machines in the order of their names, until one ends with
-/// another outcome than `ok`, and a group of none passes with `ok`. The
-/// work of a route is a state of its own. A cap on a call caps the state it
-/// starts in, with the call's route for `exhausted`. Shared routes reach no
-/// state of a called machine.
+/// A call copies each of its machines in under the name of its place, one
+/// after the other in its order, until one ends with another outcome than
+/// `ok`, and a call of none passes with `ok`. The work of a route is a state
+/// of its own. A call with a cap stays a state, which counts the entries of
+/// the call. Shared routes reach no state of a called machine.
 #[test]
-fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
+fn calls_and_the_work_of_routes_combine_into_one_machine() {
     let mut main = machine(vec![
         (
             "verify",
             State {
-                call: Some("checks/*".into()),
+                call: Some(vec!["b".into(), "a".into()]),
                 on: on(&[("ok", "skip"), ("fail", "fix"), ("exhausted", "stuck")]),
                 visits: Some(2),
                 ..State::default()
@@ -117,7 +116,7 @@ fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
         (
             "skip",
             State {
-                call: Some("none/*".into()),
+                call: Some(Vec::new()),
                 on: on(&[("ok", "done")]),
                 ..State::default()
             },
@@ -133,14 +132,10 @@ fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
         .get_mut("ok")
         .unwrap()
         .work = Some(json!("publish"));
-    let flat = description(vec![
-        ("main", main),
-        ("checks/b", check()),
-        ("checks/a", check()),
-    ])
-    .flatten()
-    .unwrap();
-    assert_eq!(flat.start_state(), "verify/a/look");
+    let flat = description(vec![("main", main), ("a", check()), ("b", check())])
+        .flatten()
+        .unwrap();
+    assert_eq!(flat.start_state(), "verify");
     let names: Vec<&str> = flat.states().keys().map(String::as_str).collect();
     assert_eq!(
         names,
@@ -149,28 +144,31 @@ fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
             "fix",
             "skip/ok",
             "stuck",
+            "verify",
             "verify/a/look",
             "verify/b/look"
         ]
     );
-    let step = &flat.states()["verify/a/look"];
-    let on = &step.on;
-    assert_eq!(step.visits, Some(2));
-    assert_eq!(on["exhausted"], "stuck");
+    let call = &flat.states()["verify"];
+    assert_eq!((&call.does, call.visits), (&Does::Call {}, Some(2)));
+    let routes = [("exhausted", "stuck"), ("ok", "verify/b/look")];
+    let routes = routes.map(|(outcome, to)| (outcome.to_owned(), to.to_owned()));
+    assert_eq!(call.on, BTreeMap::from(routes));
+    let on = &flat.states()["verify/b/look"].on;
     // The machine's shared `fail` does not reach the check: it routes its
     // own `fail` to its end, which the call routes to `fix`.
     assert_eq!(on["fail"], "fix");
-    assert_eq!(on["ok"], "verify/b/look");
+    assert_eq!(on["ok"], "verify/a/look");
     assert!(flat.check().is_empty(), "{:?}", flat.check());
 
-    let (ended, done) = run(&flat, &BTreeMap::from([("verify/b/look", "fail")]));
+    let (ended, done) = run(&flat, &BTreeMap::from([("verify/a/look", "fail")]));
     assert_eq!(ended, "blocked");
     let expected = [
-        "verify/a/look",
         "verify/b/look",
+        "verify/a/look",
         "fix",
-        "verify/a/look",
         "verify/b/look",
+        "verify/a/look",
         "fix",
     ];
     assert_eq!(done, expected);
@@ -180,8 +178,8 @@ fn calls_groups_and_the_work_of_routes_combine_into_one_machine() {
         (
             "ok",
             vec![
-                "verify/a/look".into(),
                 "verify/b/look".into(),
+                "verify/a/look".into(),
                 "skip/ok".into()
             ]
         )
@@ -194,7 +192,7 @@ fn what_cannot_be_combined_is_refused_with_its_names() {
     let refused = |machines| description(machines).flatten().unwrap_err();
     let calls = |called: &str| {
         let state = State {
-            call: Some(called.into()),
+            call: Some(vec![called.into()]),
             on: on(&[("ok", "done")]),
             ..State::default()
         };
@@ -226,39 +224,76 @@ fn what_cannot_be_combined_is_refused_with_its_names() {
     assert_eq!(
         wrong,
         [
-            "the state `both` of `main` must have one of `work`, `wait`, `call`, `parallel` and `end`"
+            "the state `both` of `main` has more than one of `work`, `wait`, `call`, `parallel` and `end`"
         ]
+    );
+    // A new name for an outcome that the machine does not end with, for
+    // one that the state does not route, and for a machine it does not run.
+    let renames = |renames: &[(&str, &str, &str)]| {
+        let mut main = calls("check");
+        let go = main.states.get_mut("go").unwrap();
+        go.on = on(&[("ok", "done"), ("fail", "done")]);
+        for (machine, outcome, renamed) in renames {
+            let machine = go.rename.entry((*machine).into()).or_default();
+            machine.insert((*outcome).into(), (*renamed).into());
+        }
+        refused(vec![("main", main), ("check", check())])
+    };
+    assert_eq!(
+        renames(&[("check", "passed", "ok")]),
+        ["the state `go` renames `passed`, which `check` does not end with"]
+    );
+    assert_eq!(
+        renames(&[("check", "fail", "changes")]),
+        ["the state `go` renames `fail` of `check` to `changes`, which it does not route"]
+    );
+    assert_eq!(
+        renames(&[("lint", "fail", "ok")]),
+        ["the state `go` renames outcomes of `lint`, which it does not run"]
     );
 }
 
-/// A loop that passes no cap, or whose cap leads back into it, is refused:
-/// it could go round for ever.
+/// A loop is refused when it is left once every cap is used up: once a cap
+/// is, its state is passed by through its `exhausted` route, and the loop
+/// could go round for ever. A cap that leads back into its loop is fine
+/// when another cap on the loop leads out of it.
 #[test]
 fn a_loop_needs_a_cap_that_leads_out_of_it() {
-    let looping = |cap: Option<u32>, exhausted: &str| {
+    let looping = |tried: (Option<u32>, &str), waited: (Option<u32>, &str)| {
         let mut try_again = work(
             "try",
-            &[("ok", "done"), ("fail", "wait"), ("exhausted", exhausted)],
+            &[("ok", "done"), ("fail", "wait"), ("exhausted", tried.1)],
         );
-        try_again.visits = cap;
+        try_again.visits = tried.0;
+        let mut wait = work("wait", &[("ok", "try"), ("exhausted", waited.1)]);
+        wait.visits = waited.0;
         let flat = description(vec![(
             "main",
             machine(vec![
                 ("try", try_again),
-                ("wait", work("wait", &[("ok", "try")])),
+                ("wait", wait),
                 ("done", end("ok")),
             ]),
         )]);
         flat.flatten().unwrap().check()
     };
-    assert_eq!(looping(Some(3), "done"), Vec::<String>::new());
+    let none = Vec::<String>::new();
+    assert_eq!(looping((Some(3), "done"), (None, "done")), none);
     assert_eq!(
-        looping(None, "done"),
-        ["a loop through `try` passes no state with a cap of visits"]
+        looping((None, "done"), (None, "done")),
+        ["a loop through `try` can go round for ever: it passes no cap that leads out of it"]
     );
     assert_eq!(
-        looping(Some(3), "wait"),
-        ["the cap of `try` leads back into its loop, through `wait`"]
+        looping((Some(3), "wait"), (None, "done")),
+        ["a loop through `wait` can go round for ever: it passes no cap that leads out of it"]
+    );
+    assert_eq!(looping((Some(3), "wait"), (Some(2), "done")), none);
+    assert_eq!(
+        looping((Some(3), "wait"), (Some(2), "try")),
+        [
+            "the cap of `try` leads round to capped states only, through their `exhausted` routes",
+            "the cap of `wait` leads round to capped states only, through their `exhausted` routes"
+        ]
     );
 }
 
@@ -275,17 +310,20 @@ impl Dice {
 }
 
 /// A machine of a few states, each with work that routes some of three
-/// outcomes to any state, or an end, and some of them with a cap.
-fn random(dice: &mut Dice) -> Description {
+/// outcomes to any state, or an end with one of `ends`, and some of them
+/// with a cap. Some of the states that would work are open, when `open`
+/// says so.
+fn random_machine(dice: &mut Dice, ends: &[&str], open: bool) -> Machine {
     let count = 2 + dice.below(6);
     let name = |number: usize| format!("s{number}");
     let mut states = Vec::new();
     for number in 0..count {
         let state = if number > 0 && dice.below(4) == 0 {
-            end(["ok", "fail"][dice.below(2)])
+            end(ends[dice.below(ends.len())])
         } else {
+            let works = !open || dice.below(3) != 0;
             let mut state = State {
-                work: Some(json!(number)),
+                work: works.then(|| json!(number)),
                 ..State::default()
             };
             for outcome in ["ok", "fail", "again"] {
@@ -309,7 +347,13 @@ fn random(dice: &mut Dice) -> Description {
         .iter()
         .map(|(name, state)| (name.as_str(), state.clone()))
         .collect();
-    description(vec![("main", machine(states))])
+    machine(states)
+}
+
+/// A description of one machine that `random_machine` makes, without open
+/// states.
+fn random(dice: &mut Dice) -> Description {
+    description(vec![("main", random_machine(dice, &["ok", "fail"], false))])
 }
 
 /// Whatever the machine, once it passes the checks: every run ends, is
@@ -514,12 +558,12 @@ fn a_wait_ends_with_what_comes_from_outside() {
 #[test]
 fn a_graph_draws_each_state_in_the_boxes_of_its_calls() {
     let call = |called: &str, ok: &str| State {
-        call: Some(called.to_owned()),
+        call: Some(vec![called.to_owned()]),
         on: on(&[("ok", ok)]),
         ..State::default()
     };
     let side = State {
-        parallel: Some(vec!["side/*".into()]),
+        parallel: Some(vec!["side/one".into(), "side/two".into()]),
         on: on(&[("ok", "end")]),
         ..State::default()
     };
@@ -602,4 +646,189 @@ fn a_graph_draws_each_state_in_the_boxes_of_its_calls() {
     .collect();
     assert_eq!(around, expected);
     assert!(boxes.is_empty(), "every box and the graph are closed");
+}
+
+/// An open state does nothing yet: it passes the checks, and exploring takes
+/// each outcome that it routes. No run does it, in a branch neither.
+#[test]
+fn an_open_state_is_checked_and_explored_and_not_run() {
+    let open = State {
+        on: on(&[("ok", "done"), ("fail", "stopped")]),
+        ..State::default()
+    };
+    let main = machine(vec![
+        ("fill", open),
+        ("done", end("ok")),
+        ("stopped", end("fail")),
+    ]);
+    let flat = description(vec![("main", main.clone())]).flatten().unwrap();
+    assert_eq!(flat.states()["fill"].does, Does::Open {});
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let ends: Vec<String> = flat.explore().ends.into_keys().collect();
+    assert_eq!(ends, ["fail", "ok"]);
+    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    assert_eq!(ran, Err(Stopped::Open("fill".into())));
+
+    let side = State {
+        parallel: Some(vec!["main".into()]),
+        on: on(&[("ok", "done"), ("fail", "done")]),
+        ..State::default()
+    };
+    let outer = machine(vec![("side", side), ("done", end("ok"))]);
+    let flat = description(vec![("outer", outer), ("main", main)])
+        .flatten()
+        .unwrap();
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    assert_eq!(ran, Err(Stopped::Open("side/main/fill".into())));
+}
+
+/// New names let a machine fit where its outcomes differ. In a call, a
+/// renamed outcome takes the route of its new name, and a new `ok` goes on
+/// to the next machine; side by side, the join takes the new names.
+#[test]
+fn renamed_outcomes_take_the_routes_of_their_new_names() {
+    let look = machine(vec![
+        ("look", work("look", &[("ok", "clean"), ("fail", "found")])),
+        ("clean", end("clean")),
+        ("found", end("found")),
+    ]);
+    for parallel in [false, true] {
+        let mut verify = State {
+            on: on(&[("ok", "done"), ("fail", "stopped")]),
+            ..State::default()
+        };
+        let machines = Some(vec!["look".to_owned(), "after".to_owned()]);
+        if parallel {
+            verify.parallel = machines;
+        } else {
+            verify.call = machines;
+        }
+        let renamed = [("clean", "ok"), ("found", "fail")];
+        let renamed = renamed.map(|(outcome, to)| (outcome.to_owned(), to.to_owned()));
+        verify.rename.insert("look".into(), BTreeMap::from(renamed));
+        let main = machine(vec![
+            ("verify", verify),
+            ("done", end("ok")),
+            ("stopped", end("fail")),
+        ]);
+        let flat = description(vec![
+            ("main", main),
+            ("look", look.clone()),
+            ("after", check()),
+        ])
+        .flatten()
+        .unwrap();
+        assert!(flat.check().is_empty(), "{parallel}: {:?}", flat.check());
+        let (ended, done) = run(&flat, &BTreeMap::new());
+        assert_eq!(ended, "ok", "{parallel}");
+        assert_eq!(
+            done,
+            ["verify/look/look", "verify/after/look"],
+            "{parallel}"
+        );
+        let found = BTreeMap::from([("verify/look/look", "fail")]);
+        let (ended, done) = run(&flat, &found);
+        assert_eq!(ended, "fail", "{parallel}");
+        // In a call, the next machine does not start.
+        assert_eq!(done.len(), if parallel { 2 } else { 1 }, "{parallel}");
+    }
+}
+
+/// `other` takes each outcome that a state does not route itself: in a run,
+/// for an outcome of a called machine, and for a cap. Exploring takes it as
+/// one outcome.
+#[test]
+fn other_takes_each_outcome_that_has_no_route_of_its_own() {
+    let label = work("label", &[("yes", "done"), ("other", "asked")]);
+    let main = machine(vec![
+        ("label", label),
+        ("done", end("ok")),
+        ("asked", end("asked")),
+    ]);
+    let flat = description(vec![("main", main)]).flatten().unwrap();
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let start = flat.start().unwrap();
+    for (outcome, ended) in [("yes", "ok"), ("maybe", "asked"), ("ok", "asked")] {
+        let next = flat.next(&start, "label", outcome).unwrap();
+        assert_eq!(flat.at(&next), At::End(ended), "{outcome}");
+    }
+    let ends: Vec<String> = flat.explore().ends.into_keys().collect();
+    assert_eq!(ends, ["asked", "ok"]);
+
+    let go = State {
+        call: Some(vec!["check".into()]),
+        on: on(&[("ok", "done"), ("other", "asked")]),
+        visits: Some(1),
+        ..State::default()
+    };
+    let main = machine(vec![
+        ("go", go),
+        ("done", end("ok")),
+        ("asked", end("asked")),
+    ]);
+    let flat = description(vec![("main", main), ("check", check())])
+        .flatten()
+        .unwrap();
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let (ended, _) = run(&flat, &BTreeMap::from([("go/check/look", "fail")]));
+    assert_eq!(ended, "asked");
+}
+
+/// A machine that passes its checks with open states passes them too once
+/// each is filled with a machine that passes its own, and that ends only
+/// with outcomes that the state routes, called or side by side: a machine
+/// can be checked before anything fills it.
+#[test]
+fn filling_open_states_with_machines_that_fit_keeps_the_checks_passing() {
+    let mut dice = Dice(0x2545_f491_4f6c_dd1d);
+    let mut filled = 0;
+    for _ in 0..20_000 {
+        let mut main = random_machine(&mut dice, &["ok", "fail"], true);
+        let open = description(vec![("main", main.clone())]).flatten().unwrap();
+        if !open.check().is_empty() {
+            continue;
+        }
+        let mut fills = Vec::new();
+        let mut fit = true;
+        for (name, state) in &mut main.states {
+            if state.work.is_some() || state.end.is_some() {
+                continue;
+            }
+            let routed = state.on.keys().map(String::as_str);
+            let routed: Vec<&str> = routed.filter(|outcome| *outcome != "exhausted").collect();
+            let named = format!("fill-{name}");
+            // A few tries at a machine that passes its own checks.
+            let passes = |fill: &Machine| {
+                let alone = description(vec![(named.as_str(), fill.clone())]);
+                alone.flatten().unwrap().check().is_empty()
+            };
+            let tries = (0..20).map(|_| random_machine(&mut dice, &routed, false));
+            let Some(fill) = tries.into_iter().find(passes) else {
+                fit = false;
+                break;
+            };
+            let machines = Some(vec![named.clone()]);
+            if dice.below(2) == 0 {
+                state.call = machines;
+            } else {
+                state.parallel = machines;
+            }
+            fills.push((named, fill));
+        }
+        if !fit || fills.is_empty() {
+            continue;
+        }
+        filled += 1;
+        let mut machines = vec![("main", main)];
+        machines.extend(
+            fills
+                .iter()
+                .map(|(name, fill)| (name.as_str(), fill.clone())),
+        );
+        let all = description(machines).flatten().unwrap();
+        assert!(all.check().is_empty(), "{:?}\n{all:?}", all.check());
+    }
+    // The generator fills enough machines to say something.
+    assert!(filled > 1_000, "{filled}");
 }

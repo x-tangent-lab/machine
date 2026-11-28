@@ -14,11 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
-pub use crate::run::shell;
+pub use crate::run::{Stopped, shell};
 
 /// What a description holds: machines under their names, and the one to
-/// start. A name can have slashes, as in `checks/lint`: a group of
-/// `checks/*` takes every machine whose name starts with `checks/`.
+/// start.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
@@ -40,29 +39,36 @@ pub struct Machine {
     pub on: BTreeMap<String, Route>,
 }
 
-/// One state, as it is written. It does exactly one thing:
+/// One state, as it is written. It does one thing:
 ///
 /// - `work`, given as data that the library does not read, which ends with
 ///   an outcome;
 /// - a `wait` for an outcome that comes from outside;
-/// - a `call` of another machine, or of a group, whose end is its outcome;
+/// - a `call` of machines, one after the other, whose end is its outcome;
 /// - machines run side by side, `parallel`, joined once they have all
 ///   ended;
 /// - the `end` of its machine, with the outcome the machine ends with.
+///
+/// Or it does nothing yet: it is open, for another description to fill,
+/// with any of these. Its routes say which outcomes it takes.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub work: Option<Value>,
     pub wait: Option<Wait>,
-    /// The name of a machine, or a group of them, as `checks/*`: each in
-    /// the order of their names, until one ends with another outcome than
-    /// `ok`. A group of none ends with `ok` at once.
-    pub call: Option<String>,
-    /// Machines, or groups of them, that run side by side. The state ends
-    /// once they all have: with `ok` when they all ended with `ok`, and
-    /// otherwise with the first other outcome, in their order.
+    /// Machines that run one after the other, in their order, until one
+    /// ends with another outcome than `ok`. None ends with `ok` at once.
+    pub call: Option<Vec<String>>,
+    /// Machines that run side by side. The state ends once they all have:
+    /// with `ok` when they all ended with `ok`, and otherwise with the
+    /// first other outcome, in their order.
     pub parallel: Option<Vec<String>>,
     pub end: Option<String>,
+    /// New names for outcomes of the machines that the state calls or runs
+    /// side by side, by machine: the state routes the new name of each in
+    /// place of its own.
+    #[serde(default)]
+    pub rename: BTreeMap<String, BTreeMap<String, String>>,
     /// Where each outcome leads.
     #[serde(default)]
     pub on: BTreeMap<String, Route>,
@@ -126,6 +132,15 @@ impl From<Written> for Route {
 pub const EXHAUSTED: &str = "exhausted";
 /// The outcome of a wait that has waited as long as it may.
 pub const TIMEOUT: &str = "timeout";
+/// The outcome whose route a state takes for any outcome that it does not
+/// route: an answer, or a label, that is none of those it expects.
+pub const OTHER: &str = "other";
+
+/// Where an outcome leads among the routes of a state: its own route, or
+/// else the route for `other`.
+pub(crate) fn routed<'a>(on: &'a BTreeMap<String, String>, outcome: &str) -> Option<&'a String> {
+    on.get(outcome).or_else(|| on.get(OTHER))
+}
 
 /// A machine with its calls copied in where they are made, the work of its
 /// routes made into states of their own, and its shared routes given to each
@@ -176,6 +191,13 @@ pub enum Does {
     Parallel(Vec<Flat>),
     /// The end of the machine, with its outcome.
     End(String),
+    /// Nothing yet: the state is open. It may end with any outcome that it
+    /// routes, but no run can do it.
+    Open {},
+    /// A call with a cap, which counts the entries of the call: a run that
+    /// enters it goes on at once with `ok`, to where the call starts, and
+    /// never stays in it.
+    Call {},
 }
 
 /// Where a run is: in a state, how many times it entered each state of its
@@ -342,12 +364,13 @@ impl Flat {
             outcome: outcome.to_owned(),
         };
         let on = &self.states[state].on;
-        on.get(outcome).map(String::as_str).ok_or_else(refused)
+        routed(on, outcome).map(String::as_str).ok_or_else(refused)
     }
 
     /// Enters a state: once more, or, past its cap, not at all, by taking
-    /// its `exhausted` route instead. A parallel state starts its branches,
-    /// each counting its own visits, and ends at once if they all have.
+    /// its `exhausted` route instead. A call goes on at once with `ok`. A
+    /// parallel state starts its branches, each counting its own visits,
+    /// and ends at once if they all have.
     fn enter(&self, state: &str, mut visits: BTreeMap<String, u32>) -> Result<Position, Refused> {
         let mut state = state.to_owned();
         // A cap that leads to itself would go round for ever: each state is
@@ -359,6 +382,10 @@ impl Flat {
             if ends || step.visits.is_none_or(|cap| entered < cap) {
                 if !ends {
                     visits.insert(state.clone(), entered + 1);
+                }
+                if matches!(step.does, Does::Call {}) {
+                    state = self.route(&state, "ok")?.to_owned();
+                    continue;
                 }
                 let branches = match &step.does {
                     Does::Parallel(branches) => {

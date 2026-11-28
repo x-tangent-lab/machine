@@ -3,26 +3,30 @@
 //! a shell command, whose exit status is its outcome.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::{fmt, io};
 
 use serde_json::Value;
 
-use crate::{At, Does, Flat, Refused, Wait};
+use crate::{At, Does, Flat, Refused, Wait, routed};
 
 impl Flat {
     /// Runs the machine to its end, and returns the outcome it ends with.
     /// `work` does the work of a state, and `wait` waits for the outcome of
     /// a state that waits, each with the name of the state, and each gives
     /// the outcome it ended with. The branches of a parallel state have
-    /// theirs done at the same time, each on a thread of its own.
+    /// theirs done at the same time, each on a thread of its own. A machine
+    /// with an open state is refused before anything runs.
     pub fn run(
         &self,
         work: impl Fn(&str, &Value) -> String + Sync,
         wait: impl Fn(&str, &Wait) -> String + Sync,
-    ) -> Result<String, Refused> {
+    ) -> Result<String, Stopped> {
+        if let Some(open) = self.open() {
+            return Err(Stopped::Open(open.to_owned()));
+        }
         thread::scope(|scope| {
             let (done, results) = mpsc::channel();
             let mut position = self.start()?;
@@ -42,7 +46,7 @@ impl Flat {
                         let outcome = match task.does {
                             Does::Work(what) => work(task.state, what),
                             Does::Wait(what) => wait(task.state, what),
-                            Does::Parallel(_) | Does::End(_) => {
+                            Does::Parallel(_) | Does::End(_) | Does::Open {} | Does::Call {} => {
                                 unreachable!("a task works or waits")
                             }
                         };
@@ -59,6 +63,17 @@ impl Flat {
         })
     }
 
+    /// The first open state of the machine, or of one of its branches.
+    fn open(&self) -> Option<&str> {
+        self.states
+            .iter()
+            .find_map(|(name, step)| match &step.does {
+                Does::Open {} => Some(name.as_str()),
+                Does::Parallel(branches) => branches.iter().find_map(Flat::open),
+                _ => None,
+            })
+    }
+
     /// What keeps the machine from running with [`shell`] as its work, with
     /// the names involved: work that is not a command, and a state that does
     /// not route each outcome that its command may end with: those of its
@@ -72,7 +87,7 @@ impl Flat {
                     wrong.extend(branches.iter().flat_map(Flat::shell_check));
                     continue;
                 }
-                Does::Wait(_) | Does::End(_) => continue,
+                Does::Wait(_) | Does::End(_) | Does::Open {} | Does::Call {} => continue,
             };
             let Some(codes) = codes else {
                 wrong.push(format!("the work of `{name}` is not a command"));
@@ -85,7 +100,7 @@ impl Flat {
             }
             for outcome in outcomes
                 .into_iter()
-                .filter(|outcome| !step.on.contains_key(*outcome))
+                .filter(|outcome| routed(&step.on, outcome).is_none())
             {
                 wrong.push(format!(
                     "the state `{name}` has no route for `{outcome}`, which its command may end with"
@@ -95,6 +110,34 @@ impl Flat {
         wrong
     }
 }
+
+/// Why a whole run stopped before its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// An outcome that the run could not take.
+    Refused(Refused),
+    /// A state that is open, which no run can do.
+    Open(String),
+}
+
+impl From<Refused> for Stopped {
+    fn from(refused: Refused) -> Stopped {
+        Stopped::Refused(refused)
+    }
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Stopped::Refused(refused) => refused.fmt(formatter),
+            Stopped::Open(state) => {
+                write!(formatter, "the state `{state}` is open: nothing fills it")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// Tells how the task of a state ended, or, when it panicked, that it did.
 struct Told {
