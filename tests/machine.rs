@@ -840,7 +840,8 @@ fn filling_open_states_with_machines_that_fit_keeps_the_checks_passing() {
 /// `{{NAME}}` in any text of work, of the work of a route, or of what a
 /// wait is about, stands for its value: the description's, under a state's
 /// own, under an item's. Anything else between braces stays as it is, and
-/// a name that no value gives is refused, with its state.
+/// so does a name that no value gives: the machine passes its checks, and
+/// no run does it.
 #[test]
 fn values_fill_the_text_of_work_and_waits() {
     let written = |values: serde_json::Value| {
@@ -884,14 +885,29 @@ fn values_fill_the_text_of_work_and_waits() {
     // the description's.
     let about = json!({"text": "Merge #108?", "for": ["the description"]});
     assert_eq!(wait.about, Some(about));
-    assert_eq!(
-        written(json!({"WHO": true})).unwrap_err(),
-        [
-            "the state `ask` uses `{{PR}}`, which no value gives",
-            "the state `go` uses `{{PR}}`, which no value gives",
-            "the state `go/inner/run` uses `{{PR}}`, which no value gives",
-        ]
-    );
+    let flat = written(json!({"WHO": true})).unwrap();
+    let missing = |state: &str| {
+        flat.states()[state]
+            .missing
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for state in ["ask", "go/ok", "go/inner/run"] {
+        assert_eq!(missing(state), ["PR"], "{state}");
+    }
+    assert!(missing("done").is_empty());
+    let Does::Work(work) = &flat.states()["go/inner/run"].does else {
+        panic!("work")
+    };
+    assert_eq!(work["command"], "gh pr ready {{PR}} the state");
+    assert!(flat.check().is_empty(), "{:?}", flat.check());
+    let ran = flat.run(|_, _| unreachable!(), |_, _| unreachable!());
+    let missing = Stopped::Missing {
+        state: "ask".into(),
+        value: "PR".into(),
+    };
+    assert_eq!(ran, Err(missing));
 }
 
 /// A state with items runs its machines once for each, in the order of

@@ -7,7 +7,7 @@ mod graph;
 mod run;
 mod values;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -34,7 +34,8 @@ pub struct Description {
 
 /// Values under their names, which `{{NAME}}` stands for in the text of
 /// work, and of what a wait is about. A value is written as text, a number
-/// or a boolean, and stands as it is written.
+/// or a boolean, and stands as it is written. A name that no value gives
+/// stays as it is written, and keeps its state from running.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Values(pub BTreeMap<String, String>);
 
@@ -210,6 +211,11 @@ pub struct Step {
     /// The calls that copied the state in, the outermost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub within: Vec<Call>,
+    /// The names that the text of its work, or of what it waits for, uses
+    /// and that no value gives, which stay as they are written: no run can
+    /// do it.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing: BTreeSet<String>,
 }
 
 /// A call that copied a machine in: the state that makes it, by its name in

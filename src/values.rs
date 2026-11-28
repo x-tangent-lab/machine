@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-/// The values that the work and waits of a state are given, and the names
-/// that it uses and that none of them gives.
+/// The values that the work, or the wait, of a state is given, and the
+/// names that its text uses and that none of them gives.
 pub(crate) struct Filling {
     pub(crate) values: BTreeMap<String, String>,
     pub(crate) missing: BTreeSet<String>,

@@ -9,7 +9,7 @@
 //! jumps, so that only work, waits, parallel states, capped calls, open
 //! states and ends are left.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -53,9 +53,10 @@ impl Description {
     /// machine that is not there, a state that is not there, a call that
     /// calls itself again, an outcome of a called machine that its call
     /// does not route, a new name for an outcome that the machine does not
-    /// end with, or that the state does not route, a value that no one
-    /// gives, items on a state that runs no machine, and a state that does
-    /// more than one thing. A state that does nothing stays open.
+    /// end with, or that the state does not route, items on a state that
+    /// runs no machine, and a state that does more than one thing. A state
+    /// that does nothing stays open, and a value that nothing gives stays
+    /// as it is written.
     pub fn flatten(&self) -> Result<Flat, Vec<String>> {
         self.build(&self.start, "", &self.values.0, &mut Vec::new())
     }
@@ -110,6 +111,7 @@ impl Description {
                 on: on.collect(),
                 visits: step.visits,
                 within: step.within.clone(),
+                missing: step.missing.clone(),
             };
             flat.insert(name.clone(), step);
         }
@@ -192,6 +194,7 @@ impl Description {
         let mut values = under.values.clone();
         values.extend(written.values.0.clone());
         let mut filling = Filling::new(values);
+        let given = Filling::new(filling.values.clone());
         // Its own routes, then those of its machine that it does not have.
         let mut routes: BTreeMap<String, String> = BTreeMap::new();
         for (outcome, route) in written.on.iter().chain(&machine.on) {
@@ -199,7 +202,7 @@ impl Description {
                 continue;
             }
             let shared = !written.on.contains_key(outcome);
-            let to = place.route(&here, outcome, route, shared, &mut filling, copies)?;
+            let to = place.route(&here, outcome, route, shared, &given, copies)?;
             routes.insert(outcome.clone(), to);
         }
         let work = written.work.as_ref().map(|work| filling.fill(work));
@@ -207,11 +210,7 @@ impl Description {
             about: wait.about.as_ref().map(|about| filling.fill(about)),
             limit: wait.limit,
         });
-        for name in &filling.missing {
-            copies.wrong.push(format!(
-                "the state `{here}` uses `{{{{{name}}}}}`, which no value gives"
-            ));
-        }
+
         let doing = [
             written.work.is_some(),
             written.wait.is_some(),
@@ -254,6 +253,7 @@ impl Description {
                 on: routes.clone(),
                 visits: written.visits,
                 within: under.within.clone(),
+                missing: filling.missing.clone(),
             }))
         };
         if does == 0 {
@@ -272,6 +272,7 @@ impl Description {
                     on: BTreeMap::new(),
                     visits: None,
                     within: under.within.clone(),
+                    missing: BTreeSet::new(),
                 };
                 return Some(Copied::Step(end));
             };
@@ -353,6 +354,7 @@ impl Description {
                     on,
                     visits: Some(cap),
                     within: under.within.clone(),
+                    missing: BTreeSet::new(),
                 }))
             }
             _ => Some(Copied::Jump(ok)),
@@ -507,7 +509,7 @@ impl Place<'_> {
         outcome: &str,
         route: &Route,
         shared: bool,
-        filling: &mut Filling,
+        given: &Filling,
         copies: &mut Copies,
     ) -> Option<String> {
         let Place {
@@ -534,14 +536,16 @@ impl Place<'_> {
             return None;
         }
         let hidden = format!("{here}/{outcome}");
+        let mut filling = Filling::new(given.values.clone());
         let work = filling.fill(work);
-        copies.keep(hidden.clone(), Copied::Step(self.work(to, work)));
+        let step = self.work(to, work, filling.missing);
+        copies.keep(hidden.clone(), Copied::Step(step));
         Some(hidden)
     }
 
     /// The state of the work of a route: `ok` goes to the route's state, and
     /// the rest as the machine's shared routes say.
-    fn work(&self, to: String, work: Value) -> Step {
+    fn work(&self, to: String, work: Value, missing: BTreeSet<String>) -> Step {
         let shared = self.machine.on.iter();
         let mut on: BTreeMap<String, String> = shared
             .map(|(outcome, route)| (outcome.clone(), format!("{}{}", self.prefix, route.to)))
@@ -552,6 +556,7 @@ impl Place<'_> {
             on,
             visits: None,
             within: self.under.within.clone(),
+            missing,
         }
     }
 }

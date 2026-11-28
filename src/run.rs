@@ -18,14 +18,15 @@ impl Flat {
     /// a state that waits, each with the name of the state, and each gives
     /// the outcome it ended with. The branches of a parallel state have
     /// theirs done at the same time, each on a thread of its own. A machine
-    /// with an open state is refused before anything runs.
+    /// with an open state, or a state that misses a value, is refused
+    /// before anything runs.
     pub fn run(
         &self,
         work: impl Fn(&str, &Value) -> String + Sync,
         wait: impl Fn(&str, &Wait) -> String + Sync,
     ) -> Result<String, Stopped> {
-        if let Some(open) = self.open() {
-            return Err(Stopped::Open(open.to_owned()));
+        if let Some(stopped) = self.unrunnable() {
+            return Err(stopped);
         }
         thread::scope(|scope| {
             let (done, results) = mpsc::channel();
@@ -63,15 +64,21 @@ impl Flat {
         })
     }
 
-    /// The first open state of the machine, or of one of its branches.
-    fn open(&self) -> Option<&str> {
-        self.states
-            .iter()
-            .find_map(|(name, step)| match &step.does {
-                Does::Open {} => Some(name.as_str()),
-                Does::Parallel(branches) => branches.iter().find_map(Flat::open),
+    /// Why no run can do the machine: its first state, or that of one of
+    /// its branches, that is open, or that misses a value.
+    fn unrunnable(&self) -> Option<Stopped> {
+        self.states.iter().find_map(|(name, step)| {
+            if let Some(value) = step.missing.first() {
+                let state = name.clone();
+                let value = value.clone();
+                return Some(Stopped::Missing { state, value });
+            }
+            match &step.does {
+                Does::Open {} => Some(Stopped::Open(name.clone())),
+                Does::Parallel(branches) => branches.iter().find_map(Flat::unrunnable),
                 _ => None,
-            })
+            }
+        })
     }
 
     /// What keeps the machine from running with [`shell`] as its work, with
@@ -118,6 +125,8 @@ pub enum Stopped {
     Refused(Refused),
     /// A state that is open, which no run can do.
     Open(String),
+    /// A state whose text uses a name that no value gives.
+    Missing { state: String, value: String },
 }
 
 impl From<Refused> for Stopped {
@@ -133,6 +142,10 @@ impl fmt::Display for Stopped {
             Stopped::Open(state) => {
                 write!(formatter, "the state `{state}` is open: nothing fills it")
             }
+            Stopped::Missing { state, value } => write!(
+                formatter,
+                "the state `{state}` uses `{{{{{value}}}}}`, which no value gives"
+            ),
         }
     }
 }

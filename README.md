@@ -13,7 +13,7 @@ Describe state machines, combine them, check them, explore every path they can t
 
   Or it does nothing yet: it is open, and another file fills it with any of these. Its routes say which outcomes it takes.
 - Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself. Route `other` for any outcome that a state does not route: an answer, or a label, that is none of those it expects.
-- Give values to work and waits: `{{NAME}}` in the text of a state's work, or of what a wait is about, stands for the value of that name. The description gives values to every state, a state gives its own to what it does and to the machines it runs, and each item of a state that runs its machines once for each item gives its own to that run. Values are filled in when the machines are combined, and a name that no value gives is refused before anything runs.
+- Give values to work and waits: `{{NAME}}` in the text of a state's work, or of what a wait is about, stands for the value of that name. The description gives values to every state, a state gives its own to what it does and to the machines it runs, and each item of a state that runs its machines once for each item gives its own to that run. Values are filled in when the machines are combined. A name that no value gives stays as it is written: the machine can still be checked, explored and drawn, and no run does it.
 - Cap how many times one run may enter a state. Once it has, entering it again takes the outcome `exhausted` instead, which the state routes like any other.
 - Combine machines into one flat machine:
   - A call copies each machine it names in, where it is made, one after the other in its order, until one ends with another outcome than `ok`. A call of none passes with `ok`.
@@ -26,7 +26,6 @@ Describe state machines, combine them, check them, explore every path they can t
   - a call that calls itself again;
   - an outcome of a called machine, or of one side by side, that its state does not route;
   - a new name for an outcome that the machine does not end with, or that the state does not route;
-  - a `{{NAME}}` that no value gives;
   - items on a state that runs no machine;
   - a state that does more than one thing.
 - Check the flat machine and each machine side by side:
@@ -37,7 +36,7 @@ Describe state machines, combine them, check them, explore every path they can t
   Every run of a machine that passes ends, whatever the outcomes of its work. An open state counts as one that can end with any outcome that it routes, so a machine can be checked, explored and drawn before anything fills it: filled with machines that pass and fit, it passes too. A state that no run reaches is no error, since a machine that fills an open state may end with only some of the outcomes that it routes. Exploring tells those states.
 - Explore the flat machine without doing any work: take each outcome that each state routes in turn, within the caps, and tell for each outcome that the machine can end with how many paths lead to it, the shortest and the longest. Tell also the states that no path reaches and the routes that no path takes. Machines side by side are one move, with each outcome that they can be joined with, and are explored on their own.
 - Draw the flat machine as a graph in DOT, the language of Graphviz, which its viewers draw: each state with what it does and its cap, each route with its outcome, and a box for the states of each call and for each machine side by side.
-- Run the flat machine, once no state is open:
+- Run the flat machine, once no state is open or misses a value:
   - step by step: from a position, what it waits for, and the next position once one of them has ended with an outcome, which changes nothing;
   - or a whole run, with the work and the waits done by the caller, those of machines side by side at the same time, to the outcome of the machine.
 - Run work as shell commands: a command line, whose exit status is its outcome, `ok` for 0 and `fail` for anything else, unless the work gives an exit status an outcome of its own.
@@ -86,7 +85,7 @@ Each combines the description first, and says what cannot be combined.
 - `explore` prints a line of JSON for each outcome that the machine can end with: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and its outcome, as `build:ok`, and the end state is last. Then come the states that no path reaches, the routes that no path takes, and `"cut-short"` when there were too many paths to see them all.
 - `flatten` prints the flat machine as JSON.
 - `graph` prints the flat machine as a graph in DOT. A state's full name, and its work or what it waits for, show when the pointer is on it.
-- `run` runs the machine, once it passes every check, with each work as a shell command. An open state is refused, and so is a state whose command can end with an outcome that it does not route: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
+- `run` runs the machine, once it passes every check, with each work as a shell command. An open state is refused, a state that misses a value too, and so is a state whose command can end with an outcome that it does not route: `fail`, `ok` unless a code gives 0 another outcome, and those of its codes.
   - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the outcome. An answer can come before its state waits. Once the input has ended, a wait ends with `timeout`.
 
@@ -426,11 +425,12 @@ $ printf 'approve maybe\napprove yes\n' | machine run release.toml | tail -n 5
 {"ended":"ok"}
 ```
 
-A value on the command line replaces the one of the file, and one that no file gives is refused:
+A value on the command line replaces the one of the file. A machine that misses a value still passes its checks, and no run does it:
 
 ```console
 $ echo 'approve yes' | machine run release.toml values.VERSION=1.3 | grep wait
 {"wait":"approve","about":"Release 1.3?"}
 $ machine check release.toml -values.VERSION
+$ machine run release.toml -values.VERSION
 machine: the state `approve` uses `{{VERSION}}`, which no value gives
 ```
