@@ -4,6 +4,7 @@ mod check;
 mod expand;
 mod explore;
 mod graph;
+mod layout;
 mod load;
 mod parse;
 mod run;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
+pub use crate::layout::format;
 pub use crate::load::{Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
 pub use crate::run::{Ran, Running, Stopped, answer};

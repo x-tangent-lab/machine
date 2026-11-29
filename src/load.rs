@@ -38,8 +38,10 @@ pub struct Program {
 /// A module, as it is loaded.
 #[derive(Debug, Clone)]
 pub(crate) struct Loaded {
-    /// How messages name its file.
+    /// How messages name its file: from the folder the command works in.
     pub(crate) file: String,
+    /// Whether it is the standard library, which is no file.
+    pub(crate) std: bool,
     pub(crate) syntax: Module,
     pub(crate) names: BTreeMap<String, Name>,
 }
@@ -128,6 +130,15 @@ impl Program {
         let mut loading = Loading::new(Source::Memory(&all), Roots(vec![PathBuf::new()]));
         loading.program(&entry_path)
     }
+
+    /// The files of the program, as messages name them, from the current
+    /// folder: the entry first, then the modules in the order they are
+    /// imported. The standard library is no file, and the modules of a
+    /// program built in code are under the paths they were given.
+    pub fn files(&self) -> Vec<&Path> {
+        let files = self.modules.iter().filter(|module| !module.std);
+        files.map(|module| Path::new(&module.file)).collect()
+    }
 }
 
 /// A loading under way.
@@ -196,6 +207,7 @@ impl<'a> Loading<'a> {
         self.loaded.insert(key, index);
         self.modules.push(Loaded {
             file: file.clone(),
+            std: path.is_none(),
             syntax,
             names: BTreeMap::new(),
         });

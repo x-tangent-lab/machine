@@ -3,12 +3,14 @@
 //!
 //! It goes in three steps. Physical lines join into logical ones: inside
 //! brackets, after or before an operator, and after a `\` that ends a
-//! command line. Each logical line is cut into tokens, a command line and
-//! data each being one. Then lines are read by their indentation: imports
+//! command line, with the comments among them kept aside. Each logical line
+//! is cut into tokens, a command line and data each being one, each with
+//! where it is written. Then lines are read by their indentation: imports
 //! and definitions at the margin, the states of a machine under it, their
 //! arms deeper.
 
 use std::fmt;
+use std::ops::Range;
 use std::time::Duration;
 
 use humantime_serde::re::humantime;
@@ -46,25 +48,38 @@ pub fn parse(text: &str) -> Result<Module, Error> {
     reading.module()
 }
 
-/// A logical line: what it says, with its indentation, and the physical
-/// line of each of its characters.
-struct Line {
-    indent: usize,
-    text: String,
+/// A logical line: what it says, with its indentation, the physical line
+/// of each of its characters, and the comments written among its lines.
+pub(crate) struct Line {
+    pub(crate) indent: usize,
+    pub(crate) text: String,
     /// The physical line where each piece of the text starts: its offset in
     /// the text, and its line.
-    starts: Vec<(usize, usize)>,
+    pub(crate) starts: Vec<(usize, usize)>,
+    pub(crate) comments: Vec<Comment>,
+}
+
+/// A comment, from its `#`: on a line of its own, or after what a line
+/// says.
+pub(crate) struct Comment {
+    pub(crate) line: usize,
+    pub(crate) text: String,
+    pub(crate) alone: bool,
 }
 
 impl Line {
     /// The physical line of an offset of the text.
-    fn line_at(&self, offset: usize) -> usize {
+    pub(crate) fn line_at(&self, offset: usize) -> usize {
         let before = self.starts.iter().take_while(|(start, _)| *start <= offset);
         before.last().map_or(self.starts[0].1, |(_, line)| *line)
     }
 
-    fn first_line(&self) -> usize {
+    pub(crate) fn first_line(&self) -> usize {
         self.starts[0].1
+    }
+
+    pub(crate) fn last_line(&self) -> usize {
+        self.starts[self.starts.len() - 1].1
     }
 }
 
@@ -72,7 +87,7 @@ impl Line {
 const GOING_ON: [&str; 5] = ["&", ",", "|", "=", "->"];
 
 /// Whether a physical line holds nothing to read.
-fn empty(line: &str) -> bool {
+pub(crate) fn empty(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.is_empty() || trimmed.starts_with('#')
 }
@@ -83,16 +98,19 @@ struct Scan {
     depth: usize,
     /// In a command line, which takes the rest of the line as it is.
     command: bool,
+    /// The comments cut off so far.
+    comments: Vec<Comment>,
 }
 
 /// Scans a piece of a logical line: its brackets and strings, where a
-/// command line starts, and where a comment does, which is cut off.
+/// command line starts, and where a comment does, which is cut off and
+/// kept aside.
 fn scan(piece: &str, scan: &mut Scan, line: usize) -> Result<String, Error> {
     let mut kept = String::new();
     let mut characters = piece.char_indices().peekable();
     let mut in_text = false;
     let mut before = ' ';
-    while let Some((_, character)) = characters.next() {
+    while let Some((offset, character)) = characters.next() {
         if scan.command {
             kept.push(character);
             continue;
@@ -115,7 +133,14 @@ fn scan(piece: &str, scan: &mut Scan, line: usize) -> Result<String, Error> {
             '"' => in_text = true,
             '(' | '[' | '{' => scan.depth += 1,
             ')' | ']' | '}' => scan.depth = scan.depth.saturating_sub(1),
-            '#' if before.is_whitespace() => break,
+            '#' if before.is_whitespace() => {
+                scan.comments.push(Comment {
+                    line,
+                    text: piece[offset..].trim_end().to_owned(),
+                    alone: false,
+                });
+                break;
+            }
             '$' if scan.depth == 0
                 && before.is_whitespace()
                 && characters
@@ -139,7 +164,7 @@ fn scan(piece: &str, scan: &mut Scan, line: usize) -> Result<String, Error> {
 }
 
 /// Joins the physical lines of a text into logical lines.
-fn logical(text: &str) -> Result<Vec<Line>, Error> {
+pub(crate) fn logical(text: &str) -> Result<Vec<Line>, Error> {
     let physical: Vec<&str> = text.lines().collect();
     let mut lines = Vec::new();
     let mut at = 0;
@@ -182,6 +207,14 @@ fn logical(text: &str) -> Result<Vec<Line>, Error> {
             }
             // Lines with nothing to read are passed by, outside a command.
             while !state.command && at < physical.len() && empty(physical[at]) {
+                let comment = physical[at].trim();
+                if !comment.is_empty() {
+                    state.comments.push(Comment {
+                        line: at + 1,
+                        text: comment.to_owned(),
+                        alone: true,
+                    });
+                }
                 at += 1;
             }
             let Some(next) = physical.get(at) else {
@@ -208,6 +241,7 @@ fn logical(text: &str) -> Result<Vec<Line>, Error> {
             indent,
             text,
             starts,
+            comments: state.comments,
         });
     }
     Ok(lines)
@@ -215,7 +249,7 @@ fn logical(text: &str) -> Result<Vec<Line>, Error> {
 
 /// A token of a logical line.
 #[derive(Debug, Clone, PartialEq)]
-enum Token {
+pub(crate) enum Token {
     /// A lowercase name: `open-pr`, `findings`.
     Name(String),
     /// A value's name, in capitals: `PR`, `MAX_ROUNDS`.
@@ -297,8 +331,16 @@ pub(crate) fn kind_name(head: &Head) -> &str {
     }
 }
 
-/// Cuts a logical line into tokens, each with its physical line.
-fn tokens(line: &Line) -> Result<Vec<(Token, usize)>, Error> {
+/// A token, with its physical line, and where it is written in the text of
+/// its logical line.
+pub(crate) struct Lexed {
+    pub(crate) token: Token,
+    pub(crate) line: usize,
+    pub(crate) span: Range<usize>,
+}
+
+/// Cuts a logical line into tokens.
+pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
     let text = &line.text;
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
@@ -481,7 +523,11 @@ fn tokens(line: &Line) -> Result<Vec<(Token, usize)>, Error> {
                 return Err(wrong(start, format!("`{other}` has no meaning here")));
             }
         };
-        tokens.push((token, line.line_at(start)));
+        tokens.push(Lexed {
+            token,
+            line: line.line_at(start),
+            span: start..at,
+        });
     }
     Ok(tokens)
 }
@@ -553,7 +599,10 @@ type Read<T> = Result<T, Error>;
 
 impl Cursor {
     fn new(line: &Line) -> Read<Cursor> {
-        let tokens = tokens(line)?;
+        let tokens: Vec<(Token, usize)> = tokens(line)?
+            .into_iter()
+            .map(|lexed| (lexed.token, lexed.line))
+            .collect();
         let last = tokens.last().map_or(line.first_line(), |(_, line)| *line);
         Ok(Cursor {
             tokens,

@@ -3,7 +3,8 @@
 //! prints it, draws it or runs it, with commands as the work of its states,
 //! and the answers to its waits read on its input or given by a command. A
 //! run can save itself to a file where only waits without an answer are
-//! left, and resume from it.
+//! left, and resume from it. It also writes the files of a program in
+//! their layout.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
@@ -85,7 +86,9 @@ fn placed<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<PathBuf>, 
 }
 
 fn main() -> ExitCode {
-    let verbs = ["check", "explore", "flatten", "graph", "run", "resume"];
+    let verbs = [
+        "check", "explore", "flatten", "fmt", "graph", "run", "resume",
+    ];
     let chain = cli_support::chain("machine", &verbs, env::args_os().skip(1));
     let status = chain.map_err(Into::into).and_then(|(verb, chain)| {
         if verb == "resume" {
@@ -104,6 +107,9 @@ fn main() -> ExitCode {
             Ok(program) => program,
             Err(wrong) => return Ok(said(&wrong.0)),
         };
+        if verb == "fmt" {
+            return formatted(&program, &described.entry);
+        }
         let arguments: BTreeMap<String, Val> = described
             .arg
             .iter()
@@ -120,6 +126,44 @@ fn main() -> ExitCode {
         eprintln!("machine: {error}");
         cli_support::FAILED
     }))
+}
+
+/// Writes each file of a program in its layout, but those found under its
+/// roots, which are read and not written, and prints the name of each one
+/// it changed. Each file is laid out before any is written, and one that
+/// cannot be is said with its name. It ends with 1 when it changed a file,
+/// so that a check can tell a file out of its layout.
+fn formatted(program: &Program, entry: &Path) -> Result<u8, Box<dyn Error>> {
+    let entry = fs::canonicalize(entry)?;
+    let folder = entry.parent();
+    let mut laid = Vec::new();
+    let mut wrong = Vec::new();
+    for file in program.files() {
+        let path = fs::canonicalize(file)?;
+        if folder.is_some_and(|folder| !path.starts_with(folder)) {
+            continue;
+        }
+        let text = fs::read_to_string(file)?;
+        match machine::format(&text) {
+            Ok(written) if written != text => laid.push((file, written)),
+            Ok(_) => {}
+            Err(fault) => wrong.push(format!(
+                "{}:{}: {}",
+                file.display(),
+                fault.line,
+                fault.message
+            )),
+        }
+    }
+    for (file, written) in &laid {
+        fs::write(file, written)?;
+        println!("{}", file.display());
+    }
+    if !wrong.is_empty() {
+        said(&wrong);
+        return Ok(cli_support::FAILED);
+    }
+    Ok(u8::from(!laid.is_empty()))
 }
 
 /// A value of the chain, as the run gives it: a whole number as a number,

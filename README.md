@@ -1,6 +1,6 @@
 # machine
 
-Describe state machines in a language of their own, load them into one flat machine, check it, explore every path it can take, draw it, and run it.
+Describe state machines in a language of their own, load them into one flat machine, check it, explore every path it can take, draw it, and run it, and write their files in one layout.
 
 ## Scope
 
@@ -26,6 +26,13 @@ Describe state machines in a language of their own, load them into one flat mach
   - step by step: from a position, what it waits for, filled in, and the next position once one of them has ended with an outcome, which changes nothing;
   - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time, to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are data that can be kept.
 - Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes, kept in files for each run of each state, both, or neither. A prefix, as `time` or `nice`, goes before every command, and command lines run before and after each state's work or wait, which watch and change nothing.
+- Write a machine file in one layout, which changes nothing it means:
+  - two spaces for each level, and the `->` of all the arms of a machine in one column: 32 columns in, or one space after its longest pattern;
+  - one space around `->`, `|`, `=` and `&`, and after `,` and `:`;
+  - a header or a call on one line when it fits in 100 columns, and otherwise one parameter or argument a line; a list of machines that does not fit, one machine a line, each `&` at the start of one;
+  - a blank line after the imports, around a machine with states, after the shared arms, and before a machine inside a machine; elsewhere where the file has one, but at the start of a level;
+  - comments where they stand: one in a header or a call keeps it broken, one parameter or argument a line;
+  - commands, texts and numbers as written, and data on the lines it is written on, each indented by how deep in the data it is.
 - Build machines in code: the syntax tree of a file is public, and a program loads modules it built.
 
 ## What it does not do
@@ -63,9 +70,10 @@ machine graph flow.toml
 machine run flow.toml arg.TICKET=LAN-42
 machine run flow.toml save=run.json
 machine resume run.json
+machine fmt flow.toml
 ```
 
-Each loads and flattens the machine first, and says what is wrong. A chain of TOML files and operations, which the `cli-support` crate reads, says:
+Each loads the files of the machine first, and all but `fmt` flatten it, and says what is wrong. A chain of TOML files and operations, which the `cli-support` crate reads, says:
 
 - `entry`: the file of the machine to start, from the folder of the file that names it;
 - `start`: the machine of the entry to start, or the entry's only one;
@@ -89,9 +97,10 @@ What each verb does:
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the answer. An answer can come before its state waits. Once the input has ended, a wait ends with `@timeout`.
   - `answer` is a command line that is asked first, each time a state waits. It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, as text or JSON, its limit in `MACHINE_LIMIT`, and the answers that its arms name in `MACHINE_ANSWERS`. The first line that it writes is the answer; when it writes nothing, it has asked elsewhere, and the answer comes on the input. It ends the wait with `@fail` when it fails, and with `@timeout` when the limit passes while it runs.
   - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer` and how commands run, where the run is with its values, and since when each wait waits, and until when.
+- `fmt` writes each file of the machine under the entry's folder in its layout, and prints the name of each one it changed. The modules found under `library` and `MACHINE_PATH`, and the standard library, are read and not written. Each file is laid out before any is written.
 - `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `@timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
-The command ends with 0 when it found nothing wrong, or when the machine it ran ended with a success, with 1 otherwise, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
+The command ends with 0 when it found nothing wrong, or when the machine it ran ended with a success, with 1 otherwise or when `fmt` changed a file, so that a check can tell a file out of its layout, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
 
 ## Requirements
 
@@ -406,3 +415,88 @@ $ echo 'approve yes' | machine resume run.json | tail -n 2
 $ machine resume run.json
 {"ended":"@ok"}
 ```
+
+### Lay out a file
+
+A file written in another layout: four spaces a level, no spaces around operators, arrows anywhere, a blank line at the start of a level and none after the imports, a comment inside a header that would fit on one line, and an argument list that does not.
+
+```machine
+# tidy.machine
+use checks: todo
+# Publishes a note once it holds no TODO.
+publish(NOTE,
+        # Who reads it.
+        READER="team")->@ok|@fail(stuck)|@fail(...)
+
+    @fail as F -> ^F
+    check[3]: todo
+        @ok -> send
+        @fail(found, LINES) -> fix(LINES)
+        @exhausted -> ^@fail(stuck)
+    fix(LINES):$ grep -v -F "$LINES" note.txt > fixed.txt; mv fixed.txt note.txt
+        @ok -> check
+    send: ["mail", "--subject", "{{NOTE}}, with every TODO fixed", "--attach", "{{NOTE}}.md", "{{READER}}"]
+        @ok -> ^@ok
+```
+
+`fmt` writes it in its layout, with the file it imports, which is laid out already, and ends with 1. Once more, it changes nothing:
+
+```console
+$ machine fmt entry=tidy.machine; echo $?
+tidy.machine
+1
+$ cat tidy.machine
+# tidy.machine
+use checks: todo
+
+# Publishes a note once it holds no TODO.
+publish(
+  NOTE,
+  # Who reads it.
+  READER = "team"
+) -> @ok | @fail(stuck) | @fail(...)
+  @fail as F                    -> ^F
+
+  check[3]: todo
+    @ok                         -> send
+    @fail(found, LINES)         -> fix(LINES)
+    @exhausted                  -> ^@fail(stuck)
+  fix(LINES): $ grep -v -F "$LINES" note.txt > fixed.txt; mv fixed.txt note.txt
+    @ok                         -> check
+  send: [
+      "mail",
+      "--subject",
+      "{{NOTE}}, with every TODO fixed",
+      "--attach",
+      "{{NOTE}}.md",
+      "{{READER}}"
+    ]
+    @ok                         -> ^@ok
+$ machine fmt entry=tidy.machine; echo $?
+0
+```
+
+<details>
+<summary>The same in code</summary>
+
+```rust
+let written = r#"
+use checks: todo
+publish(NOTE,  # the file
+        READER="team")->@ok|@fail(...)
+    send: ["mail", "--subject", "{{NOTE}}, with every TODO fixed", "--attach", "{{NOTE}}.md", "{{READER}}"]
+        @ok -> ^@ok
+"#;
+let laid = machine::format(written).unwrap();
+// The comment keeps the header broken, and the list breaks.
+assert!(laid.starts_with("use checks: todo\n\npublish(\n  NOTE,  # the file\n"));
+assert!(laid.contains("  send: [\n      \"mail\",\n"));
+assert!(laid.ends_with("    ]\n    @ok                         -> ^@ok\n"));
+// What it means does not change, and laying it out again changes nothing.
+assert_eq!(machine::parse(&laid), machine::parse(written));
+assert_eq!(machine::format(&laid).unwrap(), laid);
+// A file that does not parse is refused, with its line.
+assert_eq!(machine::format("use checks: todo\nx = (\n").unwrap_err().line, 2);
+```
+
+</details>
