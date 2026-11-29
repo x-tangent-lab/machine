@@ -3,8 +3,8 @@
 //! prints it, draws it or runs it, with commands as the work of its states,
 //! and the answers to its waits read on its input or given by a command. A
 //! run can save itself to a file where only waits without an answer are
-//! left, and resume from it. It also writes the files of a program in
-//! their layout.
+//! left, and resume from it. It also writes the machine files it is given
+//! in their layout.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
@@ -94,6 +94,9 @@ fn main() -> ExitCode {
         if verb == "resume" {
             return resume(&chain);
         }
+        if verb == "fmt" {
+            return formatted(&chain);
+        }
         let described: Described = cli_support::described(&chain)?;
         let mut roots: Vec<PathBuf> = described
             .library
@@ -107,9 +110,6 @@ fn main() -> ExitCode {
             Ok(program) => program,
             Err(wrong) => return Ok(said(&wrong.0)),
         };
-        if verb == "fmt" {
-            return formatted(&program, &described.entry);
-        }
         let arguments: BTreeMap<String, Val> = described
             .arg
             .iter()
@@ -128,22 +128,25 @@ fn main() -> ExitCode {
     }))
 }
 
-/// Writes each file of a program in its layout, but those found under its
-/// roots, which are read and not written, and prints the name of each one
-/// it changed. Each file is laid out before any is written, and one that
-/// cannot be is said with its name. It ends with 1 when it changed a file,
-/// so that a check can tell a file out of its layout.
-fn formatted(program: &Program, entry: &Path) -> Result<u8, Box<dyn Error>> {
-    let entry = fs::canonicalize(entry)?;
-    let folder = entry.parent();
+/// Writes each machine file it is given in its layout, and prints the name
+/// of each one it changed. Each file is laid out before any is written, and
+/// one that cannot be read or laid out is said with its name, and left as
+/// it is. It ends with 1 when it changed a file, so that a check can tell a
+/// file out of its layout.
+fn formatted(files: &[OsString]) -> Result<u8, Box<dyn Error>> {
+    if files.is_empty() {
+        return Err("fmt takes the machine files to lay out".into());
+    }
     let mut laid = Vec::new();
     let mut wrong = Vec::new();
-    for file in program.files() {
-        let path = fs::canonicalize(file)?;
-        if folder.is_some_and(|folder| !path.starts_with(folder)) {
-            continue;
-        }
-        let text = fs::read_to_string(file)?;
+    for file in files.iter().map(Path::new) {
+        let text = match fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                wrong.push(format!("{}: {error}", file.display()));
+                continue;
+            }
+        };
         match machine::format(&text) {
             Ok(written) if written != text => laid.push((file, written)),
             Ok(_) => {}

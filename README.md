@@ -70,10 +70,10 @@ machine graph flow.toml
 machine run flow.toml arg.TICKET=LAN-42
 machine run flow.toml save=run.json
 machine resume run.json
-machine fmt flow.toml
+machine fmt flow.machine lib/checks.machine
 ```
 
-Each loads the files of the machine first, and all but `fmt` flatten it, and says what is wrong. A chain of TOML files and operations, which the `cli-support` crate reads, says:
+All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. A chain of TOML files and operations, which the `cli-support` crate reads, says:
 
 - `entry`: the file of the machine to start, from the folder of the file that names it;
 - `start`: the machine of the entry to start, or the entry's only one;
@@ -97,7 +97,7 @@ What each verb does:
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the answer. An answer can come before its state waits. Once the input has ended, a wait ends with `@timeout`.
   - `answer` is a command line that is asked first, each time a state waits. It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, as text or JSON, its limit in `MACHINE_LIMIT`, and the answers that its arms name in `MACHINE_ANSWERS`. The first line that it writes is the answer; when it writes nothing, it has asked elsewhere, and the answer comes on the input. It ends the wait with `@fail` when it fails, and with `@timeout` when the limit passes while it runs.
   - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer` and how commands run, where the run is with its values, and since when each wait waits, and until when.
-- `fmt` writes each file of the machine under the entry's folder in its layout, and prints the name of each one it changed. The modules found under `library` and `MACHINE_PATH`, and the standard library, are read and not written. Each file is laid out before any is written.
+- `fmt` takes machine files in place of a chain, writes each one in its layout, and prints the name of each one it changed. Each is laid out before any is written, and one that cannot be read or laid out is left as it is, with what is wrong said.
 - `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `@timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
 The command ends with 0 when it found nothing wrong, or when the machine it ran ended with a success, with 1 otherwise or when `fmt` changed a file, so that a check can tell a file out of its layout, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
@@ -439,10 +439,10 @@ publish(NOTE,
         @ok -> ^@ok
 ```
 
-`fmt` writes it in its layout, with the file it imports, which is laid out already, and ends with 1. Once more, it changes nothing:
+Given it and the file it imports, which is laid out already, `fmt` writes it in its layout and ends with 1. Once more, it changes nothing:
 
 ```console
-$ machine fmt entry=tidy.machine; echo $?
+$ machine fmt tidy.machine checks.machine; echo $?
 tidy.machine
 1
 $ cat tidy.machine
@@ -472,7 +472,7 @@ publish(
       "{{READER}}"
     ]
     @ok                         -> ^@ok
-$ machine fmt entry=tidy.machine; echo $?
+$ machine fmt tidy.machine checks.machine; echo $?
 0
 ```
 
