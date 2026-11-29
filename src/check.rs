@@ -1,84 +1,111 @@
 //! What a flat machine must be before it runs: every state can reach an
-//! end, a capped state says where its cap leads, a wait
-//! with a limit says where its timeout leads, no loop is left once every
-//! cap is used up, and so is each branch of a parallel state.
+//! end, and no loop is left once every cap that bounds it is used up; and
+//! so is each branch of a parallel state.
+//!
+//! A cap bounds a loop only when its machine keeps running all along the
+//! loop: a loop that enters the call of that machine again starts its
+//! counts from nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Does, EXHAUSTED, Flat, TIMEOUT, routed};
+use crate::syntax::Head;
+use crate::{Does, Flat, To, Val};
+
+/// A place of the run in the flat machine: entering a state, or a call
+/// taking the outcome of what it called.
+type Node<'a> = (&'a str, bool);
 
 impl Flat {
     /// What is wrong with the machine, each with the names involved: none
-    /// for a machine whose every run ends. A state that no run reaches is
-    /// not wrong: a machine that fills an open state may end with only some
-    /// of the outcomes that it routes. Exploring tells those states.
+    /// for a machine whose every run ends.
     pub fn check(&self) -> Vec<String> {
         let mut wrong = Vec::new();
         for (name, step) in &self.states {
-            let reachable = reach(self, name);
+            let reachable = self.reach((name, false));
             let ends = reachable
                 .iter()
-                .any(|state| matches!(self.states[*state].does, Does::End(_)));
+                .any(|(state, _)| matches!(self.states[*state].does, Does::End {}));
             if !ends {
                 wrong.push(format!("no run ends from the state `{name}`"));
             }
-            if step.visits.is_some() && routed(&step.on, EXHAUSTED).is_none() {
+            if let Does::Parallel(branches) = &step.does {
+                wrong.extend(branches.iter().flat_map(Flat::check));
+            }
+        }
+        // A cap bounds the loops through it that do not enter its call
+        // again: it is cut away, its entries going where its `@exhausted`
+        // arm leads, and the loops left are looked at again, until none is
+        // left, or none can be cut.
+        let mut cut: BTreeSet<&str> = BTreeSet::new();
+        loop {
+            let mut next: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
+            for name in self.states.keys().map(String::as_str) {
+                for place in [(name, false), (name, true)] {
+                    if !place.1 && cut.contains(name) {
+                        continue;
+                    }
+                    let after = self.edges(place).into_iter();
+                    let after = after.filter_map(|to| self.past(to, &cut).ok().flatten());
+                    next.insert(place, after.collect());
+                }
+            }
+            let circles = circles(&next);
+            if circles.is_empty() {
+                break;
+            }
+            let mut more = false;
+            for circle in &circles {
+                for (name, fed) in circle {
+                    if *fed || cut.contains(name) || self.states[*name].visits.is_none() {
+                        continue;
+                    }
+                    let enters_again = self
+                        .reset(name)
+                        .is_some_and(|call| circle.contains(&(call, false)));
+                    if !enters_again {
+                        if self.past((name, false), &cut).is_err() {
+                            wrong.push(format!(
+                                "the cap of `{name}` leads round to capped states only, through their `@exhausted` arms"
+                            ));
+                        }
+                        cut.insert(name);
+                        more = true;
+                    }
+                }
+            }
+            if !more {
+                let state = circles[0].iter().next().map_or("", |(state, _)| state);
                 wrong.push(format!(
-                    "the state `{name}` has a cap and no route for `{EXHAUSTED}`"
+                    "a loop through `{state}` can go round for ever: it passes no cap of a machine that keeps running all along it"
                 ));
+                break;
             }
-            match &step.does {
-                Does::Wait(wait) if wait.limit.is_some() && routed(&step.on, TIMEOUT).is_none() => {
-                    wrong.push(format!(
-                        "the state `{name}` waits for a while and has no route for `{TIMEOUT}`"
-                    ));
-                }
-                Does::Parallel(branches) => {
-                    wrong.extend(branches.iter().flat_map(Flat::check));
-                }
-                _ => {}
-            }
-        }
-        // Once the cap of a state is used up, a run passes it by through
-        // its `exhausted` route: a loop that is left once every cap is used
-        // up goes round for ever.
-        let mut next: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for name in self.states.keys().map(String::as_str) {
-            let step = &self.states[name];
-            if step.visits.is_some() {
-                if self.past(name).is_err() {
-                    wrong.push(format!(
-                        "the cap of `{name}` leads round to capped states only, through their `exhausted` routes"
-                    ));
-                }
-                continue;
-            }
-            let after = self
-                .edges(name)
-                .filter_map(|(_, to)| self.past(to).ok().flatten());
-            next.insert(name, after.collect());
-        }
-        if let Some(state) = circle(&next) {
-            wrong.push(format!(
-                "a loop through `{state}` can go round for ever: it passes no cap that leads out of it"
-            ));
         }
         wrong
     }
 
-    /// The state that a run enters in place of this one once every cap on
-    /// the way is used up, through their `exhausted` routes: the first on
-    /// the way without a cap. `None` when a cap on the way has no
-    /// `exhausted` route, which is said apart, and an error when the routes
-    /// go round among capped states.
-    fn past<'a>(&'a self, state: &'a str) -> Result<Option<&'a str>, ()> {
-        let mut passed = state;
+    /// The call whose entry starts the counts of a state again: the
+    /// innermost call that copied it in.
+    fn reset(&self, state: &str) -> Option<&str> {
+        let calls = self.states.iter().filter(|(name, step)| {
+            matches!(step.does, Does::Call { .. }) && state.starts_with(&format!("{name}/"))
+        });
+        calls
+            .map(|(name, _)| name.as_str())
+            .max_by_key(|name| name.len())
+    }
+
+    /// Where a run goes in place of entering this state, once the caps on
+    /// the way that are cut are used up, through their `@exhausted` arms.
+    /// `None` when a cap leads nowhere, and an error when the arms go round
+    /// among cut caps.
+    fn past<'a>(&'a self, node: Node<'a>, cut: &BTreeSet<&str>) -> Result<Option<Node<'a>>, ()> {
+        let mut passed = node;
         for _ in 0..=self.states.len() {
-            let step = &self.states[passed];
-            if step.visits.is_none() {
+            if passed.1 || !cut.contains(passed.0) {
                 return Ok(Some(passed));
             }
-            let Some(to) = routed(&step.on, EXHAUSTED) else {
+            let Some(to) = self.exhausted(passed.0) else {
                 return Ok(None);
             };
             passed = to;
@@ -86,45 +113,120 @@ impl Flat {
         Err(())
     }
 
-    /// The routes out of a state: each outcome and where it leads.
-    pub(crate) fn edges<'a>(&'a self, state: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        let on = &self.states[state].on;
-        on.iter()
-            .map(|(outcome, to)| (outcome.as_str(), to.as_str()))
+    /// Where `@exhausted` leads from a state.
+    fn exhausted(&self, state: &str) -> Option<Node<'_>> {
+        let outcome = Val::outcome(Head::Exhausted, Vec::new());
+        let arm = self.states[state].arms.iter().find(|arm| {
+            arm.patterns
+                .iter()
+                .any(|pattern| pattern.matches(&outcome).is_some())
+        })?;
+        Some(node(&arm.to))
+    }
+
+    /// Where a run goes from a place: from entering a call, to what it
+    /// starts; from anything else, by its arms.
+    fn edges<'a>(&'a self, (state, fed): Node<'a>) -> Vec<Node<'a>> {
+        let step = &self.states[state];
+        match &step.does {
+            Does::Call { start } if !fed => vec![node(start)],
+            Does::End {} => Vec::new(),
+            _ => step.arms.iter().map(|arm| node(&arm.to)).collect(),
+        }
+    }
+
+    /// The places that a run can reach from one, that one included.
+    fn reach<'a>(&'a self, from: Node<'a>) -> BTreeSet<Node<'a>> {
+        let mut reached = BTreeSet::from([from]);
+        let mut next = vec![from];
+        while let Some(place) = next.pop() {
+            for to in self.edges(place) {
+                if self.states.contains_key(to.0) && reached.insert(to) {
+                    next.push(to);
+                }
+            }
+        }
+        reached
     }
 }
 
-/// The states that a run can reach from a state, that one included.
-fn reach<'a>(flat: &'a Flat, from: &'a str) -> BTreeSet<&'a str> {
-    let mut reached = BTreeSet::from([from]);
-    let mut next = vec![from];
-    while let Some(state) = next.pop() {
-        for (_, to) in flat.edges(state) {
-            if reached.insert(to) {
-                next.push(to);
+/// The circles of these moves: each group of places that lie on one
+/// together, with at least two places, or one that leads to itself.
+fn circles<'a>(next: &BTreeMap<Node<'a>, Vec<Node<'a>>>) -> Vec<BTreeSet<Node<'a>>> {
+    // Tarjan's strongly connected components.
+    struct Search<'a, 'b> {
+        next: &'b BTreeMap<Node<'a>, Vec<Node<'a>>>,
+        index: BTreeMap<Node<'a>, usize>,
+        low: BTreeMap<Node<'a>, usize>,
+        stack: Vec<Node<'a>>,
+        on: BTreeSet<Node<'a>>,
+        count: usize,
+        found: Vec<BTreeSet<Node<'a>>>,
+    }
+    fn visit<'a>(search: &mut Search<'a, '_>, place: Node<'a>) {
+        search.index.insert(place, search.count);
+        search.low.insert(place, search.count);
+        search.count += 1;
+        search.stack.push(place);
+        search.on.insert(place);
+        let after = search.next.get(&place).cloned().unwrap_or_default();
+        for to in &after {
+            if !search.next.contains_key(to) {
+                continue;
+            }
+            if !search.index.contains_key(to) {
+                visit(search, *to);
+                let low = search.low[&place].min(search.low[to]);
+                search.low.insert(place, low);
+            } else if search.on.contains(to) {
+                let low = search.low[&place].min(search.index[to]);
+                search.low.insert(place, low);
+            }
+        }
+        if search.low[&place] == search.index[&place] {
+            let mut group = BTreeSet::new();
+            while let Some(member) = search.stack.pop() {
+                search.on.remove(&member);
+                group.insert(member);
+                if member == place {
+                    break;
+                }
+            }
+            if group.len() > 1 || after.contains(&place) {
+                search.found.push(group);
             }
         }
     }
-    reached
+    let mut search = Search {
+        next,
+        index: BTreeMap::new(),
+        low: BTreeMap::new(),
+        stack: Vec::new(),
+        on: BTreeSet::new(),
+        count: 0,
+        found: Vec::new(),
+    };
+    for place in next.keys() {
+        if !search.index.contains_key(place) {
+            visit(&mut search, *place);
+        }
+    }
+    search.found
 }
 
-/// A state of a loop of these moves, if there is one.
-fn circle<'a>(next: &BTreeMap<&'a str, Vec<&'a str>>) -> Option<&'a str> {
-    // States are taken away while one of them leads to none of the others:
-    // what is left, if anything, leads into a loop, which following the
-    // moves from it finds.
-    let mut left: BTreeSet<&str> = next.keys().copied().collect();
-    while let Some(leaf) = left
-        .iter()
-        .copied()
-        .find(|state| !next[state].iter().any(|to| left.contains(to)))
-    {
-        left.remove(leaf);
+/// The place that what follows an arm leads to.
+fn node(to: &To) -> Node<'_> {
+    match to {
+        To::Feed { state, .. } => (state, true),
+        To::Enter { state, .. } | To::End { state, .. } => (state, false),
+        To::Rename(_) => ("", false),
     }
-    let mut state = left.first().copied()?;
-    let mut passed = BTreeSet::new();
-    while passed.insert(state) {
-        state = next[state].iter().copied().find(|to| left.contains(to))?;
+}
+
+/// The state that what follows an arm leads to.
+pub(crate) fn target(to: &To) -> &str {
+    match to {
+        To::Enter { state, .. } | To::Feed { state, .. } | To::End { state, .. } => state,
+        To::Rename(_) => "",
     }
-    Some(state)
 }

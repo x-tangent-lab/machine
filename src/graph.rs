@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use humantime_serde::re::humantime;
 
-use crate::combine::placed;
-use crate::{Call, Does, EXHAUSTED, Flat, OTHER, Step, TIMEOUT, text};
+use crate::check::target;
+use crate::value::{Data, Expr, Piece};
+use crate::{Call, Does, Flat, Step, Work};
 
 impl Flat {
     /// The graph of the machine in DOT, which Graphviz and the viewers of
@@ -15,28 +16,25 @@ impl Flat {
     ///
     /// - a dot points at the state that the machine starts in;
     /// - a state is a box with its name, rounded for a wait with its limit,
-    ///   dashed for an open state, and with the cap of its visits; a call
-    ///   with a cap is a circle that counts its entries; an end is a double
-    ///   circle with its outcome;
-    /// - each route is an arrow with its outcome, dashed for `exhausted`,
-    ///   `timeout` and `other`;
+    ///   dashed for a machine the run was not given, and with the cap of its
+    ///   visits; a call is a circle, which an arrow joins to what it calls;
+    ///   an end is a double circle;
+    /// - each arm is an arrow with its pattern, dashed for `@exhausted`,
+    ///   `@timeout` and `*`;
     /// - the states that a call copied in are in a box named after the
-    ///   calling state and the machine, with the item it runs for, as
-    ///   `verify: todo` or `round: bot (claude)`;
+    ///   calling state and the machine, with the item it runs for;
     /// - a parallel state is a box that holds a dashed box for each of its
-    ///   machines, and each of their items;
+    ///   machines;
     /// - a state shows its full name when the pointer is on it, with its
     ///   work, or what it waits for.
     pub fn graph(&self) -> String {
         let mut dot = String::from("digraph {\n");
-        self.draw("", &mut 0, &mut dot);
+        self.draw(&mut 0, &mut dot);
         dot.push_str("}\n");
         dot
     }
 
-    /// Draws the machine, whose states are named under a prefix. Each node
-    /// and box takes the next number of `ids` as its own.
-    fn draw(&self, prefix: &str, ids: &mut usize, dot: &mut String) {
+    fn draw(&self, ids: &mut usize, dot: &mut String) {
         // Numbers, not names, so that nothing a name holds can clash.
         let id: BTreeMap<&str, usize> = self
             .states
@@ -45,7 +43,6 @@ impl Flat {
             .collect();
         let start = next(ids);
         dot.push_str(&format!("{start} [shape=point]\n"));
-        // In the order of their calls, the states of each box come together.
         let mut states: Vec<(&String, &Step)> = self.states.iter().collect();
         states.sort_by_key(|(name, step)| (&step.within, *name));
         let mut open: Vec<&Call> = Vec::new();
@@ -60,7 +57,7 @@ impl Flat {
             }
             open.truncate(kept);
             for call in &step.within[kept..] {
-                let caller = short(&call.state, &inside(prefix, &open));
+                let caller = short(&call.state, &inside(&open));
                 let label = format!("{caller}: {}", named(&call.machine, &call.item));
                 let cluster = next(ids);
                 dot.push_str(&format!(
@@ -69,7 +66,7 @@ impl Flat {
                 ));
                 open.push(call);
             }
-            let label = short(name, &inside(prefix, &open));
+            let label = short(name, &inside(&open));
             self.node(name, label, id[name.as_str()], ids, dot);
         }
         for _ in &open {
@@ -77,14 +74,24 @@ impl Flat {
         }
         dot.push_str(&format!("{start} -> {}\n", id[self.start.as_str()]));
         for (name, step) in &self.states {
-            for (outcome, to) in &step.on {
-                let dashed = [EXHAUSTED, TIMEOUT, OTHER].contains(&outcome.as_str());
+            if let Does::Call { start } = &step.does
+                && let Some(to) = id.get(target(start))
+            {
+                dot.push_str(&format!("{} -> {to} [style=bold]\n", id[name.as_str()]));
+            }
+            for arm in &step.arms {
+                let Some(to) = id.get(target(&arm.to)) else {
+                    continue;
+                };
+                let written = arm.written.as_str();
+                let dashed = written.starts_with("@exhausted")
+                    || written.starts_with("@timeout")
+                    || written == "*";
                 let style = if dashed { " style=dashed" } else { "" };
                 dot.push_str(&format!(
-                    "{} -> {} [label={}{style}]\n",
+                    "{} -> {to} [label={}{style}]\n",
                     id[name.as_str()],
-                    id[to.as_str()],
-                    quoted(outcome)
+                    quoted(written)
                 ));
             }
         }
@@ -98,28 +105,23 @@ impl Flat {
         let mut tooltip = name.to_owned();
         let shape = match &step.does {
             Does::Work(work) => {
-                tooltip = format!("{tooltip}\n{}", text(work));
+                tooltip = format!("{tooltip}\n{}", written_work(work));
                 "shape=box"
             }
-            Does::Wait(wait) => {
-                if let Some(limit) = wait.limit {
+            Does::Wait(asking) => {
+                if let Some(limit) = asking.limit {
                     label = format!("{label}\nlimit {}", humantime::format_duration(limit));
                 }
-                if let Some(about) = &wait.about {
-                    tooltip = format!("{tooltip}\n{}", text(about));
-                }
+                tooltip = format!("{tooltip}\n{}", written_data(&asking.about));
                 "shape=box style=rounded"
             }
-            Does::End(outcome) => {
-                label = outcome.clone();
-                "shape=doublecircle"
-            }
+            Does::End {} => "shape=doublecircle",
             Does::Parallel(_) => "shape=box style=bold",
             Does::Open {} => {
                 label = format!("{label}\nopen");
                 "shape=box style=dashed"
             }
-            Does::Call {} => "shape=circle",
+            Does::Call { .. } => "shape=circle",
         };
         if let Some(visits) = step.visits {
             label = format!("{label}\nvisits {visits}");
@@ -144,11 +146,68 @@ impl Flat {
                 next(ids),
                 quoted(&named(&branch.machine, &branch.item))
             ));
-            let item = branch.item.as_deref();
-            branch.draw(&placed(name, &branch.machine, item), ids, dot);
+            branch.draw(ids, dot);
             dot.push_str("}\n");
         }
         dot.push_str("}\n");
+    }
+}
+
+/// Work as it is written, with the values the run gives shown by name.
+pub(crate) fn written_work(work: &Work) -> String {
+    match work {
+        Work::Command { line, .. } => format!("$ {}", written_pieces(line)),
+        Work::Arguments { arguments, .. } => {
+            let each: Vec<String> = arguments
+                .iter()
+                .map(|argument| format!("{:?}", written_pieces(argument)))
+                .collect();
+            format!("[{}]", each.join(", "))
+        }
+        Work::Data(data) => written_data(data),
+    }
+}
+
+fn written_data(data: &Data) -> String {
+    match data {
+        Data::Text(pieces) => written_pieces(pieces),
+        Data::Other(value) => value.to_string(),
+        Data::List(list) => format!(
+            "[{}]",
+            list.iter().map(written_data).collect::<Vec<_>>().join(", ")
+        ),
+        Data::Object(object) => {
+            let each: Vec<String> = object
+                .iter()
+                .map(|(key, data)| format!("{key:?}: {}", written_data(data)))
+                .collect();
+            format!("{{{}}}", each.join(", "))
+        }
+    }
+}
+
+fn written_pieces(pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text.clone(),
+            Piece::Fill(expr) => written_expr(expr),
+        })
+        .collect()
+}
+
+fn written_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::Known(value) => value.text(),
+        Expr::Slot(key) => format!("{{{{{}}}}}", key.rsplit(':').next().unwrap_or(key)),
+        Expr::Bound(name) | Expr::Missing(name) => format!("{{{{{name}}}}}"),
+        Expr::Field(record, field) => {
+            let record = written_expr(record);
+            let record = record.trim_start_matches("{{").trim_end_matches("}}");
+            format!("{{{{{record}.{field}}}}}")
+        }
+        Expr::Text(pieces) => written_pieces(pieces),
+        other => format!("{other:?}"),
     }
 }
 
@@ -158,12 +217,18 @@ fn next(ids: &mut usize) -> usize {
     *ids
 }
 
-/// The prefix of the states in the innermost of these boxes, or of the
-/// machine's own states, outside any.
-fn inside(prefix: &str, open: &[&Call]) -> String {
+/// The prefix of the states in the innermost of these boxes: the calling
+/// state, the machine, and the item it runs for.
+fn inside(open: &[&Call]) -> String {
     match open.last() {
-        Some(call) => placed(&call.state, &call.machine, call.item.as_deref()),
-        None => prefix.to_owned(),
+        Some(call) => {
+            let mut prefix = format!("{}/{}/", call.state, call.machine);
+            if let Some(item) = &call.item {
+                prefix = format!("{prefix}{item}/");
+            }
+            prefix
+        }
+        None => String::new(),
     }
 }
 

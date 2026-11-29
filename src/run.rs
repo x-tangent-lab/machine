@@ -1,13 +1,14 @@
 //! Running a flat machine from a position: its work and its waits are done
 //! by the caller, at the same time in the branches of a parallel state, to
 //! the end of the machine, or until nothing is left but waits that have no
-//! answer yet. And work as a shell command, whose exit status is its
-//! outcome, and the answer to a wait from a shell command.
+//! answer yet. And work as a command, whose output, errors and exit status
+//! are its outcome, and the answer to a wait from a shell command.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
-use std::io::{self, Read};
-use std::process::{Command, Stdio};
+use std::io::{self, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -15,13 +16,14 @@ use std::time::Duration;
 use humantime_serde::re::humantime;
 use serde_json::Value;
 
-use crate::{At, Does, Flat, Position, Refused, TIMEOUT, Wait, routed, text};
+use crate::syntax::Head;
+use crate::{At, Does, Doing, Flat, Position, Refused, Val, Work};
 
 /// How a whole run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ran {
-    /// The machine ended, with this outcome.
-    Ended(String),
+    /// The machine ended, at this state, with this outcome.
+    Ended(String, Val),
     /// Nothing is left to do but waits that have no answer yet, at this
     /// position, from which a run can go on later.
     Waiting(Position),
@@ -29,19 +31,19 @@ pub enum Ran {
 
 impl Flat {
     /// Runs the machine from a position, such as its start, and tells how
-    /// it stopped. `work` does the work of a state, and gives the outcome
-    /// it ended with. `wait` waits for the outcome of a state that waits,
-    /// or gives none when it has no answer yet: the run then goes on with
-    /// what else there is to do, and stops once only such waits are left.
-    /// Each is given the name of the state. The branches of a parallel
-    /// state have theirs done at the same time, each on a thread of its
-    /// own. A machine with an open state, or a state that misses a value,
-    /// is refused before anything runs.
+    /// it stopped. `work` does the work of a state and gives the outcome it
+    /// ended with. `wait` waits for the outcome of a state that waits, or
+    /// gives none when it has no answer yet: the run then goes on with what
+    /// else there is to do, and stops once only such waits are left. Each
+    /// is given the name of the state, and what to do with its values
+    /// filled in. The branches of a parallel state have theirs done at the
+    /// same time, each on a thread of its own. A machine with a state that
+    /// no run can do is refused before anything runs.
     pub fn run(
         &self,
         from: Position,
-        work: impl Fn(&str, &Value) -> String + Sync,
-        wait: impl Fn(&str, &Wait) -> Option<String> + Sync,
+        work: impl Fn(&str, &Doing) -> Val + Sync,
+        wait: impl Fn(&str, &Doing) -> Option<Val> + Sync,
     ) -> Result<Ran, Stopped> {
         if let Some(stopped) = self.unrunnable() {
             return Err(stopped);
@@ -51,27 +53,31 @@ impl Flat {
             let mut position = from;
             // The states whose task was started and has not ended with an
             // outcome, and how many of those tasks still run.
-            let mut started = BTreeSet::new();
+            let mut started: BTreeSet<String> = BTreeSet::new();
             let mut running = 0;
             loop {
                 let tasks = match self.at(&position) {
-                    At::End(outcome) => return Ok(Ran::Ended(outcome.to_owned())),
+                    At::End(state, outcome) => {
+                        return Ok(Ran::Ended(state.to_owned(), outcome.clone()));
+                    }
                     At::Pending(tasks) => tasks,
                 };
-                for task in tasks.into_iter().filter(|task| started.insert(task.state)) {
+                let fresh: Vec<_> = tasks
+                    .into_iter()
+                    .filter(|task| started.insert(task.state.to_owned()))
+                    .map(|task| (task.state.to_owned(), task.doing))
+                    .collect();
+                for (state, doing) in fresh {
                     running += 1;
                     let told = Told {
-                        state: task.state.to_owned(),
+                        state: state.clone(),
                         done: Some(done.clone()),
                     };
                     let (work, wait) = (&work, &wait);
                     scope.spawn(move || {
-                        let outcome = match task.does {
-                            Does::Work(what) => Some(work(task.state, what)),
-                            Does::Wait(what) => wait(task.state, what),
-                            Does::Parallel(_) | Does::End(_) | Does::Open {} | Does::Call {} => {
-                                unreachable!("a task works or waits")
-                            }
+                        let outcome = match &doing {
+                            Doing::Wait { .. } => wait(&state, &doing),
+                            _ => Some(work(&state, &doing)),
                         };
                         told.tell(outcome);
                     });
@@ -86,14 +92,15 @@ impl Flat {
                     Ending::Unanswered => continue,
                     Ending::Panicked => panic!("the task of the state `{state}` panicked"),
                 };
-                started.remove(state.as_str());
+                started.remove(&state);
                 position = self.next(&position, &state, &outcome)?;
             }
         })
     }
 
     /// Why no run can do the machine: its first state, or that of one of
-    /// its branches, that is open, or that misses a value.
+    /// its branches, that is a machine the run was not given, or that
+    /// misses a value.
     fn unrunnable(&self) -> Option<Stopped> {
         self.states.iter().find_map(|(name, step)| {
             if let Some(value) = step.missing.first() {
@@ -109,56 +116,18 @@ impl Flat {
         })
     }
 
-    /// What keeps the waits of the machine from being answered by
-    /// [`answer`], with the names involved: a wait that does not route
-    /// `fail`, which a command that fails ends with.
-    pub fn answer_check(&self) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (name, step) in &self.states {
-            match &step.does {
-                Does::Wait(_) if routed(&step.on, "fail").is_none() => wrong.push(format!(
-                    "the state `{name}` has no route for `fail`, which its answer may end with"
-                )),
-                Does::Parallel(branches) => {
-                    wrong.extend(branches.iter().flat_map(Flat::answer_check))
-                }
-                _ => {}
-            }
-        }
-        wrong
-    }
-
     /// What keeps the machine from running with [`shell`] as its work, with
-    /// the names involved: work that is not a command, and a state that does
-    /// not route each outcome that its command may end with: those of its
-    /// codes, `fail`, and `ok` unless a code gives 0 another one.
+    /// the names involved: work that is data, which a program that uses the
+    /// library does.
     pub fn shell_check(&self) -> Vec<String> {
         let mut wrong = Vec::new();
         for (name, step) in &self.states {
-            let codes = match &step.does {
-                Does::Work(work) => command(work).map(|(_, codes)| codes),
-                Does::Parallel(branches) => {
-                    wrong.extend(branches.iter().flat_map(Flat::shell_check));
-                    continue;
-                }
-                Does::Wait(_) | Does::End(_) | Does::Open {} | Does::Call {} => continue,
-            };
-            let Some(codes) = codes else {
-                wrong.push(format!("the work of `{name}` is not a command"));
-                continue;
-            };
-            let mut outcomes: BTreeSet<&str> = codes.values().map(String::as_str).collect();
-            outcomes.insert("fail");
-            if !codes.contains_key("0") {
-                outcomes.insert("ok");
-            }
-            for outcome in outcomes
-                .into_iter()
-                .filter(|outcome| routed(&step.on, outcome).is_none())
-            {
-                wrong.push(format!(
-                    "the state `{name}` has no route for `{outcome}`, which its command may end with"
-                ));
+            match &step.does {
+                Does::Work(Work::Data(_)) => wrong.push(format!(
+                    "{name} is data, which machine run does not do: a program that uses the library does"
+                )),
+                Does::Parallel(branches) => wrong.extend(branches.iter().flat_map(Flat::shell_check)),
+                _ => {}
             }
         }
         wrong
@@ -170,9 +139,9 @@ impl Flat {
 pub enum Stopped {
     /// An outcome that the run could not take.
     Refused(Refused),
-    /// A state that is open, which no run can do.
+    /// A machine that the run was not given, which no run can do.
     Open(String),
-    /// A state whose text uses a name that no value gives.
+    /// A state whose work uses a value that the run was not given.
     Missing { state: String, value: String },
 }
 
@@ -186,12 +155,13 @@ impl fmt::Display for Stopped {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Stopped::Refused(refused) => refused.fmt(formatter),
-            Stopped::Open(state) => {
-                write!(formatter, "the state `{state}` is open: nothing fills it")
-            }
+            Stopped::Open(state) => write!(
+                formatter,
+                "the state `{state}` is a machine that the run was not given"
+            ),
             Stopped::Missing { state, value } => write!(
                 formatter,
-                "the state `{state}` uses `{{{{{value}}}}}`, which no value gives"
+                "the state `{state}` uses `{value}`, which the run does not give"
             ),
         }
     }
@@ -201,7 +171,7 @@ impl std::error::Error for Stopped {}
 
 /// How the task of a state ended.
 enum Ending {
-    Outcome(String),
+    Outcome(Val),
     /// A wait that has no answer yet.
     Unanswered,
     Panicked,
@@ -214,7 +184,7 @@ struct Told {
 }
 
 impl Told {
-    fn tell(mut self, outcome: Option<String>) {
+    fn tell(mut self, outcome: Option<Val>) {
         if let Some(done) = self.done.take() {
             let ending = outcome.map_or(Ending::Unanswered, Ending::Outcome);
             let _ = done.send((self.state.clone(), ending));
@@ -231,82 +201,159 @@ impl Drop for Told {
     }
 }
 
-/// The command of some work: a command line alone, or a table with the
-/// `command` and its `codes`, the outcome of each exit status that it names.
-fn command(work: &Value) -> Option<(&str, BTreeMap<String, String>)> {
-    if let Some(line) = work.as_str() {
-        return Some((line, BTreeMap::new()));
-    }
-    let line = work.get("command")?.as_str()?;
-    let codes = match work.get("codes") {
-        None => BTreeMap::new(),
-        Some(codes) => serde_json::from_value(codes.clone()).ok()?,
+/// Runs a command line with `/bin/sh`, or an argument list with no shell,
+/// and gives its outcome: `@ok(output, errors)` for exit status 0, and
+/// `@fail(status, output, errors)` otherwise, each without its last line
+/// break. A program ended by a signal has the status a shell gives it, and
+/// one that cannot start fails with 127 and why. What it writes is copied
+/// to the standard error as it comes, and it reads nothing.
+pub fn shell(doing: &Doing) -> Val {
+    let (mut command, environment) = match doing {
+        Doing::Command { line, environment } => {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", line]);
+            (command, environment)
+        }
+        Doing::Arguments {
+            arguments,
+            environment,
+        } => {
+            let Some((program, rest)) = arguments.split_first() else {
+                return Val::outcome(
+                    Head::Fail,
+                    vec![
+                        Val::Number(127),
+                        Val::Text(String::new()),
+                        Val::Text("an empty argument list".into()),
+                    ],
+                );
+            };
+            let mut command = Command::new(program);
+            command.args(rest);
+            (command, environment)
+        }
+        Doing::Data(_) | Doing::Wait { .. } => {
+            return Val::outcome(
+                Head::Fail,
+                vec![
+                    Val::Number(127),
+                    Val::Text(String::new()),
+                    Val::Text("data is no command".into()),
+                ],
+            );
+        }
     };
-    let known = work
-        .as_object()?
-        .keys()
-        .all(|key| key == "command" || key == "codes");
-    known.then_some((line, codes))
+    command
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match command.spawn() {
+        Ok(child) => finished(child),
+        Err(error) => Val::outcome(
+            Head::Fail,
+            vec![
+                Val::Number(127),
+                Val::Text(String::new()),
+                Val::Text(error.to_string()),
+            ],
+        ),
+    }
 }
 
-/// Runs some work as a shell command, with `/bin/sh`: the outcome that its
-/// codes give its exit status, or else `ok` for 0 and `fail` for anything
-/// else, or when it cannot start, which it says on the standard error. The
-/// work is a command line, or a table with the `command` and its `codes`.
-/// What the command writes goes to the standard error, and it reads the
-/// standard input of the caller.
-pub fn shell(work: &Value) -> String {
-    let Some((line, codes)) = command(work) else {
-        eprintln!("machine: the work {work} is not a command");
-        return "fail".to_owned();
+/// The outcome of a program that started: what it wrote, kept and copied,
+/// and how it ended.
+fn finished(mut child: Child) -> Val {
+    let copy = |mut from: Box<dyn Read + Send>| {
+        thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buffer = [0; 8192];
+            while let Ok(read) = from.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                kept.extend_from_slice(&buffer[..read]);
+                let mut shown = io::stderr().lock();
+                let _ = shown.write_all(&buffer[..read]);
+            }
+            kept
+        })
     };
-    let ran = Command::new("/bin/sh")
-        .args(["-c", line])
-        .stdout(Stdio::from(io::stderr()))
-        .status();
-    match ran {
-        Ok(status) => {
-            let code = status.code().map(|code| code.to_string());
-            let named = code.as_ref().and_then(|code| codes.get(code)).cloned();
-            named.unwrap_or_else(|| if status.success() { "ok" } else { "fail" }.to_owned())
-        }
-        Err(error) => {
-            eprintln!("machine: {line}: {error}");
-            "fail".to_owned()
-        }
+    let output = copy(Box::new(
+        child.stdout.take().expect("the output of the program"),
+    ));
+    let errors = copy(Box::new(
+        child.stderr.take().expect("the errors of the program"),
+    ));
+    let status = child.wait();
+    let output = text(output.join().unwrap_or_default());
+    let errors = text(errors.join().unwrap_or_default());
+    match status {
+        Ok(status) if status.success() => Val::outcome(Head::Ok, vec![output, errors]),
+        Ok(status) => Val::outcome(Head::Fail, vec![Val::Number(code(status)), output, errors]),
+        Err(error) => Val::outcome(
+            Head::Fail,
+            vec![Val::Number(127), output, Val::Text(error.to_string())],
+        ),
     }
 }
 
-/// Asks a shell command, with `/bin/sh`, for the outcome of a state that
-/// waits, for as long as `limit` allows: the first line that it writes on
-/// its standard output, or none when it writes nothing, having asked for an
-/// answer that comes later. The outcome is `fail` when the command fails or
-/// cannot start, and `timeout` once the limit has passed, when the command
-/// is stopped. The command finds the name of the state in `MACHINE_STATE`,
-/// what the wait is about in `MACHINE_ABOUT`, text as it is and anything
-/// else as JSON, and the limit of the wait in `MACHINE_LIMIT`. It reads
-/// nothing, and what it writes on its standard error goes to the caller's.
-pub fn answer(command: &str, state: &str, wait: &Wait, limit: Option<Duration>) -> Option<String> {
+/// The exit status of a program, as a shell gives it.
+fn code(status: ExitStatus) -> i64 {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => i64::from(code),
+        (None, Some(signal)) => 128 + i64::from(signal),
+        (None, None) => 1,
+    }
+}
+
+/// What a program wrote, as text, without its last line break.
+fn text(bytes: Vec<u8>) -> Val {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Val::Text(text)
+}
+
+/// Asks a shell command, with `/bin/sh`, for the answer to a state that
+/// waits, for as long as `limit` allows: the first line that it writes, as
+/// `@ok(answer)`, or none when it writes nothing, having asked for an
+/// answer that comes later. It ends the wait with `@fail` when the command
+/// fails or cannot start, and with `@timeout` once the limit has passed,
+/// when the command is stopped. The command finds the name of the state in
+/// `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, text as it is
+/// and anything else as JSON, the limit in `MACHINE_LIMIT`, and the answers
+/// that the arms name in `MACHINE_ANSWERS`. It reads nothing, and what it
+/// writes as errors goes to the caller's.
+pub fn answer(command: &str, state: &str, doing: &Doing, limit: Option<Duration>) -> Option<Val> {
+    let Doing::Wait {
+        about,
+        answers,
+        limit: whole,
+    } = doing
+    else {
+        return Some(Val::fail());
+    };
     let mut asking = Command::new("/bin/sh");
     asking
         .args(["-c", command])
         .env("MACHINE_STATE", state)
+        .env("MACHINE_ABOUT", about_text(about))
+        .env("MACHINE_ANSWERS", answers.join(" "))
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    if let Some(about) = &wait.about {
-        asking.env("MACHINE_ABOUT", text(about));
-    }
-    if let Some(limit) = wait.limit {
+    if let Some(whole) = whole {
         asking.env(
             "MACHINE_LIMIT",
-            humantime::format_duration(limit).to_string(),
+            humantime::format_duration(*whole).to_string(),
         );
     }
     let mut asked = match asking.spawn() {
         Ok(asked) => asked,
         Err(error) => {
             eprintln!("machine: {command}: {error}");
-            return Some("fail".to_owned());
+            return Some(Val::fail());
         }
     };
     let mut said = asked
@@ -326,13 +373,21 @@ pub fn answer(command: &str, state: &str, wait: &Wait, limit: Option<Duration>) 
     let Some(answer) = answer else {
         let _ = asked.kill();
         let _ = asked.wait();
-        return Some(TIMEOUT.to_owned());
+        return Some(Val::outcome(Head::Timeout, Vec::new()));
     };
     match asked.wait() {
         Ok(status) if status.success() => {
             let line = answer.lines().map(str::trim).find(|line| !line.is_empty());
-            line.map(str::to_owned)
+            line.map(|line| Val::outcome(Head::Ok, vec![Val::Text(line.to_owned())]))
         }
-        _ => Some("fail".to_owned()),
+        _ => Some(Val::fail()),
+    }
+}
+
+/// What a wait is about, as text: text as it is, anything else as JSON.
+pub(crate) fn about_text(about: &Value) -> String {
+    match about {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }

@@ -1,0 +1,1034 @@
+//! Loading machine files into one flat machine, what loading and `check`
+//! refuse, and running what they load, with work that the test does: no
+//! test here runs a command.
+//!
+//! The complete example of the language, in `tests/factory`, is the
+//! fixture: each refusal is one change to it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use machine::syntax::Head;
+use machine::{At, Doing, Flat, Program, Ran, Val};
+
+/// The folder of the fixture: `factory/` and `shared/`.
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory")
+}
+
+/// Copies a folder, with what is under it.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A change to the fixture.
+enum Change {
+    /// In this file, under `factory/`, these words become those.
+    Replace(&'static str, &'static str, &'static str),
+    /// A file of its own, from the fixture's folder.
+    Add(&'static str, &'static str),
+}
+
+/// The fixture with a change, loaded and flattened from `factory`, and
+/// what `check` says then: every message.
+fn refused_with(name: &str, changes: &[Change], start: Option<&str>) -> Vec<String> {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("language")
+        .join(name);
+    let _ = fs::remove_dir_all(&folder);
+    copy(&fixture(), &folder);
+    for change in changes {
+        match change {
+            Change::Replace(file, old, new) => {
+                let path = folder.join("factory").join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains(old), "{file} holds no `{old}`");
+                fs::write(&path, text.replacen(old, new, 1)).unwrap();
+            }
+            Change::Add(file, text) => fs::write(folder.join(file), text).unwrap(),
+        }
+    }
+    let entry = folder.join("factory/factory.machine");
+    let roots = [folder.join("shared")];
+    let arguments = BTreeMap::from([("TICKET".to_owned(), Val::Text("LAN-41".into()))]);
+    let program = match Program::load(&entry, &roots) {
+        Ok(program) => program,
+        Err(wrong) => return wrong.0,
+    };
+    match program.flatten(Some(start.unwrap_or("factory")), &arguments) {
+        Ok(flat) => flat.check(),
+        Err(wrong) => wrong.0,
+    }
+}
+
+/// The fixture as it is, flattened.
+fn factory() -> Flat {
+    let entry = fixture().join("factory/factory.machine");
+    let program = Program::load(&entry, &[fixture().join("shared")]).unwrap();
+    let arguments = BTreeMap::from([("TICKET".to_owned(), Val::Text("LAN-41".into()))]);
+    program.flatten(Some("factory"), &arguments).unwrap()
+}
+
+/// Every state of a flat machine and of its branches, by its name.
+fn names(flat: &Flat, into: &mut Vec<String>) {
+    for (name, step) in flat.states() {
+        into.push(name.clone());
+        if let machine::Does::Parallel(branches) = &step.does {
+            for branch in branches {
+                names(branch, into);
+            }
+        }
+    }
+}
+
+/// The complete example loads, passes `check`, and names its states as the
+/// spec says.
+#[test]
+fn the_complete_example_loads_checks_and_names_its_states() {
+    let flat = factory();
+    assert_eq!(flat.check(), Vec::<String>::new());
+    assert_eq!(flat.start_state(), "drafting");
+    let mut all = Vec::new();
+    names(&flat, &mut all);
+    for name in [
+        "drafting/draft/ask",
+        "drafting/draft/write/agent/work",
+        "coding/implement/check/all-checks/all/run/rust-checks/quick/all/run/build",
+        "coding/implement/check/all-checks/all/run/rust-checks/test/unit/run",
+        "coding/implement/check/all-checks/all/run/doc-checks/spelling/run/spell/fr",
+        "coding/implement/format",
+        "coding/implement/open/open-pr/find",
+        "coding/implement/open/open-pr/number",
+        "reviewing/review/round/reviewers/all/run/bot/codex/deep/read",
+        "reviewing/review/round/reviewers/all/run/cubic/read",
+        "reviewing/review/undraft/ready/ci/wait-ci/look",
+        "reviewing/review/undraft/ready/ci/wait-ci/pause",
+        "merging/merge/seen/head",
+        "merging/merge/asking/confirm/ask",
+        "closing/clean/sandbox",
+        "^@ok",
+        "^handed-over",
+    ] {
+        assert!(all.iter().any(|each| each == name), "no state {name}");
+    }
+    // Values known when the file loads are filled in: the branch.
+    let code = &flat.states()["coding/implement/code/agent/work"];
+    let machine::Does::Work(machine::Work::Data(data)) = &code.does else {
+        panic!("data")
+    };
+    let none = BTreeMap::new();
+    let bound = machine::Bindings::new();
+    let filled = data.fill(&machine::Scope {
+        slots: &none,
+        bound: &bound,
+    });
+    assert_eq!(
+        filled["prompt"],
+        "Do LAN-41 on lane/LAN-41; log it as {{TICKET}}: summary."
+    );
+}
+
+/// Each refusal of the spec's table: a change to the complete example, and
+/// part of what loading or `check` says.
+#[test]
+fn each_refusal_is_said_with_its_file_and_line() {
+    use Change::{Add, Replace};
+    let rows: Vec<(&str, Vec<Change>, &str)> = vec![
+        // Files and imports.
+        (
+            "nowhere",
+            vec![Replace(
+                "factory.machine",
+                "use std: all\n",
+                "use std: all\nuse lib.nope: x\n",
+            )],
+            "no module `lib.nope` under the roots",
+        ),
+        (
+            "two-roots",
+            vec![Add("factory/bots.machine", "other(N) = $ true\n")],
+            "module `bots` is under two roots",
+        ),
+        (
+            "std-root",
+            vec![Add("shared/std.machine", "x = $ true\n")],
+            "std is the standard library",
+        ),
+        (
+            "no-name",
+            vec![Replace(
+                "lib/implement.machine",
+                "use .github: Pr, open-pr",
+                "use .github: Pr, open-pr, close-pr",
+            )],
+            "has no `close-pr`",
+        ),
+        (
+            "two-things",
+            vec![Replace(
+                "factory.machine",
+                "use bots: bot, other-bot as cubic",
+                "use bots: bot, other-bot as bot",
+            )],
+            "bot names two things: bots.bot and bots.other-bot",
+        ),
+        (
+            "unused",
+            vec![Replace(
+                "lib/task.machine",
+                "hand-over: notify(\"{{TICKET}} needs a person.\")",
+                "hand-over: $ true",
+            )],
+            "notify is imported and never used",
+        ),
+        (
+            "folder",
+            vec![Replace(
+                "factory.machine",
+                "use std: all\n",
+                "use std: all\nuse lib\n",
+            )],
+            "lib is a folder, not a module",
+        ),
+        (
+            "same-name",
+            vec![Add("factory/lib/checks.machine", "x = $ true\n")],
+            "lib/checks/ have the same name",
+        ),
+        (
+            "runs-itself",
+            vec![Replace(
+                "lib/ci.machine",
+                "pause: $ sleep 60",
+                "pause: wait-ci(REF)",
+            )],
+            "wait-ci runs itself: wait-ci, pause, wait-ci",
+        ),
+        // Types and values.
+        (
+            "no-type",
+            vec![Replace(
+                "lib/task.machine",
+                "review: (Pr) -> Review",
+                "review: (Pull) -> Review",
+            )],
+            "no type `Pull`",
+        ),
+        (
+            "type-name",
+            vec![Replace("lib/github.machine", "type Pr =", "type PR =")],
+            "PR is a value's name: a type starts with a capital and holds lowercase, as Pr",
+        ),
+        (
+            "no-field",
+            vec![Replace(
+                "lib/review.machine",
+                "#{{PR.number}}:\\n{{NOTES}}",
+                "#{{PR.title}}:\\n{{NOTES}}",
+            )],
+            "Pr has no field `title`: it has number and url",
+        ),
+        (
+            "record-shell",
+            vec![Replace(
+                "lib/github.machine",
+                "undraft: [\"gh\", \"pr\", \"ready\", \"{{PR.url}}\"]",
+                "undraft: $ gh pr ready \"$PR\"",
+            )],
+            "PR is a record: give its fields, as PR.number or PR.url",
+        ),
+        (
+            "record-text",
+            vec![Replace(
+                "lib/review.machine",
+                "open threads of #{{PR.number}}.",
+                "open threads of #{{PR}}.",
+            )],
+            "{{PR}} is a record: name a field, as {{PR.number}}",
+        ),
+        (
+            "wrong-type",
+            vec![Replace(
+                "factory.machine",
+                "bot(PR.number, BOT",
+                "bot(\"108\", BOT",
+            )],
+            "NUMBER of bot is a Number, and \"108\" is text",
+        ),
+        (
+            "number-as-text",
+            vec![Replace(
+                "lib/github.machine",
+                "ci: wait-ci(PR.url)",
+                "ci: wait-ci(PR.number)",
+            )],
+            "REF of wait-ci is text, and PR.number is a Number",
+        ),
+        (
+            "not-seen",
+            vec![Replace(
+                "lib/task.machine",
+                "\"{{TICKET}} needs a person.\"",
+                "\"{{TITLE}} needs a person.\"",
+            )],
+            "TITLE is no value that hand-over sees",
+        ),
+        (
+            "misspelt",
+            vec![Replace(
+                "lib/task.machine",
+                "\"{{TICKET}} needs a person.\"",
+                "\"{{TICKT}} needs a person.\"",
+            )],
+            "TICKT is no value that hand-over sees",
+        ),
+        (
+            "fill-shell",
+            vec![Replace(
+                "lib/ci.machine",
+                "$ ci-status \"$REF\"",
+                "$ ci-status {{REF}}",
+            )],
+            "{{REF}} in a command line: use \"$REF\", or {{!REF}} to paste it as shell code",
+        ),
+        (
+            "system-name",
+            vec![
+                Replace(
+                    "factory.machine",
+                    "clean(DIR) = [\"rm\", \"-rf\", \"{{DIR}}\"]",
+                    "clean(PATH) = [\"rm\", \"-rf\", \"{{PATH}}\"]",
+                ),
+                Replace("factory.machine", "clean(DIR = (", "clean(PATH = ("),
+            ],
+            "PATH is a name the system uses: values cannot take it",
+        ),
+        (
+            "taken-once",
+            vec![Replace(
+                "lib/task.machine",
+                "coding(TITLE): implement(TITLE)",
+                "coding(TICKET): implement(TICKET)",
+            )],
+            "TICKET is already a parameter of task: values never change, so a name is taken once",
+        ),
+        (
+            "never-used",
+            vec![Replace(
+                "lib/merge.machine",
+                "\"--{{METHOD}}\",",
+                "\"--squash\",",
+            )],
+            "METHOD of merge is never used",
+        ),
+        // Machines and ends.
+        (
+            "not-listed",
+            vec![Replace(
+                "lib/review.machine",
+                "    @ok(changes)                -> ^@fail(changes)",
+                "    @ok(changes)                -> ^@fail(gone)",
+            )],
+            "^@fail(gone): ask-human does not list it",
+        ),
+        (
+            "no-end-gives",
+            vec![Replace(
+                "lib/github.machine",
+                "ready(PR: Pr) -> @ok | @fail(red) | @fail(...)",
+                "ready(PR: Pr) -> @ok | @fail(red) | @fail(late) | @fail(...)",
+            )],
+            "ready lists @fail(late), which no end gives",
+        ),
+        (
+            "values-not-listed",
+            vec![Replace(
+                "lib/github.machine",
+                "  undraft: [\"gh\", \"pr\", \"ready\", \"{{PR.url}}\"]\n    @ok                         -> ^@ok",
+                "  undraft: [\"gh\", \"pr\", \"ready\", \"{{PR.url}}\"]\n    @ok                         -> ^@ok(PR)",
+            )],
+            "^@ok(PR): ready does not list it",
+        ),
+        (
+            "cap-leaves",
+            vec![Replace(
+                "lib/checks/rust.machine",
+                "    @exhausted                  -> ^@fail(flaky)\n",
+                "",
+            )],
+            "^F can end test with @exhausted: route it by name",
+        ),
+        (
+            "no-state",
+            vec![Replace(
+                "lib/implement.machine",
+                "    @ok                         -> open",
+                "    @ok                         -> comit",
+            )],
+            "no state `comit` in implement",
+        ),
+        (
+            "needs-parameter",
+            vec![Replace(
+                "lib/merge.machine",
+                "    @ok(SEEN, *)                -> asking(SEEN)",
+                "    @ok(SEEN, *)                -> asking",
+            )],
+            "asking needs SEEN",
+        ),
+        (
+            "first-state",
+            vec![Replace(
+                "lib/merge.machine",
+                "  seen[3]: head(PR.url)",
+                "  seen(X)[3]: head(PR.url)",
+            )],
+            "seen is where merge starts: it takes no parameters",
+        ),
+        (
+            "inside",
+            vec![Replace(
+                "lib/task.machine",
+                "use .merge: merge",
+                "use .merge: merge, confirm",
+            )],
+            "confirm lives inside merge: only merge's states call it",
+        ),
+        (
+            "no-parent",
+            vec![Replace(
+                "lib/github.machine",
+                "  undraft: [\"gh\", \"pr\", \"ready\", \"{{PR.url}}\"]\n    @ok                         -> ^@ok",
+                "  undraft: [\"gh\", \"pr\", \"ready\", \"{{PR.url}}\"]\n    @ok                         -> ^^@ok",
+            )],
+            "ready is inside no machine: ^^ has no parent to end",
+        ),
+        (
+            "parent-lists",
+            vec![Replace(
+                "lib/merge.machine",
+                "      @ok(no)                   -> ^^@fail(declined)",
+                "      @ok(no)                   -> ^^handed-over",
+            )],
+            "^^handed-over: merge does not list it",
+        ),
+        // Arms and patterns.
+        (
+            "no-arm",
+            vec![Replace(
+                "../shared/bots.machine",
+                "    @fail(..., ERR)             -> ^@fail(broken, ERR)\n",
+                "",
+            )],
+            "read can end with @fail(Number, Text, Text), which no arm takes",
+        ),
+        (
+            "literals-alone",
+            vec![Replace(
+                "lib/ci.machine",
+                "    @ok                         -> look\n",
+                "",
+            )],
+            "look can end with @ok(Text, Text), which no arm takes",
+        ),
+        (
+            "data-star",
+            vec![Replace(
+                "../shared/agents.machine",
+                "    *                           -> ^@fail\n",
+                "",
+            )],
+            "work is data and can end with anything: it needs a * arm",
+        ),
+        (
+            "never-match",
+            vec![
+                Replace(
+                    "lib/ci.machine",
+                    "    @ok(passed, *)              -> ^@ok\n",
+                    "",
+                ),
+                Replace(
+                    "lib/ci.machine",
+                    "    @ok                         -> look\n",
+                    "    @ok                         -> look\n    @ok(passed, *)              -> ^@ok\n",
+                ),
+            ],
+            "@ok(passed, *) can never match: @ok above takes it",
+        ),
+        (
+            "shared-unreached",
+            vec![Replace(
+                "../shared/agents.machine",
+                "agent(ROLE, PROMPT) -> @ok(Text) | @fail(refused, Text) | @fail\n",
+                "agent(ROLE, PROMPT) -> @ok(Text) | @fail(refused, Text) | @fail\n  @fail as F                    -> ^F\n\n",
+            )],
+            "the shared arm @fail as F is reached by no state of agent",
+        ),
+        (
+            "arity",
+            vec![Replace(
+                "../shared/bots.machine",
+                "    @fail(3, NOTES: [Text], *)  -> ^@fail(findings, NOTES)\n    @fail(..., ERR)",
+                "    @fail(3, NOTES)             -> ^@fail(findings, NOTES)\n    @fail(..., ERR)",
+            )],
+            "read ends with @fail(Number, Text, Text), of 3 values: @fail(3, NOTES) names 2",
+        ),
+        (
+            "literal-type",
+            vec![Replace(
+                "../shared/bots.machine",
+                "    @fail(3, NOTES: [Text], *)  -> ^@fail(findings, NOTES)\n    @fail(..., ERR)",
+                "    @fail(\"3\", NOTES: [Text], *) -> ^@fail(findings, NOTES)\n    @fail(..., ERR)",
+            )],
+            "\"3\" is text, and the value it stands for is a Number",
+        ),
+        (
+            "two-rests",
+            vec![Replace(
+                "lib/checks/rust.machine",
+                "    @fail(1, ...)               -> ^@fail(unformatted)",
+                "    @fail(..., 1, ...)          -> ^@fail(unformatted)",
+            )],
+            "one ... in a pattern's parentheses",
+        ),
+        (
+            "taken-twice",
+            vec![Replace(
+                "lib/checks/docs.machine",
+                "    @fail(2, DEAD, *)           -> tell(DEAD)",
+                "    @fail(2, DEAD, DEAD)        -> tell(DEAD)",
+            )],
+            "DEAD is taken twice in one pattern",
+        ),
+        (
+            "alternatives",
+            vec![Replace(
+                "lib/checks/docs.machine",
+                "    @fail(2, DEAD, *)           -> tell(DEAD)",
+                "    @fail(2, DEAD, *) | @fail(4, *, *) -> tell(DEAD)",
+            )],
+            "both sides of | take the same names: DEAD is on one side only",
+        ),
+        // Calls.
+        (
+            "positional-after",
+            vec![Replace(
+                "factory.machine",
+                "bot(PR.number, BOT = claude & codex,",
+                "bot(BOT = claude & codex, PR.number,",
+            )],
+            "a positional argument after a named one",
+        ),
+        (
+            "given-twice",
+            vec![Replace(
+                "lib/task.machine",
+                "merging(PR: Pr, BRANCH): merge(PR)",
+                "merging(PR: Pr, BRANCH): merge(PR, PR = PR)",
+            )],
+            "PR of merge is given twice",
+        ),
+        (
+            "no-parameter",
+            vec![Replace(
+                "lib/task.machine",
+                "merging(PR: Pr, BRANCH): merge(PR)",
+                "merging(PR: Pr, BRANCH): merge(PR, STYLE = squash)",
+            )],
+            "merge has no parameter STYLE",
+        ),
+        (
+            "left-out",
+            vec![Replace(
+                "lib/task.machine",
+                "drafting: draft(TICKET)",
+                "drafting: draft()",
+            )],
+            "draft needs TICKET, which this call does not give",
+        ),
+        (
+            "does-not-fit",
+            vec![
+                Replace(
+                    "factory.machine",
+                    "review(PR) = review(PR, bots = reviewers),",
+                    "review(PR) = review(PR, bots = ask-human),",
+                ),
+                Replace(
+                    "factory.machine",
+                    "use lib.review: review",
+                    "use lib.review: review, ask-human",
+                ),
+            ],
+            "ask-human can end with handed-over, which bots does not take",
+        ),
+        (
+            "written-values",
+            vec![Replace(
+                "factory.machine",
+                "implement(TITLE) = implement(TICKET, TITLE,",
+                "implement(TITLE, X) = implement(TICKET, TITLE,",
+            )],
+            "implement takes (Text): this machine takes 2 values",
+        ),
+        (
+            "rename-never",
+            vec![Replace(
+                "factory.machine",
+                "doc.links(@fail -> @ok)",
+                "doc.links(handed-over -> @ok)",
+            )],
+            "links never ends with handed-over",
+        ),
+        (
+            "same-items",
+            vec![Replace(
+                "lib/checks/docs.machine",
+                "spell(DICT = en & fr)",
+                "spell(DICT = en & en)",
+            )],
+            "two items en in DICT",
+        ),
+        (
+            "same-states",
+            vec![Replace(
+                "lib/checks/rust.machine",
+                "quick = all(build & clippy)",
+                "quick = all(build & build)",
+            )],
+            "two states would be named",
+        ),
+        (
+            "list-in-sequence",
+            vec![Replace(
+                "factory.machine",
+                "    clean(DIR = (build: \"target\", sandbox: \".lane/sandbox\")),",
+                "    (clean(DIR = \"target\") & notify(\"Cleaning.\")),",
+            )],
+            "in a sequence, a list side by side is not a success: join it with all or any",
+        ),
+        // Caps, loops and the run.
+        (
+            "unbounded",
+            vec![Replace(
+                "lib/merge.machine",
+                "  seen[3]: head(PR.url)\n    @ok(SEEN, *)                -> asking(SEEN)\n    @exhausted                  -> ^@fail(declined)\n",
+                "  seen: head(PR.url)\n    @ok(SEEN, *)                -> asking(SEEN)\n",
+            )],
+            "can go round for ever: it passes no cap of a machine that keeps running all along it",
+        ),
+        (
+            "cap-zero",
+            vec![Replace(
+                "lib/merge.machine",
+                "    ask[3]: ?",
+                "    ask[0]: ?",
+            )],
+            "[0]: a cap is from 1 to 4294967295",
+        ),
+        (
+            "cap-later",
+            vec![Replace(
+                "lib/draft.machine",
+                "  again(TITLE)[3]: $ sleep 5",
+                "  again(TITLE, TRIES: Number)[TRIES]: $ sleep 5",
+            )],
+            "[TRIES]: a cap takes a parameter of its machine, known when the file loads",
+        ),
+        (
+            "no-kind",
+            vec![Replace(
+                "lib/ci.machine",
+                "    @exhausted                  -> ^@fail(slow)",
+                "    @okay                       -> ^@fail(slow)",
+            )],
+            "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, changes, expected) in rows {
+        let said = refused_with(name, &changes, None);
+        if !said.iter().any(|message| message.contains(expected)) {
+            wrong.push(format!(
+                "{name}: expected `{expected}`, and loading said:\n  {}",
+                said.join("\n  ")
+            ));
+        }
+    }
+    let said = refused_with("no-start", &[], Some("factori"));
+    if !said
+        .iter()
+        .any(|message| message.contains("no machine factori in"))
+    {
+        wrong.push(format!("no-start: {said:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A machine of text, loaded from memory, with the standard library.
+fn loaded(text: &str, start: &str, arguments: &[(&str, Val)]) -> Flat {
+    let module = machine::parse(text).unwrap();
+    let program = Program::of(module, &BTreeMap::new()).unwrap();
+    let arguments = arguments
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect();
+    let flat = program.flatten(Some(start), &arguments).unwrap();
+    assert_eq!(flat.check(), Vec::<String>::new());
+    flat
+}
+
+/// Runs a machine whose work ends with what `outcomes` gives each state,
+/// one after the other, and the states it did, with what each was given.
+fn ran(
+    flat: &Flat,
+    outcomes: impl Fn(&str, &Doing, usize) -> Val + Sync,
+) -> (Val, Vec<(String, Doing)>) {
+    let done = Mutex::new(Vec::new());
+    let ran = flat
+        .run(
+            flat.start().unwrap(),
+            |state, doing| {
+                let mut done = done.lock().unwrap();
+                let times = done
+                    .iter()
+                    .filter(|(name, _): &&(String, Doing)| name == state)
+                    .count();
+                done.push((state.to_owned(), doing.clone()));
+                outcomes(state, doing, times)
+            },
+            |state, doing| {
+                let mut done = done.lock().unwrap();
+                let times = done
+                    .iter()
+                    .filter(|(name, _): &&(String, Doing)| name == state)
+                    .count();
+                done.push((state.to_owned(), doing.clone()));
+                Some(outcomes(state, doing, times))
+            },
+        )
+        .unwrap();
+    let Ran::Ended(_, outcome) = ran else {
+        panic!("the run ends")
+    };
+    (outcome, done.into_inner().unwrap())
+}
+
+fn command(text: &str, code: i64, output: &str) -> Val {
+    if code == 0 {
+        Val::outcome(
+            Head::Ok,
+            vec![Val::Text(output.into()), Val::Text(String::new())],
+        )
+    } else {
+        Val::outcome(
+            Head::Fail,
+            vec![
+                Val::Number(code),
+                Val::Text(output.into()),
+                Val::Text(text.into()),
+            ],
+        )
+    }
+}
+
+fn line(doing: &Doing) -> String {
+    match doing {
+        Doing::Command { line, .. } => line.clone(),
+        Doing::Arguments { arguments, .. } => arguments.join(" "),
+        Doing::Data(data) => data.to_string(),
+        Doing::Wait { about, .. } => about.to_string(),
+    }
+}
+
+/// Outcomes carry values: what a failed command printed reaches the state
+/// an arm gives it, and an end gives its values to the machine's caller.
+#[test]
+fn values_reach_states_by_their_arms_and_callers_by_ends() {
+    let flat = loaded(
+        r#"
+fix(LOG) = $ fix "$LOG"
+
+build(TICKET) -> @ok(Text, Text) | @fail(...)
+  @fail as F                    -> ^F
+
+  try[3]: $ make "$TICKET"
+    @ok(OUT, *)                 -> ^@ok(OUT, "built {{TICKET}}")
+    @fail(*, *, ERR)            -> mend(ERR)
+    @exhausted                  -> ^@fail(stuck)
+  mend(ERR): fix(ERR)
+    @ok                         -> try
+
+top -> @ok | @fail(...)
+  first: build("LAN-41")
+    @ok(OUT, WHAT)              -> say(OUT, WHAT)
+    @fail as F                  -> ^F
+  say(OUT, WHAT): ["say", "{{OUT}}", "{{WHAT}}"]
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+        "top",
+        &[],
+    );
+    let (outcome, done) = ran(&flat, |state, _, times| match (state, times) {
+        ("first/build/try", 0) => command("missing ;", 2, ""),
+        ("first/build/try", _) => command("", 0, "a.out"),
+        _ => command("", 0, ""),
+    });
+    assert_eq!(outcome, Val::ok());
+    let lines: Vec<String> = done
+        .iter()
+        .map(|(state, doing)| format!("{state}: {}", line(doing)))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "first/build/try: make \"$TICKET\"",
+            "first/build/mend/fix: fix \"$LOG\"",
+            "first/build/try: make \"$TICKET\"",
+            "say: say a.out built LAN-41",
+        ]
+    );
+    // The command finds its values in its environment.
+    let Doing::Command { environment, .. } = &done[1].1 else {
+        panic!("a command")
+    };
+    assert!(environment.contains(&("LOG".into(), "missing ;".into())));
+}
+
+/// A cap counts the entries of its state in one call of its machine: a
+/// loop that calls the machine anew starts its count again, and the cap of
+/// the machine that keeps running bounds the loop.
+#[test]
+fn caps_count_per_call() {
+    let flat = loaded(
+        r#"
+ask -> @ok | @fail(no)
+  again[2]: $ ask
+    @ok(yes, *)                 -> ^@ok
+    @ok                         -> again
+    @exhausted                  -> ^@fail(no)
+    @fail                       -> ^@fail(no)
+
+top -> @ok | @fail
+  round[3]: ask
+    @ok                         -> ^@ok
+    @fail(no)                   -> round
+    @exhausted                  -> ^@fail
+"#,
+        "top",
+        &[],
+    );
+    let (outcome, done) = ran(&flat, |_, _, _| command("", 0, "maybe"));
+    assert_eq!(outcome, Val::fail());
+    // Two asks in each of three rounds.
+    assert_eq!(done.len(), 6);
+}
+
+/// Machines side by side end with the list of their outcomes; `all` and
+/// `any` of the standard library join them, and items run once each.
+#[test]
+fn side_by_side_gives_a_list_that_all_and_any_join() {
+    let text = r#"
+use std: all, any
+
+check(NAME) = $ check "$NAME"
+
+every -> @ok | @fail(...)
+  run: all(check(NAME = a & b & c))
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+
+some -> @ok(...) | @fail(...)
+  run: any(check(NAME = a & b & c))
+    @ok as W                    -> ^W
+    @fail                       -> ^@fail(none)
+
+both -> @ok | @fail(first)
+  run: check(NAME = a & b)
+    [@ok, *]                    -> ^@ok
+    [@fail, *]                  -> ^@fail(first)
+"#;
+    let fails_b = |_: &str, doing: &Doing, _: usize| {
+        let Doing::Command { environment, .. } = doing else {
+            panic!("a command")
+        };
+        let name = &environment.iter().find(|(key, _)| key == "NAME").unwrap().1;
+        if name == "b" {
+            command("no", 1, "")
+        } else {
+            command("", 0, name)
+        }
+    };
+    let every = loaded(text, "every", &[]);
+    let (outcome, done) = ran(&every, fails_b);
+    assert_eq!(done.len(), 3);
+    assert_eq!(
+        outcome,
+        Val::outcome(
+            Head::Fail,
+            vec![
+                Val::Number(1),
+                Val::Text(String::new()),
+                Val::Text("no".into())
+            ]
+        )
+    );
+    let some = loaded(text, "some", &[]);
+    let (outcome, _) = ran(&some, fails_b);
+    assert_eq!(
+        outcome,
+        Val::outcome(
+            Head::Ok,
+            vec![Val::Text("a".into()), Val::Text(String::new())]
+        )
+    );
+    let both = loaded(text, "both", &[]);
+    let (outcome, _) = ran(&both, fails_b);
+    assert_eq!(outcome, Val::ok());
+    // The branches are named after their items.
+    let start = every.start().unwrap();
+    let At::Pending(tasks) = every.at(&start) else {
+        panic!("work first")
+    };
+    let mut started: Vec<&str> = tasks.iter().map(|task| task.state).collect();
+    started.sort();
+    assert_eq!(
+        started,
+        [
+            "run/all/run/check/a",
+            "run/all/run/check/b",
+            "run/all/run/check/c"
+        ]
+    );
+}
+
+/// A wait ends with the answer, which its arms read; new names turn
+/// outcomes into others; and a machine inside a machine ends its parent
+/// with `^^`.
+#[test]
+fn waits_new_names_and_ends_of_two_levels() {
+    let flat = loaded(
+        r#"
+tell(TEXT) = $ tell "$TEXT"
+
+merge(PR) -> @ok | @fail(declined)
+  asking: confirm
+    @ok                         -> land
+  land: tell("merged {{PR}}", @ -> @ok)
+    @ok                         -> ^@ok
+
+  confirm -> @ok
+    ask[3]: ? "Merge {{PR}}?" 1d
+      @ok(merge)                -> ^@ok
+      @ok(no)                   -> ^^@fail(declined)
+      @ok                       -> ask
+      @fail                     -> ^^@fail(declined)
+"#,
+        "merge",
+        &[("PR", Val::Text("108".into()))],
+    );
+    let answers = |answer: &'static str| {
+        move |state: &str, _: &Doing, times: usize| -> Val {
+            match state {
+                "asking/confirm/ask" if times == 0 => {
+                    Val::outcome(Head::Ok, vec![Val::Text("later".into())])
+                }
+                "asking/confirm/ask" => Val::outcome(Head::Ok, vec![Val::Text(answer.into())]),
+                _ => command("broken", 1, ""),
+            }
+        }
+    };
+    let (outcome, done) = ran(&flat, answers("merge"));
+    assert_eq!(outcome, Val::ok());
+    assert_eq!(done.len(), 3);
+    let Doing::Wait {
+        about,
+        answers: named,
+        ..
+    } = &done[0].1
+    else {
+        panic!("a wait")
+    };
+    assert_eq!(about, "Merge 108?");
+    assert_eq!(named, &["merge", "no"]);
+    let (outcome, done) = ran(&flat, answers("no"));
+    assert_eq!(
+        outcome,
+        Val::outcome(Head::Fail, vec![Val::Text("declined".into())])
+    );
+    assert_eq!(done.len(), 2);
+}
+
+/// A run stops at waits without an answer, at a position that is data, and
+/// goes on later from it with the values it was given.
+#[test]
+fn a_run_stops_at_waits_without_an_answer_and_goes_on_later() {
+    let flat = loaded(
+        r#"
+title(TICKET) -> @ok(Text) | @fail
+  ask[3]: ? "Title of {{TICKET}}?"
+    @ok(TITLE)                  -> confirm(TITLE)
+    @fail                       -> ^@fail
+  confirm(TITLE): ? "Is {{TITLE}} right?"
+    @ok(yes)                    -> ^@ok(TITLE)
+    @ok                         -> ask
+    @fail                       -> ^@fail
+"#,
+        "title",
+        &[("TICKET", Val::Text("LAN-41".into()))],
+    );
+    let first = flat
+        .run(
+            flat.start().unwrap(),
+            |_, _| unreachable!("no work"),
+            |_, _| None,
+        )
+        .unwrap();
+    let Ran::Waiting(position) = first else {
+        panic!("it waits")
+    };
+    let kept = serde_json::to_string(&position).unwrap();
+    let position = serde_json::from_str(&kept).unwrap();
+    let answered = flat
+        .next(
+            &position,
+            "ask",
+            &Val::outcome(Head::Ok, vec![Val::Text("Fix the build".into())]),
+        )
+        .unwrap();
+    let kept = serde_json::to_string(&answered).unwrap();
+    let position: machine::Position = serde_json::from_str(&kept).unwrap();
+    let At::Pending(tasks) = flat.at(&position) else {
+        panic!("a wait")
+    };
+    assert!(
+        matches!(&tasks[0].doing, Doing::Wait { about, .. } if about == "Is Fix the build right?")
+    );
+    let done = flat
+        .next(
+            &position,
+            "confirm",
+            &Val::outcome(Head::Ok, vec![Val::Text("yes".into())]),
+        )
+        .unwrap();
+    assert_eq!(
+        flat.at(&done),
+        At::End(
+            "^@ok(TITLE)",
+            &Val::outcome(Head::Ok, vec![Val::Text("Fix the build".into())])
+        )
+    );
+}

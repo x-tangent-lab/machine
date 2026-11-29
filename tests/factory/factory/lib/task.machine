@@ -24,10 +24,10 @@ task(
   coding(TITLE): implement(TITLE)
     @ok(PR, BRANCH)             -> reviewing(PR, BRANCH)
     @fail(stuck)                -> hand-over
-  reviewing(PR, BRANCH): review(PR)
+  reviewing(PR: Pr, BRANCH): review(PR)
     @ok                         -> merging(PR, BRANCH)
     handed-over                 -> hand-over
-  merging(PR, BRANCH): merge(PR)
+  merging(PR: Pr, BRANCH): merge(PR)
     @ok                         -> closing(BRANCH)
     @fail(declined)             -> hand-over
   closing(BRANCH): close(BRANCH)

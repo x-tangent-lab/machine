@@ -1,9 +1,9 @@
-//! The `machine` command: combines the machines that its chain of files and
-//! operations describes into one flat machine, and checks it, explores it,
-//! prints it, draws it or runs it, with a shell command as the work of each
-//! state, and the answers to its waits read on its input or given by a
-//! command. A run can save itself to a file where only waits without an
-//! answer are left, and resume from it.
+//! The `machine` command: loads the machine files that its chain of files
+//! and operations names into one flat machine, and checks it, explores it,
+//! prints it, draws it or runs it, with commands as the work of its states,
+//! and the answers to its waits read on its input or given by a command. A
+//! run can save itself to a file where only waits without an answer are
+//! left, and resume from it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use machine::{Description, Ending, Flat, Machine, Position, Ran, TIMEOUT, Values};
+use machine::syntax::Head;
+use machine::{Doing, Ending, Flat, Position, Program, Ran, Val};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -27,21 +28,35 @@ use serde_json::{Value, json};
 /// `sysexits` has for "try again later".
 const SAVED: u8 = 75;
 
-/// What the command reads: the description, under the names that the
-/// library gives its parts, and how a run answers its waits and keeps
-/// itself.
+/// What the command reads: which file and machine to start, where modules
+/// are found, the run's arguments, and how a run answers its waits and
+/// keeps itself.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Described {
-    start: String,
-    machines: BTreeMap<String, Machine>,
+    #[serde(deserialize_with = "cli_support::path")]
+    entry: PathBuf,
+    start: Option<String>,
+    /// Roots of module paths, after the entry's folder.
     #[serde(default)]
-    values: Values,
+    library: Vec<Root>,
+    /// The arguments of the start, by name.
+    #[serde(default)]
+    arg: BTreeMap<String, Value>,
     /// A command line that answers each wait, in place of the input.
     answer: Option<String>,
     /// The file where a run saves itself once nothing is left to do but
     /// waits without an answer, in place of waiting for one.
+    #[serde(default, deserialize_with = "placed")]
     save: Option<PathBuf>,
+}
+
+/// A root of module paths, from where it is written.
+#[derive(Deserialize)]
+struct Root(#[serde(deserialize_with = "cli_support::path")] PathBuf);
+
+fn placed<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<PathBuf>, D::Error> {
+    cli_support::path(data).map(Some)
 }
 
 fn main() -> ExitCode {
@@ -52,20 +67,46 @@ fn main() -> ExitCode {
             return resume(&chain);
         }
         let described: Described = cli_support::described(&chain)?;
-        let description = Description {
-            start: described.start.clone(),
-            machines: described.machines.clone(),
-            values: described.values.clone(),
+        let mut roots: Vec<PathBuf> = described
+            .library
+            .iter()
+            .map(|root| root.0.clone())
+            .collect();
+        if let Some(path) = env::var_os("MACHINE_PATH") {
+            roots.extend(env::split_paths(&path));
+        }
+        let program = match Program::load(&described.entry, &roots) {
+            Ok(program) => program,
+            Err(wrong) => return Ok(said(&wrong.0)),
         };
-        Ok(match description.flatten() {
-            Ok(flat) => act(verb, &flat, &described)?,
-            Err(wrong) => said(&wrong),
-        })
+        let arguments: BTreeMap<String, Val> = described
+            .arg
+            .iter()
+            .map(|(name, value)| (name.clone(), argument(value)))
+            .collect();
+        Ok(
+            match program.flatten(described.start.as_deref(), &arguments) {
+                Ok(flat) => act(verb, &flat, &described)?,
+                Err(wrong) => said(&wrong.0),
+            },
+        )
     });
     ExitCode::from(status.unwrap_or_else(|error: Box<dyn Error>| {
         eprintln!("machine: {error}");
         cli_support::FAILED
     }))
+}
+
+/// A value of the chain, as the run gives it: a whole number as a number,
+/// anything else as text.
+fn argument(value: &Value) -> Val {
+    match value {
+        Value::Number(number) if number.is_i64() => {
+            Val::Number(number.as_i64().unwrap_or_default())
+        }
+        Value::String(text) => Val::Text(text.clone()),
+        other => Val::Text(other.to_string()),
+    }
 }
 
 /// Does what the verb says with a flat machine, and returns the status to
@@ -116,15 +157,12 @@ fn act(verb: &str, flat: &Flat, described: &Described) -> Result<u8, Box<dyn Err
     }
 }
 
-/// Runs a machine whose work is shell commands, once it has passed every
-/// check, from its start. A run that saves itself starts a file of its own,
-/// which may not be there yet.
+/// Runs a machine whose work is commands, once it has passed every check,
+/// from its start. A run that saves itself starts a file of its own, which
+/// may not be there yet.
 fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
     let mut wrong = flat.check();
     wrong.extend(flat.shell_check());
-    if described.answer.is_some() {
-        wrong.extend(flat.answer_check());
-    }
     if !wrong.is_empty() {
         return Ok(said(&wrong));
     }
@@ -156,9 +194,9 @@ fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let saved: Saved =
         serde_json::from_slice(&read).map_err(|error| format!("{}: {error}", path.display()))?;
     match saved.run {
-        Progress::Ended(ended) => {
-            print(&json!({ "ended": ended }))?;
-            Ok(status(&ended))
+        Progress::Ended { outcome, .. } => {
+            print(&json!({ "ended": outcome.to_string() }))?;
+            Ok(status(&outcome))
         }
         Progress::Waiting { position, waits } => {
             let answer = saved.answer.as_deref();
@@ -186,8 +224,8 @@ enum Progress {
         position: Position,
         waits: BTreeMap<String, Since>,
     },
-    /// It ended, with this outcome.
-    Ended(String),
+    /// It ended, at this state, with this outcome.
+    Ended { state: String, outcome: Val },
 }
 
 /// Since when a state waits, and until when it may, if it has a limit.
@@ -239,9 +277,9 @@ impl Kept {
     }
 }
 
-/// Runs a machine whose work is shell commands from a position, and prints
-/// when each state starts and ends, with its outcome, and the outcome of
-/// the machine. Ends with 0 when that is `ok`. A run that a file keeps
+/// Runs a machine whose work is commands from a position, and prints when
+/// each state starts and ends, with its outcome, and the outcome of the
+/// machine. Ends with 0 when that is a success. A run that a file keeps
 /// waits for no answer that is not there: once only such waits are left,
 /// it saves itself, and ends with 75. `waits` are the states that waited
 /// already, and since when.
@@ -256,41 +294,41 @@ fn go(
     #[derive(Serialize)]
     struct Done<'a> {
         state: &'a str,
-        outcome: &'a str,
+        outcome: String,
     }
     /// A state that waits, and what for.
     #[derive(Serialize)]
     struct Waits<'a> {
         wait: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        about: Option<&'a Value>,
+        about: &'a Value,
     }
     let saving = kept.is_some();
     let answers = Answers::listen(saving);
     let waits = Mutex::new(waits);
+    let timeout = || Val::outcome(Head::Timeout, Vec::new());
     // A reader that has left misses what it would have read: the run goes
     // on, as the work it started does.
     let ran = flat.run(
         from,
-        |state, work| {
+        |state, doing| {
             let _ = print(&json!({ "start": state }));
-            let outcome = machine::shell(work);
+            let outcome = machine::shell(doing);
             let _ = print(&Done {
                 state,
-                outcome: &outcome,
+                outcome: outcome.to_string(),
             });
             outcome
         },
-        |state, wait| {
-            let _ = print(&Waits {
-                wait: state,
-                about: wait.about.as_ref(),
-            });
+        |state, doing| {
+            let Doing::Wait { about, limit, .. } = doing else {
+                return Some(Val::fail());
+            };
+            let _ = print(&Waits { wait: state, about });
             let since = locked(&waits)
                 .entry(state.to_owned())
                 .or_insert_with(|| {
                     let since = SystemTime::now();
-                    let until = wait.limit.map(|limit| since + limit);
+                    let until = limit.map(|limit| since + limit);
                     Since { since, until }
                 })
                 .clone();
@@ -301,29 +339,32 @@ fn go(
             };
             let outcome = answers
                 .early(state)
-                .or_else(|| (left() == Some(Duration::ZERO)).then(|| TIMEOUT.to_owned()))
+                .or_else(|| (left() == Some(Duration::ZERO)).then(timeout))
                 .or_else(|| {
-                    answer.and_then(|command| machine::answer(command, state, wait, left()))
+                    answer.and_then(|command| machine::answer(command, state, doing, left()))
                 })
                 .or_else(|| (!saving).then(|| answers.wait(state, left())));
             if let Some(outcome) = &outcome {
                 locked(&waits).remove(state);
-                let _ = print(&Done { state, outcome });
+                let _ = print(&Done {
+                    state,
+                    outcome: outcome.to_string(),
+                });
             }
             outcome
         },
     );
-    // An open state, a state that misses a value, or an answer that no
-    // route takes, is said as what is wrong.
+    // A machine that the run was not given, a state that misses a value,
+    // or an answer that no arm takes, is said as what is wrong.
     let ran = match ran {
         Ok(ran) => ran,
         Err(stopped) => return Ok(said(&[stopped.to_string()])),
     };
     let (run, ended) = match ran {
-        Ran::Ended(ended) => {
-            print(&json!({ "ended": ended }))?;
-            let status = status(&ended);
-            (Progress::Ended(ended), status)
+        Ran::Ended(state, outcome) => {
+            let _ = print(&json!({ "ended": outcome.to_string() }));
+            let status = status(&outcome);
+            (Progress::Ended { state, outcome }, status)
         }
         Ran::Waiting(position) => {
             let waits = waits.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -342,14 +383,14 @@ fn go(
     Ok(ended)
 }
 
-/// The status of a run that ended with this outcome: 0 for `ok`, and 1
-/// otherwise.
-fn status(ended: &str) -> u8 {
-    u8::from(ended != "ok")
+/// The status of a run that ended with this outcome: 0 for a success, and
+/// 1 otherwise.
+fn status(ended: &Val) -> u8 {
+    u8::from(!matches!(ended, Val::Outcome { head: Head::Ok, .. }))
 }
 
 /// The answers to the waits of a run, which the input of the command gives,
-/// one on each line: the state that waits, a space and its outcome. An
+/// one on each line: the state that waits, a space and the answer. An
 /// answer that comes before its state waits is kept for it.
 struct Answers {
     /// Where the answer to each state that waits goes.
@@ -362,8 +403,8 @@ struct Answers {
 /// waited, in the order they came.
 #[derive(Default)]
 struct Waiting {
-    states: HashMap<String, Sender<String>>,
-    early: HashMap<String, VecDeque<String>>,
+    states: HashMap<String, Sender<Val>>,
+    early: HashMap<String, VecDeque<Val>>,
 }
 
 impl Answers {
@@ -400,51 +441,51 @@ impl Answers {
     /// Takes a line of the input: an answer for the state that waits for
     /// it, or one that it keeps until its state waits.
     fn heard(&self, line: &str) {
-        let Some((state, outcome)) = line.trim().split_once(' ') else {
-            eprintln!("machine: an answer is a state, a space and an outcome: {line}");
+        let Some((state, answer)) = line.trim().split_once(' ') else {
+            eprintln!("machine: an answer is a state, a space and the answer: {line}");
             return;
         };
+        let answer = Val::outcome(Head::Ok, vec![Val::Text(answer.trim().to_owned())]);
         let mut waiting = locked(&self.waiting);
-        let outcome = outcome.trim().to_owned();
         match waiting.states.get(state) {
-            Some(answer) => {
-                let _ = answer.send(outcome);
+            Some(waits) => {
+                let _ = waits.send(answer);
             }
             None => waiting
                 .early
                 .entry(state.to_owned())
                 .or_default()
-                .push_back(outcome),
+                .push_back(answer),
         }
     }
 
     /// The first answer that came for a state before it waited, if one did.
-    fn early(&self, state: &str) -> Option<String> {
+    fn early(&self, state: &str) -> Option<Val> {
         locked(&self.waiting).early.get_mut(state)?.pop_front()
     }
 
-    /// Waits for the answer to a state, for as long as the limit says, and
-    /// gives its outcome: `timeout` once the limit has passed, or the input
-    /// has ended.
-    fn wait(&self, state: &str, limit: Option<Duration>) -> String {
+    /// Waits for the answer to a state, for as long as the limit says:
+    /// `@timeout` once the limit has passed, or the input has ended.
+    fn wait(&self, state: &str, limit: Option<Duration>) -> Val {
+        let timeout = || Val::outcome(Head::Timeout, Vec::new());
         let (answer, answered) = mpsc::channel();
         {
             let mut waiting = locked(&self.waiting);
             let early = waiting.early.get_mut(state).and_then(VecDeque::pop_front);
-            if let Some(outcome) = early {
-                return outcome;
+            if let Some(answer) = early {
+                return answer;
             }
             if self.over.load(Ordering::SeqCst) {
-                return TIMEOUT.to_owned();
+                return timeout();
             }
             waiting.states.insert(state.to_owned(), answer);
         }
-        let outcome = match limit {
+        let answer = match limit {
             Some(limit) => answered.recv_timeout(limit).ok(),
             None => answered.recv().ok(),
         };
         locked(&self.waiting).states.remove(state);
-        outcome.unwrap_or_else(|| TIMEOUT.to_owned())
+        answer.unwrap_or_else(timeout)
     }
 }
 
