@@ -1,0 +1,17 @@
+# std.machine, shipped with the command
+
+# Runs `jobs`, machines side by side. Succeeds with the list of their
+# outcomes when every one succeeds; otherwise ends with the first failure
+# in the order written, as it is.
+all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+  run: jobs
+    [..., @fail as F, ...]  -> ^F
+    [...] as OKS            -> ^@ok(OKS)
+
+# Runs `jobs` side by side. Ends with the first success in the order
+# written, as it is; fails with the list of every failure when none
+# succeeds.
+any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+  run: jobs
+    [..., @ok as W, ...]    -> ^W
+    [...] as FAILS          -> ^@fail(FAILS)

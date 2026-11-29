@@ -1,0 +1,7 @@
+# run.toml
+entry = "factory.machine"
+start = "factory"
+library = ["../shared"]
+arg.TICKET = "LAN-41"
+answer = "./ask-in-chat"
+save = "LAN-41.json"

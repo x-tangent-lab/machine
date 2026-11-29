@@ -1,0 +1,19 @@
+# lib/ci.machine
+use .github: comment
+
+# Waits for the CI of a pull request: a minute between looks, thirty looks
+# at most. `ci-status` prints passed, pending, failed or cancelled, and
+# fails on the last two.
+wait-ci(REF) -> @ok | @fail(failed) | @fail(slow) | @fail(...)
+  @fail as F                    -> ^F
+
+  look[30]: $ ci-status "$REF"
+    @ok(passed, *)              -> ^@ok
+    @ok(pending, *)             -> pause
+    @ok                         -> look
+    @fail(*, failed, *)         -> tell
+    @exhausted                  -> ^@fail(slow)
+  pause: $ sleep 60
+    @ok                         -> look
+  tell: comment(REF, "CI failed: an agent looks into it.")
+    @                           -> ^@fail(failed)

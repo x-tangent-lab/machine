@@ -1,0 +1,42 @@
+# factory.machine
+use std: all
+use lib.task: task
+use lib.implement: implement
+use lib.review: review
+use lib.github: Pr
+use lib.checks.rust
+use lib.checks.docs as doc
+use lib.tools: notify
+use bots: bot, other-bot as cubic
+
+# Every check, side by side. Dead links are told, and block nothing.
+rust-checks = rust.quick
+  & rust.fmt(@fail(unformatted) -> @fail(changes))
+  & rust.test(FLAGS = unit: "--lib" & doctests: "--doc")
+doc-checks = doc.links(@fail -> @ok) & doc.spelling
+all-checks = all(rust-checks & doc-checks)
+
+# The bots that review a pull request: two of them in two modes, and
+# another vendor's. A broken bot blocks nothing.
+reviewers(PR: Pr) = all(
+  bot(PR.number, BOT = claude & codex, MODE = fast & deep, @fail(broken, ...) -> @ok)
+  & cubic(PR.number)
+)
+
+# What every ticket gets: its branch, its checks, its bots, and how it is
+# put away.
+factory(TICKET) = task(
+  TICKET,
+  implement(TITLE) = implement(TICKET, TITLE, "lane/{{TICKET}}", checks = all-checks),
+  review(PR) = review(PR, bots = reviewers),
+  close(BRANCH) = (
+    tracker-done(TICKET),
+    clean(DIR = (build: "target", sandbox: ".lane/sandbox")),
+    delete-branch(BRANCH),
+    notify("{{TICKET}} is merged.", @ -> @ok)
+  )
+)
+
+tracker-done(TICKET) = $ tracker move "$TICKET" done
+clean(DIR) = ["rm", "-rf", "{{DIR}}"]
+delete-branch(BRANCH) = ["git", "push", "origin", "--delete", "{{BRANCH}}"]

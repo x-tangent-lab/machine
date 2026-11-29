@@ -4,7 +4,9 @@ mod check;
 mod combine;
 mod explore;
 mod graph;
+mod parse;
 mod run;
+pub mod syntax;
 mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
+pub use crate::parse::{Error as ParseError, parse};
 pub use crate::run::{Ran, Stopped, answer, shell};
 
 /// What a description holds: machines under their names, and the one to

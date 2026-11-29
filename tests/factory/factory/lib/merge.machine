@@ -1,0 +1,35 @@
+# lib/merge.machine
+use .github: Pr, head
+
+# Merges once a person said so, and only at the head that person saw.
+merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
+  @fail as F                    -> ^F
+
+  # Three moves of the head while the person decides: give up.
+  seen[3]: head(PR.url)
+    @ok(SEEN, *)                -> asking(SEEN)
+    @exhausted                  -> ^@fail(declined)
+  asking(SEEN): confirm(SEEN)
+    @ok                         -> now(SEEN)
+  # A pull request closed meanwhile has no head.
+  now(SEEN): head(PR.url)
+    @ok(NOW, *)                 -> same(SEEN, NOW)
+    @fail                       -> ^@fail(declined)
+  # The head moved since the question: ask again.
+  same(SEEN, NOW): $ test "$SEEN" = "$NOW"
+    @ok                         -> land(NOW)
+    @fail                       -> seen
+  land(NOW): [
+      "gh", "pr", "merge", "{{PR.url}}", "--{{METHOD}}",
+      "--match-head-commit", "{{NOW}}"
+    ]
+    @ok                         -> ^@ok
+
+  # Asks the person, three times at most. A no ends the merge itself, and
+  # so does no answer: a day passed, or the answering command failed.
+  confirm(SEEN) -> @ok
+    ask[3]: ? "Merge #{{PR.number}} at {{SEEN}}? Answer \"merge\" or \"no\"." 1d
+      @ok(merge)                -> ^@ok
+      @ok(no)                   -> ^^@fail(declined)
+      @ok                       -> ask
+      @fail                     -> ^^@fail(declined)

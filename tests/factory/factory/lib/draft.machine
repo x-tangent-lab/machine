@@ -1,0 +1,29 @@
+# lib/draft.machine
+use agents: agent
+
+# An agent drafts the ticket, a person decides, and the tracker files it.
+draft(TICKET) -> @ok(created, Text) | @fail(rejected) | @fail(...)
+  @fail as F                    -> ^F
+
+  write: agent(writer, "Draft {{TICKET}} in draft.md, its title first.")
+    @ok                         -> title
+  title: $ head -n 1 draft.md
+    @ok(TITLE, *)               -> ask(TITLE)
+  ask(TITLE)[5]: ? {"ask": "Create {{TICKET}}?", "show": "draft.md"} 7d
+    @ok(create)                 -> submit(TITLE)
+    @ok(revise)                 -> comments
+    @ok(reject)                 -> ^@fail(rejected)
+    @ok                         -> ask(TITLE)
+    @timeout | @exhausted       -> ^@fail(rejected)
+  comments: ? "Write your comments in draft.md, then answer anything." 1h30m
+    @ok | @timeout              -> revise
+  revise[3]: agent(writer, "Revise draft.md as its comments say.")
+    @ok                         -> title
+    @exhausted                  -> ^@fail(rejected)
+  # Exit status 75: the tracker is away for now.
+  submit(TITLE): $ tracker create --title "$TITLE" --body-file draft.md
+    @ok                         -> ^@ok(created, TITLE)
+    @fail(75, ...)              -> again(TITLE)
+  again(TITLE)[3]: $ sleep 5
+    @ok                         -> submit(TITLE)
+    @exhausted                  -> ^@fail

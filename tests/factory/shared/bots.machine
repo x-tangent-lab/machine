@@ -1,0 +1,15 @@
+# bots.machine, in the shared library
+# A review bot reads a pull request. Exit status 3 says it found
+# something, and it prints its findings as a JSON list of texts.
+bot(NUMBER: Number, BOT, MODE = fast) -> @ok | @fail(findings, [Text]) | @fail(broken, Text)
+  read: $ review-bot "$BOT" "$NUMBER" --mode "$MODE"
+    @ok                         -> ^@ok
+    @fail(3, NOTES: [Text], *)  -> ^@fail(findings, NOTES)
+    @fail(..., ERR)             -> ^@fail(broken, ERR)
+
+# Another vendor's bot, which prints its findings the same way.
+other-bot(NUMBER: Number) -> @ok | @fail(findings, [Text]) | @fail(...)
+  read: ["cubic", "review", "{{NUMBER}}", "--json"]
+    @ok                         -> ^@ok
+    @fail(3, NOTES: [Text], *)  -> ^@fail(findings, NOTES)
+    @fail as F                  -> ^F

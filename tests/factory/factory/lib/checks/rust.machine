@@ -1,0 +1,23 @@
+# lib/checks/rust.machine
+use std: all
+
+quick = all(build & clippy)
+
+build = $ cargo build --quiet
+clippy = ["cargo", "clippy", "--quiet", "--", "-D", "warnings"]
+
+# Exit status 1: some files are not formatted.
+fmt -> @ok | @fail(unformatted) | @fail(...)
+  look: $ cargo fmt --check
+    @ok                         -> ^@ok
+    @fail(1, ...)               -> ^@fail(unformatted)
+    @fail as F                  -> ^F
+
+# FLAGS is pasted into the line, to add options. Tests that time out run
+# once more; twice, they are flaky.
+test(FLAGS = "") -> @ok | @fail(flaky) | @fail(...)
+  run[2]: $ timeout 10m cargo test --quiet {{!FLAGS}}
+    @ok                         -> ^@ok
+    @fail(124, ...)             -> run
+    @exhausted                  -> ^@fail(flaky)
+    @fail as F                  -> ^F

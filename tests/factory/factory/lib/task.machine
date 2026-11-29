@@ -1,0 +1,36 @@
+# lib/task.machine
+use .draft: draft
+use .merge: merge
+use .github: Pr
+use .tools: notify
+
+# What a review ends with: a person may take it over.
+type Review = @ok | handed-over | @fail(...)
+
+# A ticket from its draft to its merge. How it is coded, reviewed and put
+# away is the project's to give; an outcome that is neither a success nor
+# a failure, as a review handed over, goes to a person.
+task(
+  TICKET,
+  implement: (Text) -> @ok(Pr, Text) | @fail(stuck) | @fail(...),
+  review: (Pr) -> Review,
+  close: (Text) -> @ok(...) | @fail(...) = ()
+) -> @ok | handed-over | @fail(dropped) | @fail(...)
+  @fail as F                    -> ^F
+
+  drafting: draft(TICKET)
+    @ok(created, TITLE)         -> coding(TITLE)
+    @fail(rejected)             -> ^@fail(dropped)
+  coding(TITLE): implement(TITLE)
+    @ok(PR, BRANCH)             -> reviewing(PR, BRANCH)
+    @fail(stuck)                -> hand-over
+  reviewing(PR, BRANCH): review(PR)
+    @ok                         -> merging(PR, BRANCH)
+    handed-over                 -> hand-over
+  merging(PR, BRANCH): merge(PR)
+    @ok                         -> closing(BRANCH)
+    @fail(declined)             -> hand-over
+  closing(BRANCH): close(BRANCH)
+    @ok                         -> ^@ok
+  hand-over: notify("{{TICKET}} needs a person.")
+    @                           -> ^handed-over

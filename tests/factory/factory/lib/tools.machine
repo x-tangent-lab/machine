@@ -1,0 +1,2 @@
+# lib/tools.machine
+notify(TEXT) = ["chat", "post", "--channel", "factory", "{{TEXT}}"]

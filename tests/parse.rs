@@ -1,0 +1,396 @@
+//! Parsing machine files into their syntax tree: the complete example of
+//! the language, whose every part the parser reads, and what it refuses,
+//! with the line.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use machine::syntax::{
+    Argument, Body, Cap, Definition, Ending, Head, Literal, MachineDefinition, Module, Parameter,
+    Pattern, PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
+};
+use machine::{ParseError, parse};
+use serde_json::json;
+
+/// The files of the complete example, under `tests/factory`.
+fn example() -> Vec<PathBuf> {
+    fn walk(folder: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "machine")
+            {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/factory"),
+        &mut files,
+    );
+    files.sort();
+    files
+}
+
+fn parsed(file: &str) -> Module {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/factory")
+        .join(file);
+    parse(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn machine<'a>(module: &'a Module, name: &str) -> &'a MachineDefinition {
+    let found = module
+        .definitions
+        .iter()
+        .find_map(|definition| match definition {
+            Definition::Machine(machine) if machine.name == name => Some(machine),
+            _ => None,
+        });
+    found.unwrap_or_else(|| panic!("no machine {name}"))
+}
+
+fn refused(text: &str) -> ParseError {
+    parse(text).expect_err("refused")
+}
+
+/// Every file of the example, and the standard library, are read.
+#[test]
+fn every_file_of_the_complete_example_parses() {
+    let files = example();
+    assert_eq!(files.len(), 13);
+    for file in files {
+        let text = fs::read_to_string(&file).unwrap();
+        if let Err(wrong) = parse(&text) {
+            panic!("{}:{wrong}", file.display());
+        }
+    }
+    let std = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/std.machine");
+    parse(&fs::read_to_string(std).unwrap()).unwrap();
+}
+
+/// States, caps, arms with patterns, and the machine written inside another.
+#[test]
+fn a_machine_reads_as_its_states_arms_and_inner_machines() {
+    let merge = parsed("factory/lib/merge.machine");
+    assert_eq!(merge.uses.len(), 1);
+    assert_eq!(merge.uses[0].names[0].name, "Pr");
+    let merging = machine(&merge, "merge");
+    assert!(matches!(
+        &merging.parameters[1],
+        Parameter::Value { name, default: Some(Term::Name { name: method, .. }), .. }
+            if name == "METHOD" && method == "squash"
+    ));
+    let Body::States(states) = &merging.body else {
+        panic!("states")
+    };
+    assert_eq!(states.shared.len(), 1);
+    let names: Vec<&str> = states
+        .states
+        .iter()
+        .map(|state| state.name.as_str())
+        .collect();
+    assert_eq!(names, ["seen", "asking", "now", "same", "land"]);
+    assert_eq!(states.states[0].cap, Some(Cap::Number(3)));
+    assert_eq!(states.states[2].parameters.len(), 1);
+    let Step::Arguments(land) = &states.states[4].step else {
+        panic!("an argument list over several lines")
+    };
+    assert_eq!(land.len(), 7);
+    assert_eq!(land[3], "{{PR.url}}");
+    // The machine inside, and its end of two levels.
+    assert_eq!(states.inner.len(), 1);
+    let confirm = &states.inner[0];
+    assert_eq!(confirm.name, "confirm");
+    let Body::States(inside) = &confirm.body else {
+        panic!("states")
+    };
+    let ask = &inside.states[0];
+    let Step::Wait { about, limit } = &ask.step else {
+        panic!("a wait")
+    };
+    assert_eq!(
+        about,
+        &json!("Merge #{{PR.number}} at {{SEEN}}? Answer \"merge\" or \"no\".")
+    );
+    assert_eq!(*limit, Some(Duration::from_secs(86_400)));
+    assert!(matches!(
+        &ask.arms[1].target,
+        Target::End { levels: 2, ending: Some(Ending::Outcome { head: Head::Fail, values }) }
+            if values == &[Term::Name { module: None, name: "declined".into(), arguments: None, place: Default::default() }]
+    ));
+}
+
+/// Patterns: literals, names, `*`, `...` in each place, typed names, `as`,
+/// lists and alternatives.
+#[test]
+fn patterns_read_with_every_kind_of_place() {
+    let bots = parsed("shared/bots.machine");
+    let Body::States(states) = &machine(&bots, "bot").body else {
+        panic!("states")
+    };
+    let arms = &states.states[0].arms;
+    assert_eq!(
+        arms[1].patterns,
+        [Pattern::Outcome {
+            head: Head::Fail,
+            fields: Some(vec![
+                PatternField::Literal(Literal::Number(3)),
+                PatternField::Bind {
+                    name: "NOTES".into(),
+                    ty: Some(TypeExpression::List(vec![TypeExpression::Text]))
+                },
+                PatternField::Any,
+            ]),
+            bind: None,
+        }]
+    );
+    assert_eq!(
+        arms[2].patterns,
+        [Pattern::Outcome {
+            head: Head::Fail,
+            fields: Some(vec![
+                PatternField::Rest,
+                PatternField::Bind {
+                    name: "ERR".into(),
+                    ty: None
+                }
+            ]),
+            bind: None,
+        }]
+    );
+    let docs = parsed("factory/lib/checks/docs.machine");
+    let Body::States(spelling) = &machine(&docs, "spelling").body else {
+        panic!("states")
+    };
+    assert_eq!(
+        spelling.states[0].arms[1].patterns,
+        [Pattern::List {
+            fields: vec![
+                PatternField::Pattern(Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: Some("F".into())
+                }),
+                PatternField::Any
+            ],
+            bind: None,
+        }]
+    );
+    let std = parse(include_str!("../src/std.machine")).unwrap();
+    let Body::States(all) = &machine(&std, "all").body else {
+        panic!("states")
+    };
+    let arms = &all.states[0].arms;
+    assert_eq!(
+        arms[0].patterns,
+        [Pattern::List {
+            fields: vec![
+                PatternField::Rest,
+                PatternField::Pattern(Pattern::Outcome {
+                    head: Head::Fail,
+                    fields: None,
+                    bind: Some("F".into())
+                }),
+                PatternField::Rest
+            ],
+            bind: None,
+        }]
+    );
+    assert_eq!(
+        arms[1].patterns,
+        [Pattern::List {
+            fields: vec![PatternField::Rest],
+            bind: Some("OKS".into())
+        }]
+    );
+    let draft = parsed("factory/lib/draft.machine");
+    let Body::States(states) = &machine(&draft, "draft").body else {
+        panic!("states")
+    };
+    assert_eq!(states.states[2].arms[4].patterns.len(), 2);
+}
+
+/// Headers over several lines, machine parameters with their types and
+/// defaults, outcome types with literals, records and named types.
+#[test]
+fn headers_and_types_read_with_their_parameters() {
+    let implement = parsed("factory/lib/implement.machine");
+    let header = machine(&implement, "implement");
+    assert_eq!(header.parameters.len(), 4);
+    let Parameter::Machine {
+        name,
+        takes,
+        ends,
+        default,
+        ..
+    } = &header.parameters[3]
+    else {
+        panic!("a machine parameter")
+    };
+    assert_eq!(name, "checks");
+    assert!(takes.is_empty());
+    let TypeExpression::Union(each) = ends else {
+        panic!("a union")
+    };
+    assert_eq!(
+        each[1],
+        TypeExpression::Outcome {
+            head: Head::Fail,
+            fields: Some(vec![TypeField::Literal(Literal::Word("changes".into()))])
+        }
+    );
+    assert_eq!(
+        each[2],
+        TypeExpression::Outcome {
+            head: Head::Fail,
+            fields: Some(vec![TypeField::Rest])
+        }
+    );
+    assert!(matches!(
+        default,
+        Some(Term::Name { name, arguments: Some(arguments), .. })
+            if name == "all" && matches!(&arguments[0], Argument::Given(Term::Side(both)) if both.len() == 2)
+    ));
+    let github = parsed("factory/lib/github.machine");
+    let Definition::Type(pr) = &github.definitions[0] else {
+        panic!("a type first")
+    };
+    assert_eq!(pr.name, "Pr");
+    let TypeBody::Record(fields) = &pr.body else {
+        panic!("a record")
+    };
+    assert_eq!(fields[0].ty, TypeExpression::Number);
+    let task = parsed("factory/lib/task.machine");
+    let review = task
+        .definitions
+        .iter()
+        .find_map(|definition| match definition {
+            Definition::Type(review) => Some(review),
+            _ => None,
+        });
+    assert!(
+        matches!(&review.unwrap().body, TypeBody::Outcomes(TypeExpression::Union(each)) if each.len() == 3)
+    );
+    let header = machine(&task, "task");
+    assert!(matches!(
+        &header.parameters[2],
+        Parameter::Machine { takes, ends: TypeExpression::Named(review), .. }
+            if takes == &[TypeExpression::Named("Pr".into())] && review == "Review"
+    ));
+}
+
+/// Machines of one step, lines that go on before an operator, calls with
+/// arguments by position and by name, items, machines written in place, and
+/// new names.
+#[test]
+fn calls_read_with_their_arguments_items_and_new_names() {
+    let factory = parsed("factory/factory.machine");
+    assert_eq!(factory.uses.len(), 9);
+    assert_eq!(factory.uses[6].alias.as_deref(), Some("doc"));
+    let rust = machine(&factory, "rust-checks");
+    let Body::Step(Step::Run(Term::Side(checks))) = &rust.body else {
+        panic!("three checks side by side")
+    };
+    assert_eq!(checks.len(), 3);
+    let Term::Name {
+        module, arguments, ..
+    } = &checks[1]
+    else {
+        panic!("a call")
+    };
+    assert_eq!(module.as_deref(), Some("rust"));
+    assert!(
+        matches!(&arguments.as_ref().unwrap()[0], Argument::Rename(rename) if rename.patterns.len() == 1)
+    );
+    let Term::Name { arguments, .. } = &checks[2] else {
+        panic!("a call")
+    };
+    assert!(matches!(
+        &arguments.as_ref().unwrap()[0],
+        Argument::Named { name, given: Term::Side(items) }
+            if name == "FLAGS" && items[1] == Term::Item { name: "doctests".into(), text: "--doc".into() }
+    ));
+    let entry = machine(&factory, "factory");
+    let Body::Step(Step::Run(Term::Name { arguments, .. })) = &entry.body else {
+        panic!("a call")
+    };
+    let arguments = arguments.as_ref().unwrap();
+    assert!(matches!(&arguments[0], Argument::Given(Term::Value { name, .. }) if name == "TICKET"));
+    assert!(matches!(
+        &arguments[1],
+        Argument::Written { name, parameters, .. } if name == "implement" && parameters == &["TITLE"]
+    ));
+    assert!(matches!(
+        &arguments[3],
+        Argument::Written { body: Term::Sequence(steps), .. } if steps.len() == 4
+    ));
+    let clean = machine(&factory, "clean");
+    assert!(matches!(&clean.body, Body::Step(Step::Arguments(arguments)) if arguments.len() == 3));
+    let github = parsed("factory/lib/github.machine");
+    let Body::States(states) = &machine(&github, "open-pr").body else {
+        panic!("states")
+    };
+    let Step::Command(create) = &states.states[1].step else {
+        panic!("a command")
+    };
+    assert_eq!(
+        create,
+        "gh pr create --draft --head \"$BRANCH\" --title \"$TITLE\" \\\n      --body \"Opened by the factory.\""
+    );
+    let Target::End {
+        ending: Some(Ending::Outcome { values, .. }),
+        ..
+    } = &states.states[2].arms[0].target
+    else {
+        panic!("an end")
+    };
+    assert!(
+        matches!(&values[1], Term::Record { ty, arguments, .. } if ty == "Pr" && arguments.len() == 2)
+    );
+    let agents = parsed("shared/agents.machine");
+    let Body::States(states) = &machine(&agents, "agent").body else {
+        panic!("states")
+    };
+    assert_eq!(
+        states.states[0].step,
+        Step::Data(json!({"role": "{{ROLE}}", "prompt": "{{PROMPT}}", "sandbox": true}))
+    );
+}
+
+/// What cannot be read is said with its line.
+#[test]
+fn what_cannot_be_read_is_said_with_its_line() {
+    let wrong = refused("a -> @ok\n  b: $ true\n    @okay -> ^@ok\n");
+    assert_eq!(wrong.line, 3);
+    assert_eq!(
+        wrong.message,
+        "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @"
+    );
+    let wrong = refused("a = notify(\"open\n");
+    assert_eq!(wrong.line, 1);
+    let wrong = refused("a -> @ok\n\tb: $ true\n");
+    assert_eq!(wrong.line, 2);
+    assert_eq!(wrong.message, "indentation is made of spaces, not tabs");
+    let wrong = refused("a -> @ok\n  b: $ true\n    @ok -> ^@ok\n  @fail -> ^@fail\n");
+    assert_eq!(wrong.line, 4);
+    let wrong = refused("type PR = (number: Number)\n");
+    assert_eq!(
+        wrong.message,
+        "PR is a value's name: a type starts with a capital and holds lowercase, as Pr"
+    );
+    let wrong = refused("a -> @ok\n  b(c: @ok): $ true\n    @ok -> ^@ok\n");
+    assert_eq!(
+        wrong.message,
+        "a state takes values only, and `c` is a machine"
+    );
+    let wrong = refused("a = b(\n  C,\n");
+    assert_eq!(wrong.message, "a bracket that is never closed");
+    let wrong = refused("a = $ true\nuse lib\n");
+    assert_eq!(wrong.message, "imports come first, before definitions");
+}

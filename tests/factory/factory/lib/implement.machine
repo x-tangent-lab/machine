@@ -1,0 +1,34 @@
+# lib/implement.machine
+use std: all
+use agents: agent
+use .github: Pr, open-pr
+use .checks.rust: quick, test
+
+# Codes a ticket on its branch until the checks pass, then opens a pull
+# request. What a check prints when it fails goes to the agent that fixes.
+implement(
+  TICKET,
+  TITLE,
+  BRANCH,
+  checks: @ok(...) | @fail(changes) | @fail(...) = all(quick & test)
+) -> @ok(Pr, Text) | @fail(stuck) | @fail(...)
+  @fail as F                    -> ^F
+
+  # The agent gets {{TICKET}} as written: the changelog tool fills it.
+  code: agent(coder, "Do {{TICKET}} on {{BRANCH}}; log it as {{{{TICKET}}: summary.")
+    @ok                         -> check
+    @fail(refused, *)           -> ^@fail(stuck)
+  check[3]: checks
+    @ok                         -> commit
+    @fail(changes)              -> format
+    @exhausted                  -> ^@fail(stuck)
+    @fail(*, ..., ERR: Text)    -> fix(ERR)
+    @fail                       -> fix("The checks failed without a word.")
+  format: $ cargo fmt
+    @ok                         -> check
+  fix(ERR): agent(coder, "Fix what the checks found:\n{{ERR}}")
+    @ok                         -> check
+  commit: ["git", "commit", "--all", "--message", "{{TICKET}}: {{TITLE}}"]
+    @ok                         -> open
+  open: open-pr(BRANCH, TITLE)
+    @ok(*, PR)                  -> ^@ok(PR, BRANCH)

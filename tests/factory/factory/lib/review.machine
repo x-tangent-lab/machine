@@ -1,0 +1,40 @@
+# lib/review.machine
+use agents: agent
+use .github: Pr, ready
+
+# Bots review the pull request until they find nothing, five rounds at
+# most; then a person does. What the bots found goes to the agent.
+review(
+  PR: Pr,
+  bots: (Pr) -> @ok(...) | @fail(findings, [Text]) | @fail(...),
+  human: (Pr) -> @ok | @fail(changes) | handed-over = ask-human
+) -> @ok | handed-over | @fail(...)
+  @fail as F                    -> ^F
+
+  undraft: ready(PR)
+    @ok                         -> round
+    @fail(red)                  -> threads
+  round[5]: bots(PR)
+    @ok                         -> person
+    @fail(findings, NOTES)      -> address(NOTES)
+    @exhausted                  -> ^handed-over
+  # One finding a line.
+  address(NOTES: [Text]): agent(coder, "Address these findings on #{{PR.number}}:\n{{NOTES}}")
+    @ok                         -> push
+  threads: agent(coder, "Fix the CI and the open threads of #{{PR.number}}.")
+    @ok                         -> push
+  push: ["git", "push"]
+    @ok                         -> round
+  person: human(PR)
+    @ok                         -> ^@ok
+    @fail(changes)              -> threads
+    handed-over                 -> ^handed-over
+
+# A comment alone asks again, three times at most. Any other answer, or
+# none, hands the pull request over.
+ask-human(PR: Pr) -> @ok | @fail(changes) | handed-over
+  approval[3]: ? "What did you do on #{{PR.number}}?" 2d
+    @ok(approved)               -> ^@ok
+    @ok(changes)                -> ^@fail(changes)
+    @ok(commented)              -> approval
+    *                           -> ^handed-over

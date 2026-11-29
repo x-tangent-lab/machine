@@ -1,0 +1,14 @@
+# agents.machine, in the shared library
+# Agent work is data: the program that runs the machine hands it to an
+# agent, and gives back the outcome the agent ended with. What it holds is
+# known only during the run, so each value is read with its type, and `*`
+# takes an answer of any other shape.
+agent(ROLE, PROMPT) -> @ok(Text) | @fail(refused, Text) | @fail
+  work: {
+      "role": "{{ROLE}}",
+      "prompt": "{{PROMPT}}",
+      "sandbox": true
+    }
+    @ok(SUMMARY: Text)          -> ^@ok(SUMMARY)
+    @fail(refused, WHY: Text)   -> ^@fail(refused, WHY)
+    *                           -> ^@fail

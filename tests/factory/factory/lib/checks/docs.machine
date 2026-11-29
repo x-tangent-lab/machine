@@ -1,0 +1,20 @@
+# lib/checks/docs.machine
+use ..tools: notify
+
+# Exit status 2: some links are dead. What lychee printed lists them, and
+# the team hears of them.
+links -> @ok | @fail(dead) | @fail(...)
+  look: $ lychee --no-progress --format plain docs
+    @ok                         -> ^@ok
+    @fail(2, DEAD, *)           -> tell(DEAD)
+    @fail as F                  -> ^F
+  tell(DEAD): notify("Dead links in the docs:\n{{DEAD}}")
+    @                           -> ^@fail(dead)
+
+# One run for each dictionary, side by side. Only English mistakes block.
+spelling -> @ok | @fail(...)
+  run: spell(DICT = en & fr)
+    [@ok, *]                    -> ^@ok
+    [@fail as F, *]             -> ^F
+
+spell(DICT) = ["codespell", "--dictionary", "dictionaries/{{DICT}}.txt", "docs"]

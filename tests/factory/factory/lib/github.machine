@@ -1,0 +1,36 @@
+# lib/github.machine
+use .ci: wait-ci
+
+# A pull request, as GitHub gives it.
+type Pr = (number: Number, url: Text)
+
+# Finds the pull request of a branch, or opens one as a draft.
+open-pr(BRANCH, TITLE) -> @ok(created, Pr) | @ok(exists, Pr) | @fail(...)
+  @fail as F                    -> ^F
+
+  # `.[0]` is null when the branch has none, which is no `Pr`.
+  find: $ gh pr list --head "$BRANCH" --json number,url --jq '.[0]'
+    @ok(PR: Pr, *)              -> ^@ok(exists, PR)
+    @ok                         -> create
+  # `gh pr create` prints the address of the pull request it opened.
+  create: $ gh pr create --draft --head "$BRANCH" --title "$TITLE" \
+      --body "Opened by the factory."
+    @ok(URL, *)                 -> number(URL)
+  number(URL): $ basename "$URL"
+    @ok(NUMBER: Number, *)      -> ^@ok(created, Pr(NUMBER, URL))
+    @ok(OUT, *)                 -> ^@fail(no-number, OUT)
+
+# Takes a pull request out of draft once its CI passed.
+ready(PR: Pr) -> @ok | @fail(red) | @fail(...)
+  @fail as F                    -> ^F
+
+  ci: wait-ci(PR.url)
+    @ok                         -> undraft
+    @fail(failed)               -> ^@fail(red)
+  undraft: ["gh", "pr", "ready", "{{PR.url}}"]
+    @ok                         -> ^@ok
+
+# The commit at the head of a pull request, given by its number or address.
+head(REF) = ["gh", "pr", "view", "{{REF}}", "--json", "headRefOid", "--jq", ".headRefOid"]
+
+comment(REF, TEXT) = ["gh", "pr", "comment", "{{REF}}", "--body", "{{TEXT}}"]

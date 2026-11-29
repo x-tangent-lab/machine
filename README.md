@@ -12,6 +12,7 @@ Describe state machines, combine them, check them, explore every path they can t
   - the end of its machine, with the outcome that the machine ends with, whatever its name.
 
   Or it does nothing yet: it is open, and another file fills it with any of these. Its routes say which outcomes it takes.
+- Read a file of the machine language into its syntax tree, which a program can build in code too: its imports, types, machines, states, arms and patterns, with the line of each. What cannot be read is said with its line.
 - Route each outcome of a state to a state of the same machine, with work to do on the way if the route says so. Route an outcome for every state of a machine at once, where a state does not route it itself. Route `other` for any outcome that a state does not route: an answer, or a label, that is none of those it expects.
 - Give values to work and waits: `{{NAME}}` in the text of a state's work, or of what a wait is about, stands for the value of that name. The description gives values to every state, a state gives its own to what it does and to the machines it runs, and each item of a state that runs its machines once for each item gives its own to that run. Values are filled in when the machines are combined. A name that no value gives stays as it is written: the machine can still be checked, explored and drawn, and no run does it.
 - Cap how many times one run may enter a state. Once it has, entering it again takes the outcome `exhausted` instead, which the state routes like any other.
