@@ -2,22 +2,27 @@
 //! by the caller, at the same time in the branches of a parallel state, to
 //! the end of the machine, or until nothing is left but waits that have no
 //! answer yet. And work as a command, whose output, errors and exit status
-//! are its outcome, and the answer to a wait from a shell command.
+//! are its outcome, with what it writes shown, kept in files or neither, a
+//! prefix before it, and commands before and after; and the answer to a
+//! wait from a shell command.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
 use humantime_serde::re::humantime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::Head;
-use crate::{At, Does, Doing, Flat, Position, Refused, Val, Work};
+use crate::{At, Does, Doing, Flat, Position, Refused, Task, Val, Work};
 
 /// How a whole run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,15 +40,16 @@ impl Flat {
     /// ended with. `wait` waits for the outcome of a state that waits, or
     /// gives none when it has no answer yet: the run then goes on with what
     /// else there is to do, and stops once only such waits are left. Each
-    /// is given the name of the state, and what to do with its values
-    /// filled in. The branches of a parallel state have theirs done at the
-    /// same time, each on a thread of its own. A machine with a state that
-    /// no run can do is refused before anything runs.
+    /// is given the task: the state, what to do with its values filled in,
+    /// and how many times its call has entered it. The branches of a
+    /// parallel state have theirs done at the same time, each on a thread
+    /// of its own. A machine with a state that no run can do is refused
+    /// before anything runs.
     pub fn run(
         &self,
         from: Position,
-        work: impl Fn(&str, &Doing) -> Val + Sync,
-        wait: impl Fn(&str, &Doing) -> Option<Val> + Sync,
+        work: impl Fn(&Task) -> Val + Sync,
+        wait: impl Fn(&Task) -> Option<Val> + Sync,
     ) -> Result<Ran, Stopped> {
         if let Some(stopped) = self.unrunnable() {
             return Err(stopped);
@@ -62,22 +68,21 @@ impl Flat {
                     }
                     At::Pending(tasks) => tasks,
                 };
-                let fresh: Vec<_> = tasks
+                let fresh: Vec<Task> = tasks
                     .into_iter()
-                    .filter(|task| started.insert(task.state.to_owned()))
-                    .map(|task| (task.state.to_owned(), task.doing))
+                    .filter(|task| started.insert(task.state.clone()))
                     .collect();
-                for (state, doing) in fresh {
+                for task in fresh {
                     running += 1;
                     let told = Told {
-                        state: state.clone(),
+                        state: task.state.clone(),
                         done: Some(done.clone()),
                     };
                     let (work, wait) = (&work, &wait);
                     scope.spawn(move || {
-                        let outcome = match &doing {
-                            Doing::Wait { .. } => wait(&state, &doing),
-                            _ => Some(work(&state, &doing)),
+                        let outcome = match &task.doing {
+                            Doing::Wait { .. } => wait(&task),
+                            _ => Some(work(&task)),
                         };
                         told.tell(outcome);
                     });
@@ -201,70 +206,210 @@ impl Drop for Told {
     }
 }
 
-/// Runs a command line with `/bin/sh`, or an argument list with no shell,
-/// and gives its outcome: `@ok(output, errors)` for exit status 0, and
-/// `@fail(status, output, errors)` otherwise, each without its last line
-/// break. A program ended by a signal has the status a shell gives it, and
-/// one that cannot start fails with 127 and why. What it writes is copied
-/// to the standard error as it comes, and it reads nothing.
-pub fn shell(doing: &Doing) -> Val {
-    let (mut command, environment) = match doing {
-        Doing::Command { line, environment } => {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", line]);
-            (command, environment)
+/// How work is done as commands: where what they write goes, besides the
+/// outcome, which always keeps it; what comes before each command; and
+/// the command lines that run before and after each state's work or wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Running {
+    /// Whether what commands write is copied to the standard error as it
+    /// comes.
+    pub show: bool,
+    /// A folder where each run of each state's command writes what it
+    /// writes: `<logs>/<state>/<number>.out` and `.err`, numbered from 1, and
+    /// what the commands before and after it write, as `<number>.after.out`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs: Option<PathBuf>,
+    /// An argument list put before every command: `["time", "-p"]` runs a
+    /// command line as `time -p /bin/sh -c …`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix: Vec<String>,
+    /// A command line run before each state's work or wait, with `/bin/sh`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// A command line run once that work or wait has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl Default for Running {
+    fn default() -> Running {
+        Running {
+            show: true,
+            logs: None,
+            prefix: Vec::new(),
+            before: None,
+            after: None,
         }
-        Doing::Arguments {
-            arguments,
-            environment,
-        } => {
-            let Some((program, rest)) = arguments.split_first() else {
-                return Val::outcome(
-                    Head::Fail,
-                    vec![
-                        Val::Number(127),
-                        Val::Text(String::new()),
-                        Val::Text("an empty argument list".into()),
-                    ],
-                );
-            };
-            let mut command = Command::new(program);
-            command.args(rest);
-            (command, environment)
-        }
-        Doing::Data(_) | Doing::Wait { .. } => {
-            return Val::outcome(
-                Head::Fail,
-                vec![
-                    Val::Number(127),
-                    Val::Text(String::new()),
-                    Val::Text("data is no command".into()),
-                ],
-            );
-        }
-    };
-    command
-        .envs(environment.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    match command.spawn() {
-        Ok(child) => finished(child),
-        Err(error) => Val::outcome(
-            Head::Fail,
-            vec![
-                Val::Number(127),
-                Val::Text(String::new()),
-                Val::Text(error.to_string()),
-            ],
-        ),
     }
 }
 
-/// The outcome of a program that started: what it wrote, kept and copied,
-/// and how it ended.
-fn finished(mut child: Child) -> Val {
-    let copy = |mut from: Box<dyn Read + Send>| {
+impl Running {
+    /// Does the work of a task as a command, between the commands before
+    /// and after: a command line with `/bin/sh`, or an argument list with
+    /// no shell, each after the prefix. Its outcome is `@ok(output, errors)`
+    /// for exit status 0, and `@fail(status, output, errors)` otherwise,
+    /// each without its last line break. A program ended by a signal has
+    /// the status a shell gives it, and one that cannot start fails with
+    /// 127 and why. It reads nothing.
+    pub fn shell(&self, task: &Task) -> Val {
+        let number = self.number(task);
+        if let Some(hook) = &self.before {
+            self.hook(hook, "before", task, None, number);
+        }
+        let outcome = self.command(task, number);
+        if let Some(hook) = &self.after {
+            self.hook(hook, "after", task, Some(&outcome), number);
+        }
+        outcome
+    }
+
+    /// Runs the command before a state's wait, if there is one.
+    pub fn before(&self, task: &Task) {
+        if let Some(hook) = &self.before {
+            self.hook(hook, "before", task, None, None);
+        }
+    }
+
+    /// Runs the command after a state's wait, if there is one.
+    pub fn after(&self, task: &Task, outcome: &Val) {
+        if let Some(hook) = &self.after {
+            self.hook(hook, "after", task, Some(outcome), None);
+        }
+    }
+
+    /// The number of the files that keep what this run of a state writes:
+    /// the first free one in its folder.
+    fn number(&self, task: &Task) -> Option<u32> {
+        let folder = self.logs.as_ref()?.join(&task.state);
+        (1..).find(|number| !folder.join(format!("{number}.out")).exists())
+    }
+
+    /// Runs a command before or after a state. It finds the state in
+    /// `MACHINE_STATE`, what the state does in `MACHINE_WORK`, and, after,
+    /// its outcome in `MACHINE_OUTCOME`, as JSON. What it writes goes where
+    /// a command's goes, and one that fails is said, while the run goes on.
+    fn hook(
+        &self,
+        hook: &str,
+        when: &str,
+        task: &Task,
+        outcome: Option<&Val>,
+        number: Option<u32>,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", hook])
+            .env("MACHINE_STATE", &task.state)
+            .env("MACHINE_WORK", work_text(&task.doing));
+        if let Some(outcome) = outcome {
+            command.env("MACHINE_OUTCOME", outcome.to_json().to_string());
+        }
+        match self.started(command, task, number, &format!(".{when}")) {
+            Val::Outcome { head: Head::Ok, .. } => {}
+            Val::Outcome { values, .. } => {
+                let status = values.first().map(Val::to_string).unwrap_or_default();
+                eprintln!(
+                    "machine: the command {when} `{}` ended with {status}",
+                    task.state
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs the command of a task, after the prefix.
+    fn command(&self, task: &Task, number: Option<u32>) -> Val {
+        let mut arguments: Vec<String> = self.prefix.clone();
+        let environment = match &task.doing {
+            Doing::Command { line, environment } => {
+                arguments.extend(["/bin/sh".to_owned(), "-c".to_owned(), line.clone()]);
+                environment
+            }
+            Doing::Arguments {
+                arguments: given,
+                environment,
+            } => {
+                arguments.extend(given.iter().cloned());
+                environment
+            }
+            Doing::Data(_) | Doing::Wait { .. } => return refused(127, "data is no command"),
+        };
+        let Some((program, rest)) = arguments.split_first() else {
+            return refused(127, "an empty argument list");
+        };
+        let mut command = Command::new(program);
+        command
+            .args(rest)
+            .envs(environment.iter().map(|(name, value)| (name, value)));
+        self.started(command, task, number, "")
+    }
+
+    /// Starts a program, and gives its outcome: what it wrote, kept, shown
+    /// and logged as the options say, and how it ended.
+    fn started(&self, mut command: Command, task: &Task, number: Option<u32>, kind: &str) -> Val {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let logs = match self.logged(task, number, kind) {
+            Ok(logs) => logs,
+            Err(error) => {
+                eprintln!("machine: the logs of `{}`: {error}", task.state);
+                None
+            }
+        };
+        match command.spawn() {
+            Ok(child) => finished(child, self.show, logs),
+            Err(error) => refused(127, &error.to_string()),
+        }
+    }
+
+    /// The files that keep what a run of a state writes, when there is a
+    /// folder of logs.
+    fn logged(
+        &self,
+        task: &Task,
+        number: Option<u32>,
+        kind: &str,
+    ) -> io::Result<Option<(File, File)>> {
+        let (Some(folder), Some(number)) = (&self.logs, number) else {
+            return Ok(None);
+        };
+        let folder = folder.join(&task.state);
+        fs::create_dir_all(&folder)?;
+        let output = File::create(folder.join(format!("{number}{kind}.out")))?;
+        let errors = File::create(folder.join(format!("{number}{kind}.err")))?;
+        Ok(Some((output, errors)))
+    }
+}
+
+/// What a task does, as text, for the commands before and after it.
+fn work_text(doing: &Doing) -> String {
+    match doing {
+        Doing::Command { line, .. } => line.clone(),
+        Doing::Arguments { arguments, .. } => serde_json::to_string(arguments).unwrap_or_default(),
+        Doing::Data(data) => data.to_string(),
+        Doing::Wait { about, .. } => about_text(about),
+    }
+}
+
+/// The failure of a program that could not start.
+fn refused(status: i64, why: &str) -> Val {
+    Val::outcome(
+        Head::Fail,
+        vec![
+            Val::Number(status),
+            Val::Text(String::new()),
+            Val::Text(why.to_owned()),
+        ],
+    )
+}
+
+/// The outcome of a program that started: what it wrote, kept, shown when
+/// `show` says so and written in its logs, and how it ended.
+fn finished(mut child: Child, show: bool, logs: Option<(File, File)>) -> Val {
+    let copy = |mut from: Box<dyn Read + Send>, mut log: Option<File>| {
         thread::spawn(move || {
             let mut kept = Vec::new();
             let mut buffer = [0; 8192];
@@ -273,18 +418,28 @@ fn finished(mut child: Child) -> Val {
                     break;
                 }
                 kept.extend_from_slice(&buffer[..read]);
-                let mut shown = io::stderr().lock();
-                let _ = shown.write_all(&buffer[..read]);
+                if show {
+                    let _ = io::stderr().lock().write_all(&buffer[..read]);
+                }
+                if let Some(log) = &mut log {
+                    let _ = log.write_all(&buffer[..read]);
+                }
             }
             kept
         })
     };
-    let output = copy(Box::new(
-        child.stdout.take().expect("the output of the program"),
-    ));
-    let errors = copy(Box::new(
-        child.stderr.take().expect("the errors of the program"),
-    ));
+    let (output_log, errors_log) = match logs {
+        Some((output, errors)) => (Some(output), Some(errors)),
+        None => (None, None),
+    };
+    let output = copy(
+        Box::new(child.stdout.take().expect("the output of the program")),
+        output_log,
+    );
+    let errors = copy(
+        Box::new(child.stderr.take().expect("the errors of the program")),
+        errors_log,
+    );
     let status = child.wait();
     let output = text(output.join().unwrap_or_default());
     let errors = text(errors.join().unwrap_or_default());

@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use machine::syntax::Head;
-use machine::{Doing, Ending, Flat, Position, Program, Ran, Val};
+use machine::{Doing, Ending, Flat, Position, Program, Ran, Running, Val};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -49,6 +49,31 @@ struct Described {
     /// waits without an answer, in place of waiting for one.
     #[serde(default, deserialize_with = "placed")]
     save: Option<PathBuf>,
+    /// Whether what commands write is shown on the standard error.
+    show: Option<bool>,
+    /// A folder where what commands write is kept.
+    #[serde(default, deserialize_with = "placed")]
+    logs: Option<PathBuf>,
+    /// An argument list put before every command.
+    #[serde(default)]
+    prefix: Vec<String>,
+    /// A command line run before each state's work or wait.
+    before: Option<String>,
+    /// A command line run once that work or wait has ended.
+    after: Option<String>,
+}
+
+impl Described {
+    /// How the run does its work.
+    fn running(&self) -> Running {
+        Running {
+            show: self.show.unwrap_or(true),
+            logs: self.logs.clone(),
+            prefix: self.prefix.clone(),
+            before: self.before.clone(),
+            after: self.after.clone(),
+        }
+    }
 }
 
 /// A root of module paths, from where it is written.
@@ -179,7 +204,14 @@ fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
     };
     let start = flat.start()?;
     let answer = described.answer.as_deref();
-    go(flat, start, answer, kept, BTreeMap::new())
+    go(
+        flat,
+        start,
+        answer,
+        &described.running(),
+        kept,
+        BTreeMap::new(),
+    )
 }
 
 /// Goes on with the run that a file keeps, from where it stopped, and
@@ -200,7 +232,14 @@ fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
         }
         Progress::Waiting { position, waits } => {
             let answer = saved.answer.as_deref();
-            go(&saved.machine, position, answer, Some(kept), waits)
+            go(
+                &saved.machine,
+                position,
+                answer,
+                &saved.running,
+                Some(kept),
+                waits,
+            )
         }
     }
 }
@@ -212,6 +251,9 @@ struct Saved {
     machine: Flat,
     /// The command line that answers its waits.
     answer: Option<String>,
+    /// How it does its work.
+    #[serde(default)]
+    running: Running,
     run: Progress,
 }
 
@@ -287,6 +329,7 @@ fn go(
     flat: &Flat,
     from: Position,
     answer: Option<&str>,
+    running: &Running,
     kept: Option<Kept>,
     waits: BTreeMap<String, Since>,
 ) -> Result<u8, Box<dyn Error>> {
@@ -310,16 +353,18 @@ fn go(
     // on, as the work it started does.
     let ran = flat.run(
         from,
-        |state, doing| {
+        |task| {
+            let state = task.state.as_str();
             let _ = print(&json!({ "start": state }));
-            let outcome = machine::shell(doing);
+            let outcome = running.shell(task);
             let _ = print(&Done {
                 state,
                 outcome: outcome.to_string(),
             });
             outcome
         },
-        |state, doing| {
+        |task| {
+            let (state, doing) = (task.state.as_str(), &task.doing);
             let Doing::Wait { about, limit, .. } = doing else {
                 return Some(Val::fail());
             };
@@ -327,6 +372,9 @@ fn go(
             let since = locked(&waits)
                 .entry(state.to_owned())
                 .or_insert_with(|| {
+                    // A wait that starts, and not one that a resume goes on
+                    // with, runs the command before.
+                    running.before(task);
                     let since = SystemTime::now();
                     let until = limit.map(|limit| since + limit);
                     Since { since, until }
@@ -346,6 +394,7 @@ fn go(
                 .or_else(|| (!saving).then(|| answers.wait(state, left())));
             if let Some(outcome) = &outcome {
                 locked(&waits).remove(state);
+                running.after(task, outcome);
                 let _ = print(&Done {
                     state,
                     outcome: outcome.to_string(),
@@ -374,9 +423,11 @@ fn go(
     if let Some(kept) = kept {
         let machine = flat.clone();
         let answer = answer.map(str::to_owned);
+        let running = running.clone();
         kept.keep(&Saved {
             machine,
             answer,
+            running,
             run,
         })?;
     }

@@ -25,7 +25,7 @@ Describe state machines in a language of their own, load them into one flat mach
 - Run the flat machine, once nothing in it misses a value or a machine:
   - step by step: from a position, what it waits for, filled in, and the next position once one of them has ended with an outcome, which changes nothing;
   - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time, to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are data that can be kept.
-- Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later.
+- Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes, kept in files for each run of each state, both, or neither. A prefix, as `time` or `nice`, goes before every command, and command lines run before and after each state's work or wait, which watch and change nothing.
 - Build machines in code: the syntax tree of a file is public, and a program loads modules it built.
 
 ## What it does not do
@@ -72,7 +72,11 @@ Each loads and flattens the machine first, and says what is wrong. A chain of TO
 - `library`: roots of module paths, after the entry's folder, and before those of `MACHINE_PATH`, separated by `:`;
 - `arg.<NAME>`: an argument of the start, by name. One that the run does not give leaves the machine checkable, and no run does it;
 - `answer`: a command line that answers each wait, in place of the input;
-- `save`: a file where a run keeps itself, in place of waiting for an answer.
+- `save`: a file where a run keeps itself, in place of waiting for an answer;
+- `show`: whether what commands write goes to the standard error as it comes, `true` unless it says `false`;
+- `logs`: a folder where each run of each state's command writes what it writes, as `logs/verify/todo/look/1.out` and `.err`, numbered from 1;
+- `prefix`: an argument list put before every command, as `["time", "-p"]`: a command line runs as `time -p /bin/sh -c '…'`. Nothing is pasted into shell code;
+- `before` and `after`: command lines run before each state's work or wait, and once it has ended. They find the state in `MACHINE_STATE`, its work in `MACHINE_WORK`, and, after, its outcome in `MACHINE_OUTCOME`, as JSON. What they write goes where a command's goes, and one that fails is said while the run goes on.
 
 What each verb does:
 
@@ -81,10 +85,10 @@ What each verb does:
 - `flatten` prints the flat machine as JSON.
 - `graph` prints the flat machine as a graph in DOT.
 - `run` runs the machine, once it passes every check, with each work as a command; data is for a program that uses the library.
-  - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error.
+  - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error, unless `show` is `false`, and to `logs`.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the answer. An answer can come before its state waits. Once the input has ended, a wait ends with `@timeout`.
   - `answer` is a command line that is asked first, each time a state waits. It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, as text or JSON, its limit in `MACHINE_LIMIT`, and the answers that its arms name in `MACHINE_ANSWERS`. The first line that it writes is the answer; when it writes nothing, it has asked elsewhere, and the answer comes on the input. It ends the wait with `@fail` when it fails, and with `@timeout` when the limit passes while it runs.
-  - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer`, where the run is with its values, and since when each wait waits, and until when.
+  - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer` and how commands run, where the run is with its values, and since when each wait waits, and until when.
 - `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `@timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
 The command ends with 0 when it found nothing wrong, or when the machine it ran ended with a success, with 1 otherwise, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
@@ -178,6 +182,23 @@ $ cat published.txt
 hello
 ```
 
+The same run can keep what each command writes in files, show none of it, put a prefix before every command, and tell another command what each state ended with:
+
+```console
+$ machine run flow.toml show=false logs=logs 'prefix=["env", "LC_ALL=C"]' 'after=echo "$MACHINE_STATE $MACHINE_OUTCOME" >> outcomes.txt' | tail -n 1
+{"ended":"@ok"}
+$ cat logs/verify/todo/look/1.out
+TODO: say goodbye
+$ cat outcomes.txt
+write {"kind":"@ok","values":["",""]}
+verify/empty {"kind":"@ok","values":["",""]}
+verify/todo/look {"kind":"@ok","values":["TODO: say goodbye",""]}
+fix {"kind":"@ok","values":["",""]}
+verify/empty {"kind":"@ok","values":["",""]}
+verify/todo/look {"kind":"@fail","values":[1,"",""]}
+publish {"kind":"@ok","values":["",""]}
+```
+
 What cannot run is refused when it loads, with its file and line: here a failure that no arm takes. A loop that no cap bounds is refused too, once every failure has an arm:
 
 ```machine
@@ -267,11 +288,11 @@ todo -> @ok | @fail(found, Text) | @fail(...)
     let done = Mutex::new(Vec::new());
     let ended = flat.run(
         flat.start().unwrap(),
-        |state, doing| {
+        |task| {
             let mut done = done.lock().unwrap();
-            done.push((state.to_owned(), doing.clone()));
-            let looked = done.iter().filter(|(name, _)| name == "verify/todo/look").count();
-            match state {
+            done.push((task.state.clone(), task.doing.clone()));
+            let looked = done.iter().filter(|(state, _)| state == "verify/todo/look").count();
+            match task.state.as_str() {
                 "verify/todo/look" if looked == 1 => {
                     command(Head::Ok, vec![Val::Text("TODO: say goodbye".into()), empty()])
                 }
@@ -279,7 +300,7 @@ todo -> @ok | @fail(found, Text) | @fail(...)
                 _ => command(Head::Ok, vec![empty(), empty()]),
             }
         },
-        |_, _| unreachable!("nothing waits"),
+        |_| unreachable!("nothing waits"),
     );
     assert_eq!(ended.unwrap(), Ran::Ended("^@ok".into(), Val::ok()));
     let done = done.into_inner().unwrap();

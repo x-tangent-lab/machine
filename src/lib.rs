@@ -21,7 +21,7 @@ use serde_json::Value;
 pub use crate::explore::{Ending, Exploration};
 pub use crate::load::{Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
-pub use crate::run::{Ran, Stopped, answer, shell};
+pub use crate::run::{Ran, Running, Stopped, answer};
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
 /// A machine with every call copied in where it is made: what is checked,
@@ -209,16 +209,19 @@ pub enum At<'a> {
     /// What the run waits for: the work or the wait of each state it is in,
     /// one for each branch that has not ended, filled in. Each ends with an
     /// outcome, in any order.
-    Pending(Vec<Task<'a>>),
+    Pending(Vec<Task>),
     /// The machine has ended, at this state, with this outcome.
     End(&'a str, &'a Val),
 }
 
-/// The work or the wait of one state that a run is in.
+/// The work or the wait of one state that a run is in: the state, what it
+/// does, filled in, and how many times one call of its machine has entered
+/// it, this time included.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Task<'a> {
-    pub state: &'a str,
+pub struct Task {
+    pub state: String,
     pub doing: Doing,
+    pub entry: u32,
 }
 
 /// An outcome that leads nowhere from the state that ended with it, or the
@@ -285,7 +288,7 @@ impl Flat {
     }
 
     /// The tasks of a position, filled in with its values.
-    fn tasks<'a>(&'a self, position: &'a Position) -> Vec<Task<'a>> {
+    fn tasks(&self, position: &Position) -> Vec<Task> {
         if position.ended.is_some() {
             return Vec::new();
         }
@@ -300,12 +303,14 @@ impl Flat {
                 .flat_map(|(branch, position)| branch.tasks(position))
                 .collect(),
             Does::Work(work) => vec![Task {
-                state,
+                state: state.clone(),
                 doing: work.filled(&position.slots),
+                entry: position.visits.get(state).copied().unwrap_or(1),
             }],
             Does::Wait(asking) => vec![Task {
-                state,
+                state: state.clone(),
                 doing: asking.filled(&position.slots),
+                entry: position.visits.get(state).copied().unwrap_or(1),
             }],
             Does::Call { .. } | Does::End {} | Does::Open {} => Vec::new(),
         }

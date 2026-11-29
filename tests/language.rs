@@ -700,23 +700,17 @@ fn ran(
     let ran = flat
         .run(
             flat.start().unwrap(),
-            |state, doing| {
-                let mut done = done.lock().unwrap();
-                let times = done
-                    .iter()
-                    .filter(|(name, _): &&(String, Doing)| name == state)
-                    .count();
-                done.push((state.to_owned(), doing.clone()));
-                outcomes(state, doing, times)
+            |task| {
+                done.lock()
+                    .unwrap()
+                    .push((task.state.clone(), task.doing.clone()));
+                outcomes(&task.state, &task.doing, task.entry as usize - 1)
             },
-            |state, doing| {
-                let mut done = done.lock().unwrap();
-                let times = done
-                    .iter()
-                    .filter(|(name, _): &&(String, Doing)| name == state)
-                    .count();
-                done.push((state.to_owned(), doing.clone()));
-                Some(outcomes(state, doing, times))
+            |task| {
+                done.lock()
+                    .unwrap()
+                    .push((task.state.clone(), task.doing.clone()));
+                Some(outcomes(&task.state, &task.doing, task.entry as usize - 1))
             },
         )
         .unwrap();
@@ -903,7 +897,7 @@ both -> @ok | @fail(first)
     let At::Pending(tasks) = every.at(&start) else {
         panic!("work first")
     };
-    let mut started: Vec<&str> = tasks.iter().map(|task| task.state).collect();
+    let mut started: Vec<&str> = tasks.iter().map(|task| task.state.as_str()).collect();
     started.sort();
     assert_eq!(
         started,
@@ -991,11 +985,7 @@ title(TICKET) -> @ok(Text) | @fail
         &[("TICKET", Val::Text("LAN-41".into()))],
     );
     let first = flat
-        .run(
-            flat.start().unwrap(),
-            |_, _| unreachable!("no work"),
-            |_, _| None,
-        )
+        .run(flat.start().unwrap(), |_| unreachable!("no work"), |_| None)
         .unwrap();
     let Ran::Waiting(position) = first else {
         panic!("it waits")
