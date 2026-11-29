@@ -5,13 +5,13 @@
 # in the order written, as it is.
 all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
   run: jobs
-    [..., @fail as F, ...]  -> ^F
-    [...] as OKS            -> ^@ok(OKS)
+    [..., @fail as F, ...]      -> ^F
+    [...] as OKS                -> ^@ok(OKS)
 
 # Runs `jobs` side by side. Ends with the first success in the order
 # written, as it is; fails with the list of every failure when none
 # succeeds.
 any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
   run: jobs
-    [..., @ok as W, ...]    -> ^W
-    [...] as FAILS          -> ^@fail(FAILS)
+    [..., @ok as W, ...]        -> ^W
+    [...] as FAILS              -> ^@fail(FAILS)

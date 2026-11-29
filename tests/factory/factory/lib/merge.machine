@@ -19,10 +19,7 @@ merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
   same(SEEN, NOW): $ test "$SEEN" = "$NOW"
     @ok                         -> land(NOW)
     @fail                       -> seen
-  land(NOW): [
-      "gh", "pr", "merge", "{{PR.url}}", "--{{METHOD}}",
-      "--match-head-commit", "{{NOW}}"
-    ]
+  land(NOW): ["gh", "pr", "merge", "{{PR.url}}", "--{{METHOD}}", "--match-head-commit", "{{NOW}}"]
     @ok                         -> ^@ok
 
   # Asks the person, three times at most. A no ends the merge itself, and
