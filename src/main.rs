@@ -3,8 +3,8 @@
 //! prints it, draws it or runs it, with commands as the work of its states,
 //! and the answers to its waits read on its input or given by a command. A
 //! run can save itself to a file where only waits without an answer are
-//! left, and resume from it. It also writes the machine files it is given
-//! in their layout.
+//! left, and resume from it. It also writes the machine files it is given,
+//! or that its folders hold, in their layout.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
@@ -128,18 +128,34 @@ fn main() -> ExitCode {
     }))
 }
 
-/// Writes each machine file it is given in its layout, and prints the name
-/// of each one it changed. Each file is laid out before any is written, and
-/// one that cannot be read or laid out is said with its name, and left as
-/// it is. It ends with 1 when it changed a file, so that a check can tell a
-/// file out of its layout.
-fn formatted(files: &[OsString]) -> Result<u8, Box<dyn Error>> {
-    if files.is_empty() {
-        return Err("fmt takes the machine files to lay out".into());
+/// Writes each machine file it is given, or that a folder it is given
+/// holds, in its layout, and prints the name of each one it changed. Each
+/// file is laid out before any is written, and one that cannot be read or
+/// laid out is said with its name, and left as it is. It ends with 1 when
+/// it changed a file, so that a check can tell a file out of its layout.
+fn formatted(given: &[OsString]) -> Result<u8, Box<dyn Error>> {
+    if given.is_empty() {
+        return Err("fmt takes the machine files to lay out, or folders that hold them".into());
+    }
+    let mut files = Vec::new();
+    let mut wrong = Vec::new();
+    for given in given.iter().map(Path::new) {
+        if !given.is_dir() {
+            files.push(given.to_owned());
+            continue;
+        }
+        // A folder that holds none is said, as a list of none is refused.
+        let before = files.len();
+        match held(given, &mut files) {
+            Ok(()) if files.len() == before => {
+                wrong.push(format!("{}: holds no machine file", given.display()));
+            }
+            Ok(()) => {}
+            Err(error) => wrong.push(format!("{}: {error}", given.display())),
+        }
     }
     let mut laid = Vec::new();
-    let mut wrong = Vec::new();
-    for file in files.iter().map(Path::new) {
+    for file in &files {
         let text = match fs::read_to_string(file) {
             Ok(text) => text,
             Err(error) => {
@@ -167,6 +183,23 @@ fn formatted(files: &[OsString]) -> Result<u8, Box<dyn Error>> {
         return Ok(cli_support::FAILED);
     }
     Ok(u8::from(!laid.is_empty()))
+}
+
+/// Adds the machine files that a folder holds, in it and in the folders it
+/// holds, in the order of their names: those whose name ends with
+/// `.machine`. A link to a folder is not followed.
+fn held(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            held(&path, files)?;
+        } else if path.extension() == Some("machine".as_ref()) {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// A value of the chain, as the run gives it: a whole number as a number,
