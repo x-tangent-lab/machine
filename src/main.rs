@@ -35,7 +35,7 @@ const SAVED: u8 = 75;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Described {
-    #[serde(deserialize_with = "cli_support::path")]
+    #[serde(deserialize_with = "clic::path")]
     entry: PathBuf,
     start: Option<String>,
     /// Roots of module paths, after the entry's folder.
@@ -79,17 +79,17 @@ impl Described {
 
 /// A root of module paths, from where it is written.
 #[derive(Deserialize)]
-struct Root(#[serde(deserialize_with = "cli_support::path")] PathBuf);
+struct Root(#[serde(deserialize_with = "clic::path")] PathBuf);
 
 fn placed<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<PathBuf>, D::Error> {
-    cli_support::path(data).map(Some)
+    clic::path(data).map(Some)
 }
 
 fn main() -> ExitCode {
     let verbs = [
         "check", "explore", "flatten", "fmt", "graph", "run", "resume",
     ];
-    let chain = cli_support::chain("machine", &verbs, env::args_os().skip(1));
+    let chain = clic::chain("machine", &verbs, env::args_os().skip(1));
     let status = chain.map_err(Into::into).and_then(|(verb, chain)| {
         if verb == "resume" {
             return resume(&chain);
@@ -97,7 +97,7 @@ fn main() -> ExitCode {
         if verb == "fmt" {
             return formatted(&chain);
         }
-        let described: Described = cli_support::described(&chain)?;
+        let described: Described = clic::described(&chain)?;
         let mut roots: Vec<PathBuf> = described
             .library
             .iter()
@@ -124,7 +124,7 @@ fn main() -> ExitCode {
     });
     ExitCode::from(status.unwrap_or_else(|error: Box<dyn Error>| {
         eprintln!("machine: {error}");
-        cli_support::FAILED
+        clic::FAILED
     }))
 }
 
@@ -180,7 +180,7 @@ fn formatted(given: &[OsString]) -> Result<u8, Box<dyn Error>> {
     }
     if !wrong.is_empty() {
         said(&wrong);
-        return Ok(cli_support::FAILED);
+        return Ok(clic::FAILED);
     }
     Ok(u8::from(!laid.is_empty()))
 }
