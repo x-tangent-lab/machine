@@ -73,7 +73,7 @@ machine resume run.json
 machine fmt flow.machine lib/
 ```
 
-All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. A chain of TOML files and operations, which the `cli-support` crate reads, says:
+All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. A chain of TOML files and operations, which the `clic` crate reads, says:
 
 - `entry`: the file of the machine to start, from the folder of the file that names it;
 - `start`: the machine of the entry to start, or the entry's only one;
