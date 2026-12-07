@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{Does, Flat, Position, Val};
+use crate::value::{Expr, Pat, PatField};
+use crate::{Does, Flat, Position, Rule, To, Val};
 
 /// How many moves an exploration makes at most, over all its paths.
 const MOVES: u64 = 1_000_000;
@@ -126,6 +127,13 @@ impl Flat {
     /// The arm that an outcome of a state takes, after its new names, as it
     /// is written.
     fn arm_taken(&self, state: &str, outcome: &Val) -> Option<String> {
+        self.matched_arm(state, outcome)
+            .map(|(_, arm, _)| arm.written.clone())
+    }
+
+    /// The index, rule, and post-rename outcome of the first arm that matches
+    /// `outcome` at `state`.
+    fn matched_arm(&self, state: &str, outcome: &Val) -> Option<(usize, &Rule, Val)> {
         let step = &self.states[state];
         let mut outcome = outcome.clone();
         for rename in &step.renames {
@@ -134,7 +142,7 @@ impl Flat {
                 .iter()
                 .find_map(|pattern| pattern.matches(&outcome))
             {
-                if let crate::To::Rename(expr) = &rename.to {
+                if let To::Rename(expr) = &rename.to {
                     let slots = BTreeMap::new();
                     let mut bound = bound;
                     bound.insert(crate::WHOLE.into(), outcome.clone());
@@ -146,18 +154,51 @@ impl Flat {
                 break;
             }
         }
-        let arm = step.arms.iter().find(|arm| {
+        let (index, arm) = step.arms.iter().enumerate().find(|(_, arm)| {
             arm.patterns
                 .iter()
                 .any(|pattern| pattern.matches(&outcome).is_some())
         })?;
-        Some(arm.written.clone())
+        Some((index, arm, outcome))
     }
 }
 
-/// The lists of outcomes a parallel state is tried with: each branch with
-/// its first outcome, then each outcome of each branch in turn, the others
-/// keeping their first; one list for each arm that such a list takes.
+/// How many candidate tuples the per-arm witness search checks at most.
+const SEARCH_BUDGET: usize = 4_096;
+
+/// Deduplication key for a parallel join witness: the arm it takes, plus the
+/// forwarded outcome when the arm passes a bound outcome through whole (as
+/// `all` and `any` do with `^F` and `^W`).
+fn join_key(arm_index: usize, arm: &Rule, outcome: &Val) -> (usize, Option<String>) {
+    let forwarded = match &arm.to {
+        To::Feed {
+            outcome: expr @ Expr::Bound(_),
+            ..
+        }
+        | To::End {
+            outcome: expr @ Expr::Bound(_),
+            ..
+        } => arm
+            .patterns
+            .iter()
+            .find_map(|pattern| pattern.matches(outcome))
+            .map(|mut bound| {
+                bound.insert(crate::WHOLE.into(), outcome.clone());
+                let slots = BTreeMap::new();
+                expr.eval(&crate::Scope {
+                    slots: &slots,
+                    bound: &bound,
+                })
+                .to_string()
+            }),
+        _ => None,
+    };
+    (arm_index, forwarded)
+}
+
+/// The lists of outcomes a parallel state is tried with: cheap structural
+/// combinations first (all-first, single-branch deviations, and all-same-head
+/// tuples), then arm-guided witness synthesis for any arm still uncovered.
 fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
     let Some(first) = ends
         .iter()
@@ -166,25 +207,224 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
     else {
         return Vec::new();
     };
-    let mut lists = vec![first.clone()];
+    let mut candidates = vec![first.clone()];
     for (branch, outcomes) in ends.iter().enumerate() {
         for outcome in outcomes.iter().skip(1) {
             let mut list = first.clone();
             list[branch] = outcome.clone();
-            lists.push(list);
+            candidates.push(list);
         }
     }
-    let mut taken = BTreeSet::new();
+    // All-same-head tuples immediately hit uniform multi-branch cases such as
+    // every branch failing in `any(a & b & ...)`.
+    let mut heads = Vec::new();
+    for outcomes in ends {
+        for outcome in outcomes {
+            if let Val::Outcome { head, .. } = outcome
+                && !heads.contains(head)
+            {
+                heads.push(head.clone());
+            }
+        }
+    }
+    for head in &heads {
+        let list: Vec<Val> = ends
+            .iter()
+            .map(|outcomes| {
+                outcomes
+                    .iter()
+                    .find(|outcome| matches!(outcome, Val::Outcome { head: h, .. } if h == head))
+                    .unwrap_or(&outcomes[0])
+                    .clone()
+            })
+            .collect();
+        candidates.push(list);
+    }
+
+    let mut taken: BTreeSet<(usize, Option<String>)> = BTreeSet::new();
+    let mut covered_arms: BTreeSet<usize> = BTreeSet::new();
     let mut joins = Vec::new();
-    for list in lists.into_iter().take(JOINS) {
+    for list in candidates {
+        if joins.len() >= JOINS {
+            break;
+        }
         let list = Val::List(list);
-        if let Some(arm) = flat.arm_taken(state, &list)
-            && taken.insert(arm)
-        {
-            joins.push(list);
+        if let Some((arm_index, arm, renamed)) = flat.matched_arm(state, &list) {
+            covered_arms.insert(arm_index);
+            if taken.insert(join_key(arm_index, arm, &renamed)) {
+                joins.push(list);
+            }
+        }
+    }
+
+    // For any arm still uncovered, synthesize a witness tuple directly from its
+    // patterns and the exclusions implied by earlier arms.
+    let step = &flat.states[state];
+    for (arm_index, arm) in step.arms.iter().enumerate() {
+        if joins.len() >= JOINS {
+            break;
+        }
+        if covered_arms.contains(&arm_index) {
+            continue;
+        }
+        if let Some(witness) = find_arm_witness(flat, state, ends, arm_index, arm) {
+            let list = Val::List(witness);
+            if let Some((matched, rule, renamed)) = flat.matched_arm(state, &list) {
+                covered_arms.insert(matched);
+                if taken.insert(join_key(matched, rule, &renamed)) {
+                    joins.push(list);
+                }
+            }
         }
     }
     joins
+}
+
+/// Searches for a branch-outcome tuple that reaches `target_arm` at `state`.
+fn find_arm_witness(
+    flat: &Flat,
+    state: &str,
+    ends: &[Vec<Val>],
+    target_arm: usize,
+    arm: &Rule,
+) -> Option<Vec<Val>> {
+    let step = &flat.states[state];
+    let no_renames = step.renames.is_empty();
+    let mut forbidden_fields: Vec<&PatField> = Vec::new();
+    if no_renames {
+        for earlier in &step.arms[..target_arm] {
+            for pattern in &earlier.patterns {
+                if let Pat::List { fields, .. } = pattern
+                    && let [PatField::Rest, found, PatField::Rest] = fields.as_slice()
+                {
+                    forbidden_fields.push(found);
+                }
+            }
+        }
+    }
+    let allowed = |val: &Val| -> bool {
+        !forbidden_fields
+            .iter()
+            .any(|field| field_matches(field, val))
+    };
+
+    for pattern in &arm.patterns {
+        if no_renames && matches!(pattern, Pat::Outcome { .. } | Pat::Kind { .. }) {
+            continue;
+        }
+        let mut budget = SEARCH_BUDGET;
+        if no_renames && let Pat::List { fields, .. } = pattern {
+            if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
+                for pivot in 0..ends.len() {
+                    let matching: Vec<&Val> = ends[pivot]
+                        .iter()
+                        .filter(|val| allowed(val) && field_matches(found, val))
+                        .collect();
+                    if matching.is_empty() {
+                        continue;
+                    }
+                    let mut domains: Vec<Vec<&Val>> = ends
+                        .iter()
+                        .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
+                        .collect();
+                    domains[pivot] = matching;
+                    if let Some(found) =
+                        search_witness(flat, state, target_arm, &domains, &mut budget)
+                    {
+                        return Some(found);
+                    }
+                }
+                continue;
+            }
+            let Some(aligned) = crate::types::align(fields, ends.len()) else {
+                continue;
+            };
+            let mut domains: Vec<Vec<&Val>> = ends
+                .iter()
+                .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
+                .collect();
+            for (field, at) in fields.iter().zip(&aligned) {
+                if let Some(branch) = *at {
+                    domains[branch].retain(|val| field_matches(field, val));
+                }
+            }
+            if let Some(found) = search_witness(flat, state, target_arm, &domains, &mut budget) {
+                return Some(found);
+            }
+            continue;
+        }
+        let domains: Vec<Vec<&Val>> = ends
+            .iter()
+            .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
+            .collect();
+        if let Some(found) = search_witness(flat, state, target_arm, &domains, &mut budget) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Bounded backtracking search over per-branch outcome domains for a tuple that
+/// takes `target_arm`.
+fn search_witness(
+    flat: &Flat,
+    state: &str,
+    target_arm: usize,
+    domains: &[Vec<&Val>],
+    budget: &mut usize,
+) -> Option<Vec<Val>> {
+    if domains.iter().any(Vec::is_empty) {
+        return None;
+    }
+    fn dfs(
+        flat: &Flat,
+        state: &str,
+        target_arm: usize,
+        domains: &[Vec<&Val>],
+        current: &mut Vec<Val>,
+        budget: &mut usize,
+    ) -> Option<Vec<Val>> {
+        if *budget == 0 {
+            return None;
+        }
+        let branch = current.len();
+        if branch == domains.len() {
+            *budget -= 1;
+            let list = Val::List(current.clone());
+            if let Some((index, _, _)) = flat.matched_arm(state, &list)
+                && index == target_arm
+            {
+                return Some(current.clone());
+            }
+            return None;
+        }
+        for value in &domains[branch] {
+            current.push((*value).clone());
+            if let Some(found) = dfs(flat, state, target_arm, domains, current, budget) {
+                return Some(found);
+            }
+            current.pop();
+            if *budget == 0 {
+                return None;
+            }
+        }
+        None
+    }
+    let mut current = Vec::with_capacity(domains.len());
+    dfs(flat, state, target_arm, domains, &mut current, budget)
+}
+
+fn field_matches(field: &PatField, value: &Val) -> bool {
+    match field {
+        PatField::Literal(literal) => literal == value,
+        PatField::Any | PatField::Rest => true,
+        PatField::Bind { reading: None, .. } => true,
+        PatField::Bind {
+            reading: Some(reading),
+            ..
+        } => reading.read(value).is_some(),
+        PatField::Pattern(pattern) => pattern.matches(value).is_some(),
+    }
 }
 
 /// An exploration under way.

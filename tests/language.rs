@@ -1477,3 +1477,116 @@ top = bad(ok-only)
         "{wrong}"
     );
 }
+
+/// Exploring reaches multi-branch parallel outcomes: all-fail in `any`,
+/// distinct failures forwarded through `all`, and custom multi-branch list
+/// patterns requiring simultaneous non-first outcomes.
+#[test]
+fn explore_reaches_multi_branch_parallel_arms() {
+    // `any(a & b & c)` must reach its all-fail arm and end `^@fail(none)`.
+    let any_all_fail = loaded(
+        r#"
+use std: any
+
+check(NAME) = $ check "$NAME"
+
+some -> @ok(...) | @fail(none)
+  run: any(check(NAME = a & b & c))
+    @ok as W                    -> ^W
+    @fail                       -> ^@fail(none)
+"#,
+        "some",
+        &[],
+    );
+    let found = any_all_fail.explore();
+    assert!(found.ends.contains_key("^W"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(none)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // `all(a & b)` with distinct failure values reaches both caller arms.
+    let all_distinct = loaded(
+        r#"
+use std: all
+
+a -> @ok | @fail(a)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(a)
+
+b -> @ok | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(b)
+
+top -> @ok | @fail(a) | @fail(b)
+  run: all(a & b)
+    @ok                         -> ^@ok
+    @fail(a)                    -> ^@fail(a)
+    @fail(b)                    -> ^@fail(b)
+"#,
+        "top",
+        &[],
+    );
+    let found = all_distinct.explore();
+    assert!(found.ends.contains_key("^@ok"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(a)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(b)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // Multi-branch positional pattern requiring simultaneous non-first
+    // outcomes plus fallback after overlapping earlier arms.
+    let positional = loaded(
+        r#"
+step(NAME) = $ run "$NAME"
+
+top -> @ok(mixed) | @ok(either) | @fail(both)
+  run: step(NAME = a & b & c & d)
+    [@ok, @fail, @ok, @fail]    -> ^@ok(mixed)
+    [@ok, *, *, *]              -> ^@ok(either)
+    [*, @ok, *, *]              -> ^@ok(either)
+    [*, *, @ok, *]              -> ^@ok(either)
+    [*, *, *, @ok]              -> ^@ok(either)
+    [*, *, *, *]                -> ^@fail(both)
+"#,
+        "top",
+        &[],
+    );
+    let found = positional.explore();
+    assert!(found.ends.contains_key("^@ok(mixed)"), "{found:?}");
+    assert!(found.ends.contains_key("^@ok(either)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(both)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // Many parallel branches in `any` must stay fast (no 2^N blowup) while
+    // still reaching the all-fail arm.
+    let many = loaded(
+        r#"
+use std: any
+
+job(NAME) = $ run "$NAME"
+
+top -> @ok(...) | @fail(none)
+  run: any(job(NAME = a & b & c & d & e & f & g & h & i & j & k & l))
+    @ok as W                    -> ^W
+    @fail                       -> ^@fail(none)
+"#,
+        "top",
+        &[],
+    );
+    let many_found = many.explore();
+    assert!(many_found.ends.contains_key("^W"), "{many_found:?}");
+    assert!(
+        many_found.ends.contains_key("^@fail(none)"),
+        "{many_found:?}"
+    );
+    assert!(many_found.unreached.is_empty(), "{many_found:?}");
+    assert!(many_found.untaken.is_empty(), "{many_found:?}");
+    assert!(many_found.refused.is_empty(), "{many_found:?}");
+    assert!(!many_found.cut_short, "{many_found:?}");
+}
