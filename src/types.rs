@@ -415,7 +415,7 @@ pub(crate) fn value_ty(value: &Val) -> Ty {
 
 /// Where each field of a pattern stands among this many values: `None` for
 /// `...`, and no alignment at all when the counts cannot agree.
-fn align(fields: &[PatField], count: usize) -> Option<Vec<Option<usize>>> {
+pub(crate) fn align(fields: &[PatField], count: usize) -> Option<Vec<Option<usize>>> {
     let rest = fields.iter().position(|field| *field == PatField::Rest);
     match rest {
         None => (fields.len() == count).then(|| (0..count).map(Some).collect()),
