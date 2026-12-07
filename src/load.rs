@@ -236,10 +236,25 @@ impl<'a> Loading<'a> {
                         .cloned()
                         .expect("a module has a name")
                 });
-                if let Some(Name::Definition(..)) = names.get(&alias) {
-                    self.wrong.push(format!(
-                        "{file}:{line}: `{alias}` names a module and a definition"
-                    ));
+                match names.get(&alias) {
+                    Some(Name::Definition(..)) => {
+                        self.wrong.push(format!(
+                            "{file}:{line}: `{alias}` names a module and a definition"
+                        ));
+                        continue;
+                    }
+                    Some(Name::Module(first)) => {
+                        let message = if *first == found {
+                            format!("`{alias}` is imported twice")
+                        } else {
+                            let first = self.module_name(*first);
+                            let second = self.module_name(found);
+                            format!("{alias} names two things: {first} and {second}")
+                        };
+                        self.wrong.push(format!("{file}:{line}: {message}"));
+                        continue;
+                    }
+                    None => {}
                 }
                 names.insert(alias, Name::Module(found));
                 continue;
