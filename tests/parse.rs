@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use machine::syntax::{
-    Argument, Body, Cap, Definition, Ending, Head, Literal, MachineDefinition, Module, Parameter,
-    Pattern, PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
+    Argument, Body, Cap, Definition, Ending, Head, Limit, Literal, MachineDefinition, Module,
+    Parameter, Pattern, PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
 };
 use machine::{ParseError, parse};
 use serde_json::json;
@@ -118,7 +118,7 @@ fn a_machine_reads_as_its_states_arms_and_inner_machines() {
         about,
         &json!("Merge #{{PR.number}} at {{SEEN}}? Answer \"merge\" or \"no\".")
     );
-    assert_eq!(*limit, Some(Duration::from_secs(86_400)));
+    assert_eq!(*limit, Some(Limit::Duration(Duration::from_secs(86_400))));
     assert!(matches!(
         &ask.arms[1].target,
         Target::End { levels: 2, ending: Some(Ending::Outcome { head: Head::Fail, values }) }
@@ -492,4 +492,54 @@ fn what_cannot_be_read_is_said_with_its_line() {
     let wrong = refused("a = f(-10m)\n");
     assert_eq!(wrong.line, 1);
     assert!(wrong.message.contains("not a whole number"));
+
+    // State time limits (literal and variable), variable wait limits, bare
+    // duration values, and `!` early-exit arms parse into the expected AST.
+    let timed = parse(
+        r#"
+timed(MAX: Number = 2, LIMIT = 10m, WAIT_FOR = 5m) -> @ok | @fail(...)
+  run[MAX] LIMIT: $ true
+    @ok                         -> fixed
+    @timeout                    -> ^@fail(slow)
+    @exhausted                  -> ^@fail(done)
+    @fail as F                  -> ^F
+  fixed 30s: $ true
+    @ok                         -> ask
+    @fail                       -> ^@fail(bad)
+  ask: ? "Proceed?" WAIT_FOR
+    @ok                         -> par
+    @fail                       -> ^@fail(no)
+  par: run-a & run-b
+    ![..., @fail as F, ...]     -> ^F
+    [...]                       -> ^@ok
+"#,
+    )
+    .unwrap();
+    let m = machine(&timed, "timed");
+    assert!(matches!(
+        &m.parameters[1],
+        Parameter::Value {
+            name,
+            default: Some(Term::Text(text)),
+            ..
+        } if name == "LIMIT" && text == "10m"
+    ));
+    let Body::States(states) = &m.body else {
+        panic!("states")
+    };
+    assert_eq!(states.states[0].cap, Some(Cap::Value("MAX".into())));
+    assert_eq!(states.states[0].limit, Some(Limit::Value("LIMIT".into())));
+    assert_eq!(
+        states.states[1].limit,
+        Some(Limit::Duration(Duration::from_secs(30)))
+    );
+    assert!(matches!(
+        &states.states[2].step,
+        Step::Wait {
+            limit: Some(Limit::Value(name)),
+            ..
+        } if name == "WAIT_FOR"
+    ));
+    assert!(states.states[3].arms[0].early);
+    assert!(!states.states[3].arms[1].early);
 }

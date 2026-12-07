@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use machine::syntax::{
-    Arm, Body, Definition, Ending, Head, MachineDefinition, Module, Pattern, Place,
+    Arm, Body, Definition, Ending, Head, Limit, MachineDefinition, Module, Pattern, Place,
     StateDefinition, States, Step, Target, Term, TypeExpression,
 };
 use machine::{format, format_module, parse};
@@ -174,11 +174,13 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
                         name: "ask".into(),
                         parameters: Vec::new(),
                         cap: None,
+                        limit: None,
                         step: Step::Wait {
                             about: json!("Line 1\n\"quoted\" and \\slash\\"),
-                            limit: Some(Duration::from_millis(5_400_500)),
+                            limit: Some(Limit::Duration(Duration::from_millis(5_400_500))),
                         },
                         arms: vec![Arm {
+                            early: false,
                             patterns: vec![Pattern::Anything { bind: None }],
                             target: Target::State {
                                 name: "run".into(),
@@ -192,11 +194,13 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
                         name: "run".into(),
                         parameters: Vec::new(),
                         cap: None,
+                        limit: None,
                         step: Step::Run(Term::Side(vec![
                             Term::Sequence(vec![Term::Unit, Term::Unit]),
                             Term::Unit,
                         ])),
                         arms: vec![Arm {
+                            early: false,
                             patterns: vec![Pattern::Anything { bind: None }],
                             target: Target::End {
                                 levels: 1,
@@ -282,4 +286,29 @@ offset(N: Number = -5) -> @ok(-1) | @fail(-2)
 ";
     assert_eq!(format(neg).unwrap(), neg);
     assert_eq!(format_module(&parse(neg).unwrap()).unwrap(), neg);
+
+    // Work state limits, variable wait limits, bare duration defaults, and `!`
+    // early arms round-trip through format and format_module.
+    let timed = "\
+timed(MAX: Number = 2, LIMIT = 10m, WAIT = 1h) -> @ok | @fail(...)
+  run[MAX] LIMIT: $ true
+    @ok                         -> fixed
+    @timeout                    -> ^@fail(slow)
+    @exhausted                  -> ^@fail(done)
+    @fail as F                  -> ^F
+  fixed 30s: $ true
+    @ok                         -> ask
+    @fail                       -> ^@fail(bad)
+  ask: ? \"Proceed?\" WAIT
+    @ok                         -> par
+    @fail                       -> ^@fail(no)
+  par: a & b
+    ![..., @fail as F, ...]     -> ^F
+    [...]                       -> ^@ok
+";
+    assert_eq!(format(timed).unwrap(), timed);
+    let parsed_timed = parse(timed).unwrap();
+    let reprinted = format_module(&parsed_timed).unwrap();
+    assert_eq!(parse(&reprinted).unwrap(), parsed_timed);
+    assert_eq!(format(&reprinted).unwrap(), reprinted);
 }
