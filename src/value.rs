@@ -65,6 +65,27 @@ impl Val {
         }
     }
 
+    /// The value as native JSON for `Work::Data` and `Wait.about`: records
+    /// serialize as plain objects of their fields (matching
+    /// `Reading::read_json`), numbers as JSON numbers, and lists as JSON arrays.
+    pub fn to_data_json(&self) -> Value {
+        match self {
+            Val::Text(text) => Value::String(text.clone()),
+            Val::Number(number) => Value::Number((*number).into()),
+            Val::List(list) => Value::Array(list.iter().map(Val::to_data_json).collect()),
+            Val::Record { fields, .. } => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.to_data_json()))
+                    .collect(),
+            ),
+            Val::Outcome { head, values } => serde_json::json!({
+                "kind": head_name(head),
+                "values": values.iter().map(Val::to_data_json).collect::<Vec<_>>(),
+            }),
+        }
+    }
+
     /// Reads a value from the JSON that [`Val::to_json`] writes.
     pub fn from_json(json: &Value) -> Result<Val, String> {
         Ok(match json {
@@ -613,6 +634,8 @@ pub fn fill(pieces: &[Piece], scope: &Scope) -> String {
 #[serde(rename_all = "kebab-case")]
 pub enum Data {
     Text(Vec<Piece>),
+    /// A standalone `"{{EXPR}}"` JSON slot filled with the value's native JSON.
+    Value(Expr),
     Other(Value),
     List(Vec<Data>),
     Object(Vec<(String, Data)>),
@@ -623,6 +646,7 @@ impl Data {
     pub fn fill(&self, scope: &Scope) -> Value {
         match self {
             Data::Text(pieces) => Value::String(fill(pieces, scope)),
+            Data::Value(expr) => expr.eval(scope).to_data_json(),
             Data::Other(value) => value.clone(),
             Data::List(list) => Value::Array(list.iter().map(|data| data.fill(scope)).collect()),
             Data::Object(object) => Value::Object(
@@ -643,6 +667,7 @@ impl Data {
                     }
                 }
             }
+            Data::Value(expr) => expr.missing(into),
             Data::Other(_) => {}
             Data::List(list) => list.iter().for_each(|data| data.missing(into)),
             Data::Object(object) => object.iter().for_each(|(_, data)| data.missing(into)),
