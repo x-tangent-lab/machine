@@ -248,6 +248,29 @@ Empty `environment`, empty `answers`, and `None` `limit` are omitted.
 
 ---
 
+## Diagnostics (`Diagnostic` and `ParseError`)
+
+Structured diagnostics returned by `Program::load`, `Program::of`, `Program::flatten`, `Program::check_all`, and `Flat::check` serialize as:
+
+```json
+{
+  "file": "entry.machine",
+  "line": 5,
+  "message": "look can end with @fail(...), which no arm takes"
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `file` | string | Optional; source file path for load/flatten diagnostics. |
+| `line` | integer | Optional; 1-indexed source line number when known. |
+| `state` | string | Optional; flat state name for `Flat::check` diagnostics. |
+| `message` | string | Human-readable description of the problem. |
+
+`ParseError` serializes as `{"line": <usize>, "message": "<string>"}`.
+
+---
+
 ## CLI Wire Formats
 
 ### NDJSON Event Lines (`machine run` / `machine resume`)

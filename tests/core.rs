@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use machine::syntax::Head;
 use machine::{
-    At, Does, Doing, Exploration, Flat, Position, Program, SCHEMA_VERSION, Stopped, Task, Val,
-    format, format_module, parse,
+    At, Diagnostic, Does, Doing, Exploration, Flat, ParseError, Position, Program, SCHEMA_VERSION,
+    Stopped, Task, Val, format, format_module, parse,
 };
 
 #[test]
@@ -39,13 +39,13 @@ flow(TARGET) -> @ok(...) | @fail(Text)
 
     let modules = BTreeMap::from([(PathBuf::from("lib.machine"), lib)]);
     let program = Program::of(entry, &modules).unwrap();
-    assert_eq!(program.check_all(&BTreeMap::new()), Vec::<String>::new());
+    assert!(program.check_all(&BTreeMap::new()).is_empty());
 
     // Missing TARGET is checkable, and caught by `check_runnable` in pure core.
     let unrunnable = program.flatten(Some("flow"), &BTreeMap::new()).unwrap();
     assert_eq!(unrunnable.machine(), "flow");
     assert_eq!(unrunnable.item(), None);
-    assert_eq!(unrunnable.check(), Vec::<String>::new());
+    assert!(unrunnable.check().is_empty());
     assert_eq!(
         unrunnable.check_runnable(),
         Err(Stopped::Missing {
@@ -62,7 +62,7 @@ flow(TARGET) -> @ok(...) | @fail(Text)
             &BTreeMap::from([("TARGET".into(), Val::Text("api".into()))]),
         )
         .unwrap();
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
     assert_eq!(flat.check_runnable(), Ok(()));
     assert!(flat.graph().contains("limit 5s"));
     let found = flat.explore();
@@ -184,5 +184,48 @@ flow(TARGET) -> @ok(...) | @fail(Text)
     assert_eq!(
         serde_json::from_value::<Exploration>(exp_val).unwrap(),
         found
+    );
+
+    // Structured diagnostics preserve exact file/line/state/message fields and
+    // round-trip through JSON alongside `ParseError`.
+    let bad_arm = parse("top -> @ok\n  run: $ true\n    @ok -> ^@ok\n").unwrap();
+    let refusals = Program::of(bad_arm, &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap_err();
+    assert_eq!(refusals.diagnostics().len(), 1);
+    let d = &refusals.diagnostics()[0];
+    assert_eq!(d.file.as_deref(), Some("entry.machine"));
+    assert_eq!(d.line, Some(2));
+    assert_eq!(d.state, None);
+    assert!(d.message.contains("no arm takes"), "{d}");
+    assert_eq!(d.to_string(), format!("entry.machine:2: {}", d.message));
+    assert_eq!(
+        serde_json::from_value::<Diagnostic>(serde_json::to_value(d).unwrap()).unwrap(),
+        *d
+    );
+
+    let uncapped =
+        parse("top -> @ok\n  spin: $ true\n    @ok -> spin\n    @fail -> ^@ok\n").unwrap();
+    let loop_flat = Program::of(uncapped, &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap();
+    let check_diags = loop_flat.check();
+    assert_eq!(check_diags.len(), 1);
+    let cd = &check_diags[0];
+    assert_eq!(cd.file, None);
+    assert_eq!(cd.line, None);
+    assert_eq!(cd.state.as_deref(), Some("spin"));
+    assert!(cd.message.contains("can go round for ever"), "{cd}");
+    assert_eq!(
+        serde_json::from_value::<Diagnostic>(serde_json::to_value(cd).unwrap()).unwrap(),
+        *cd
+    );
+
+    let parse_err = parse("top = (\n").unwrap_err();
+    assert_eq!(
+        serde_json::from_value::<ParseError>(serde_json::to_value(&parse_err).unwrap()).unwrap(),
+        parse_err
     );
 }
