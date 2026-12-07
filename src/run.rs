@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::Head;
-use crate::{At, Does, Doing, Flat, Position, Refused, Task, Val, Work};
+use crate::{At, Does, Doing, Flat, Position, Refused, Task, Val, VisitChain, Work};
 
 /// Which output stream of a command produced a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,9 +330,15 @@ impl Flat {
         thread::scope(|scope| {
             let (done, results) = mpsc::channel();
             let mut position = from;
-            // The states whose task was started and has not ended with an
-            // outcome, and counts of currently executing work vs wait threads.
-            let mut started: BTreeSet<String> = BTreeSet::new();
+            // Active tasks mapped to their unique generation id, visit-chain
+            // key, and task-local cancellation handle.
+            struct ActiveTask {
+                id: u64,
+                key: VisitChain,
+                cancel: Cancel,
+            }
+            let mut next_id = 0u64;
+            let mut started: BTreeMap<String, ActiveTask> = BTreeMap::new();
             let mut running_work = 0usize;
             let mut running_waits = 0usize;
             loop {
@@ -345,10 +351,11 @@ impl Flat {
                     }
                     At::Pending(tasks) => tasks,
                 };
+                let keys = self.task_keys(&position);
                 let mut wait_batch = Vec::new();
                 let mut work_batch = Vec::new();
                 for task in tasks {
-                    if started.contains(&task.state) {
+                    if started.contains_key(&task.state) {
                         continue;
                     }
                     if matches!(task.doing, Doing::Wait { .. }) {
@@ -359,15 +366,27 @@ impl Flat {
                 }
                 let concurrent_work = running_work + work_batch.len() > 1;
                 for task in wait_batch {
-                    started.insert(task.state.clone());
+                    next_id += 1;
+                    let id = next_id;
+                    let task_cancel = root_cancel.child();
+                    let key = keys.get(&task.state).cloned().unwrap_or_default();
+                    started.insert(
+                        task.state.clone(),
+                        ActiveTask {
+                            id,
+                            key,
+                            cancel: task_cancel.clone(),
+                        },
+                    );
                     running_waits += 1;
                     let told = Told {
+                        id,
                         state: task.state.clone(),
                         is_work: false,
                         done: Some(done.clone()),
                     };
                     let ctx = Context {
-                        cancel: root_cancel.child(),
+                        cancel: task_cancel,
                         concurrent: false,
                     };
                     let wait = &wait;
@@ -377,15 +396,27 @@ impl Flat {
                     });
                 }
                 for task in work_batch {
-                    started.insert(task.state.clone());
+                    next_id += 1;
+                    let id = next_id;
+                    let task_cancel = root_cancel.child();
+                    let key = keys.get(&task.state).cloned().unwrap_or_default();
+                    started.insert(
+                        task.state.clone(),
+                        ActiveTask {
+                            id,
+                            key,
+                            cancel: task_cancel.clone(),
+                        },
+                    );
                     running_work += 1;
                     let told = Told {
+                        id,
                         state: task.state.clone(),
                         is_work: true,
                         done: Some(done.clone()),
                     };
                     let ctx = Context {
-                        cancel: root_cancel.child(),
+                        cancel: task_cancel,
                         concurrent: concurrent_work,
                     };
                     let work = &work;
@@ -397,7 +428,7 @@ impl Flat {
                 if running_work + running_waits == 0 {
                     return Ok(Ran::Waiting(position));
                 }
-                let (state, is_work, ending) =
+                let (id, state, is_work, ending) =
                     results.recv().expect("each task tells how it ended");
                 if is_work {
                     running_work -= 1;
@@ -407,13 +438,43 @@ impl Flat {
                 if root_cancel.is_cancelled() {
                     return Err(Stopped::Cancelled(Box::new(position)));
                 }
+                if !started.get(&state).is_some_and(|active| active.id == id) {
+                    // Task was already cancelled after an early-exit arm; ignore its outcome.
+                    continue;
+                }
                 let outcome = match ending {
                     Ending::Outcome(outcome) => outcome,
                     Ending::Unanswered => continue,
-                    Ending::Panicked => panic!("the task of the state `{state}` panicked"),
+                    Ending::Panicked => {
+                        for active in started.into_values() {
+                            active.cancel.cancel();
+                        }
+                        panic!("the task of the state `{state}` panicked");
+                    }
                 };
                 started.remove(&state);
-                position = self.next(&position, &state, &outcome)?;
+                position = match self.next(&position, &state, &outcome) {
+                    Ok(position) => position,
+                    Err(refused) => {
+                        for active in started.into_values() {
+                            active.cancel.cancel();
+                        }
+                        return Err(refused.into());
+                    }
+                };
+                // Cancel any active tasks no longer present under the same visit
+                // instance in the new position (e.g. after an early-exit `!` arm
+                // exited or restarted a parallel state).
+                let still_pending = self.task_keys(&position);
+                let obsolete: Vec<(String, Cancel)> = started
+                    .iter()
+                    .filter(|(name, active)| still_pending.get(*name) != Some(&active.key))
+                    .map(|(name, active)| (name.clone(), active.cancel.clone()))
+                    .collect();
+                for (name, cancel) in obsolete {
+                    started.remove(&name);
+                    cancel.cancel();
+                }
             }
         })
     }
@@ -518,16 +579,17 @@ enum Ending {
 
 /// Tells how the task of a state ended, or, when it panicked, that it did.
 struct Told {
+    id: u64,
     state: String,
     is_work: bool,
-    done: Option<Sender<(String, bool, Ending)>>,
+    done: Option<Sender<(u64, String, bool, Ending)>>,
 }
 
 impl Told {
     fn tell(mut self, outcome: Option<Val>) {
         if let Some(done) = self.done.take() {
             let ending = outcome.map_or(Ending::Unanswered, Ending::Outcome);
-            let _ = done.send((self.state.clone(), self.is_work, ending));
+            let _ = done.send((self.id, self.state.clone(), self.is_work, ending));
         }
     }
 }
@@ -536,7 +598,7 @@ impl Drop for Told {
     fn drop(&mut self) {
         // It is dropped without having told only when its task panicked.
         if let Some(done) = self.done.take() {
-            let _ = done.send((self.state.clone(), self.is_work, Ending::Panicked));
+            let _ = done.send((self.id, self.state.clone(), self.is_work, Ending::Panicked));
         }
     }
 }
@@ -671,7 +733,7 @@ impl Running {
         if let Some(outcome) = outcome {
             command.env("MACHINE_OUTCOME", outcome.to_json().to_string());
         }
-        match self.started(command, task, number, &format!(".{when}"), options) {
+        match self.started(command, task, number, &format!(".{when}"), None, options) {
             Val::Outcome { head: Head::Ok, .. } => {}
             Val::Outcome { values, .. } => {
                 let status = values.first().map(Val::to_string).unwrap_or_default();
@@ -710,7 +772,7 @@ impl Running {
             command.current_dir(dir);
         }
         command.envs(environment.iter().map(|(name, value)| (name, value)));
-        self.started(command, task, number, "", options)
+        self.started(command, task, number, "", task.limit, options)
     }
 
     /// Starts a program, and gives its outcome: what it wrote, kept, shown
@@ -721,6 +783,7 @@ impl Running {
         task: &Task,
         number: Option<u32>,
         kind: &str,
+        limit: Option<Duration>,
         options: &ShellOptions<'_>,
     ) -> Val {
         if options.cancel.is_some_and(Cancel::is_cancelled) {
@@ -739,7 +802,7 @@ impl Running {
             }
         };
         match command.spawn() {
-            Ok(child) => finished(child, &task.state, self.show, logs, options),
+            Ok(child) => finished(child, &task.state, self.show, logs, limit, options),
             Err(error) => refused(127, &error.to_string()),
         }
     }
@@ -794,6 +857,7 @@ fn finished(
     state: &str,
     show: bool,
     logs: Option<(File, File)>,
+    limit: Option<Duration>,
     options: &ShellOptions<'_>,
 ) -> Val {
     let pgid = i32::try_from(child.id()).unwrap_or(0);
@@ -807,16 +871,44 @@ fn finished(
     };
     let stdout = child.stdout.take().expect("the output of the program");
     let stderr = child.stderr.take().expect("the errors of the program");
-    let (status, output_bytes, errors_bytes) = thread::scope(|scope| {
+    let (timed_out, status, output_bytes, errors_bytes) = thread::scope(|scope| {
         let out_handle = scope
             .spawn(move || drain_stream(stdout, Stream::Stdout, state, show, output_log, options));
         let err_handle = scope
             .spawn(move || drain_stream(stderr, Stream::Stderr, state, show, errors_log, options));
-        let status = child.wait();
+        let (timed_out, status) = match limit {
+            None => (false, child.wait()),
+            Some(duration) => {
+                let deadline = Instant::now() + duration;
+                let mut timed_out = false;
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => {
+                            if options.cancel.is_some_and(Cancel::is_cancelled) {
+                                break child.wait();
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                timed_out = true;
+                                unix::terminate_child_group(&mut child);
+                                break child.wait();
+                            }
+                            thread::sleep((deadline - now).min(Duration::from_millis(10)));
+                        }
+                        Err(error) => break Err(error),
+                    }
+                };
+                (timed_out, status)
+            }
+        };
         let output_bytes = out_handle.join().unwrap_or_default();
         let errors_bytes = err_handle.join().unwrap_or_default();
-        (status, output_bytes, errors_bytes)
+        (timed_out, status, output_bytes, errors_bytes)
     });
+    if timed_out {
+        return Val::outcome(Head::Timeout, Vec::new());
+    }
     let output = text(output_bytes);
     let errors = text(errors_bytes);
     match status {

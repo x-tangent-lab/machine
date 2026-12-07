@@ -340,7 +340,7 @@ impl<'p> Expanding<'p> {
                         run.place,
                         &run.name,
                     );
-                    let (does, work_space) =
+                    let (does, work_space, missing_limit) =
                         self.work(written, &run.scope, &machine.name, module, machine.place);
                     if let Some(header) = &machine.ends {
                         let header = self.space(header, module);
@@ -356,6 +356,9 @@ impl<'p> Expanding<'p> {
                         }
                     }
                     let mut step = plain(does);
+                    if let Some(name) = missing_limit {
+                        step.missing.insert(name);
+                    }
                     step.samples = samples(&work_space, &renames, &arms);
                     step.renames = renames;
                     step.arms = arms;
@@ -485,6 +488,7 @@ impl<'p> Expanding<'p> {
             let (expr, ty) = self.ending(&rename.to, &scope, place, &matched);
             let patterns: Vec<Pat> = compiled.iter().map(|(pat, _)| pat.clone()).collect();
             rules.push(Rule {
+                early: false,
                 patterns,
                 written: format!(
                     "{} -> {}",
@@ -796,6 +800,15 @@ impl<'p> Expanding<'p> {
                 },
             );
         }
+        for arm in &body.shared {
+            if arm.early {
+                self.refuse(
+                    module,
+                    arm.place,
+                    "early arms (`!`) belong on a parallel state, not as shared arms",
+                );
+            }
+        }
         let mut shared_reached = vec![false; body.shared.len()];
         for (index, state) in body.states.iter().enumerate() {
             if index == 0 && !state.parameters.is_empty() {
@@ -911,7 +924,7 @@ impl<'p> Expanding<'p> {
             }
         }
         // What it does, and what it ends with.
-        let (does, mut space, declared) = match &state.step {
+        let (does, mut space, declared, mut missing_limit) = match &state.step {
             Written::Run(term) => {
                 let declared = self.declared_term_space(term, &seen, module, state.place);
                 let plan = self.plan(term, &seen, module, state.place);
@@ -931,14 +944,46 @@ impl<'p> Expanding<'p> {
                         (Does::Call { start }, space)
                     }
                 };
-                (does, space, declared)
+                (does, space, declared, None)
             }
             written => {
-                let (does, space) = self.work(written, &seen, &state.name, module, state.place);
-                (does, space, None)
+                let (does, space, missing_limit) =
+                    self.work(written, &seen, &state.name, module, state.place);
+                (does, space, None, missing_limit)
             }
         };
         let mut reach = declared.unwrap_or_else(|| space.clone());
+        let step_limit = match &state.limit {
+            None => None,
+            Some(limit) => match &state.step {
+                Written::Wait { .. } => {
+                    self.refuse(
+                        module,
+                        state.place,
+                        "put a wait's time limit after `? …`, not on the state header",
+                    );
+                    None
+                }
+                Written::Run(_) => {
+                    self.refuse(
+                        module,
+                        state.place,
+                        "a time limit applies to work states (`$`, `[…]`, `{…}`), not calls or parallel lists",
+                    );
+                    None
+                }
+                Written::Command(_) | Written::Arguments(_) | Written::Data(_) => {
+                    let (resolved, missing_name) =
+                        self.resolve_limit(limit, &seen, module, state.place);
+                    if let Some(missing_name) = missing_name {
+                        missing_limit = Some(missing_name);
+                    }
+                    space.add(Space::outcome(Head::Timeout, Vec::new()));
+                    reach.add(Space::outcome(Head::Timeout, Vec::new()));
+                    resolved
+                }
+            },
+        };
         let visits = match &state.cap {
             None => None,
             Some(Cap::Number(number)) => match u32::try_from(*number) {
@@ -983,6 +1028,7 @@ impl<'p> Expanding<'p> {
             space.add(Space::outcome(Head::Exhausted, Vec::new()));
             reach.add(Space::outcome(Head::Exhausted, Vec::new()));
         }
+        let is_parallel = matches!(does, Does::Parallel(_)) || reach.is_list();
         let arms = self.arms(
             module,
             machine,
@@ -992,12 +1038,16 @@ impl<'p> Expanding<'p> {
             prefix,
             &space,
             &reach,
+            is_parallel,
             thens,
             headers,
             ends,
             shared_reached,
         );
         let mut step = plain(does);
+        if let Some(missing_name) = missing_limit {
+            step.missing.insert(missing_name);
+        }
         if let Does::Wait(asking) = &mut step.does {
             asking.answers = answers(&arms);
         }
@@ -1016,6 +1066,7 @@ impl<'p> Expanding<'p> {
         }
         step.arms = arms;
         step.visits = visits;
+        step.limit = step_limit;
         step.within = within.to_vec();
         self.keep(&name, step, module, state.place);
     }
@@ -1033,6 +1084,7 @@ impl<'p> Expanding<'p> {
         prefix: &str,
         space: &Space,
         reach: &Space,
+        is_parallel: bool,
         thens: &[Then],
         headers: &[Level],
         ends: &mut BTreeSet<String>,
@@ -1041,9 +1093,12 @@ impl<'p> Expanding<'p> {
         let same_space = space == reach;
         let mut left = space.clone();
         let mut reach_left = reach.clone();
+        let mut early_left = space.clone();
+        let mut early_reach_left = reach.clone();
         let mut rules = Vec::new();
         let own = state.arms.len();
         let mut last_written = String::new();
+        let mut seen_normal = false;
         for (index, arm) in state.arms.iter().chain(&body.shared).enumerate() {
             let shared = index >= own;
             self.here = arm.place;
@@ -1057,10 +1112,76 @@ impl<'p> Expanding<'p> {
                     (pat, typed)
                 })
                 .collect();
-            let written = written_patterns(&arm.patterns);
+            if !shared {
+                if arm.early {
+                    if !is_parallel {
+                        self.refuse(
+                            module,
+                            arm.place,
+                            "early arms (`!`) can only appear on a parallel state",
+                        );
+                    }
+                    if seen_normal {
+                        self.refuse(
+                            module,
+                            arm.place,
+                            "early arms (`!`) must appear before normal arms",
+                        );
+                    }
+                    for (pat, _) in &compiled {
+                        match pat {
+                            Pat::List { fields, bind } => {
+                                if bind.is_some() {
+                                    self.refuse(
+                                        module,
+                                        arm.place,
+                                        "an early arm cannot bind the whole list with `as`: unfinished branches have no outcome",
+                                    );
+                                }
+                                if fields.iter().all(|field| *field == PatField::Rest) {
+                                    self.refuse(
+                                        module,
+                                        arm.place,
+                                        "an early arm must match at least one finished branch",
+                                    );
+                                }
+                            }
+                            _ => {
+                                self.refuse(
+                                    module,
+                                    arm.place,
+                                    "an early arm must match a list pattern",
+                                );
+                            }
+                        }
+                    }
+                    if matches!(arm.target, Target::End { ending: None, .. }) {
+                        self.refuse(
+                            module,
+                            arm.place,
+                            "an early arm must name the outcome it ends with: unfinished branches have no whole list",
+                        );
+                    }
+                } else {
+                    seen_normal = true;
+                }
+            }
+            let raw_written = written_patterns(&arm.patterns);
+            let written = if arm.early {
+                format!("!{raw_written}")
+            } else {
+                raw_written
+            };
+            let is_early = !shared && arm.early;
+            let active_reach = if is_early {
+                &early_reach_left
+            } else {
+                &reach_left
+            };
+            let active_left = if is_early { &early_left } else { &left };
             let reachable = compiled
                 .iter()
-                .any(|(pat, typed)| reach_left.may_typed(&TypedPat { pat, types: typed }));
+                .any(|(pat, typed)| active_reach.may_typed(&TypedPat { pat, types: typed }));
             if !reachable {
                 if !shared {
                     let never = compiled
@@ -1083,7 +1204,7 @@ impl<'p> Expanding<'p> {
                 shared_reached[index - own] = true;
             }
             let (reach_matched, reach_bound) =
-                self.alternative_bindings(&compiled, &reach_left, module, arm.place, true);
+                self.alternative_bindings(&compiled, active_reach, module, arm.place, true);
             let mut seen = scope.clone();
             for (taken, ty) in &reach_bound {
                 if seen.values.contains_key(taken) {
@@ -1106,10 +1227,10 @@ impl<'p> Expanding<'p> {
                 None
             } else if compiled
                 .iter()
-                .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }))
+                .any(|(pat, typed)| active_left.may_typed(&TypedPat { pat, types: typed }))
             {
                 let (matched, bound) =
-                    self.alternative_bindings(&compiled, &left, module, arm.place, false);
+                    self.alternative_bindings(&compiled, active_left, module, arm.place, false);
                 let mut concrete_seen = scope.clone();
                 for (taken, ty) in &bound {
                     concrete_seen.values.insert(
@@ -1141,6 +1262,7 @@ impl<'p> Expanding<'p> {
             );
             let patterns: Vec<Pat> = compiled.iter().map(|(pat, _)| pat.clone()).collect();
             rules.push(Rule {
+                early: arm.early,
                 patterns,
                 written: written.clone(),
                 to,
@@ -1149,6 +1271,10 @@ impl<'p> Expanding<'p> {
                 let tp = TypedPat { pat, types: typed };
                 left = left.minus_typed(&tp);
                 reach_left = reach_left.minus_typed(&tp);
+                if is_early {
+                    early_left = early_left.minus_early_typed(&tp);
+                    early_reach_left = early_reach_left.minus_early_typed(&tp);
+                }
             }
             last_written = written;
         }

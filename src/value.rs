@@ -390,6 +390,39 @@ impl Pat {
         fits
     }
 
+    /// Matches this pattern against a partial list of branch outcomes where
+    /// `None` represents an unfinished branch (`Pending` or `Active`).
+    /// `...` skips unfinished branches, while every concrete field requires a
+    /// finished branch. Whole-list bindings are never produced.
+    pub fn matches_partial(&self, list: &[Option<Val>]) -> Option<Bindings> {
+        let Pat::List { fields, bind: None } = self else {
+            return None;
+        };
+        let mut taken = Bindings::new();
+        if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
+            for slot in list {
+                let Some(value) = slot else { continue };
+                let mut tried = Bindings::new();
+                if take_field(found, value, &mut tried) {
+                    taken.extend(tried);
+                    return Some(taken);
+                }
+            }
+            return None;
+        }
+        let aligned = crate::types::align(fields, list.len())?;
+        for (field, at) in fields.iter().zip(&aligned) {
+            let Some(index) = *at else { continue };
+            let Some(value) = &list[index] else {
+                return None;
+            };
+            if !take_field(field, value, &mut taken) {
+                return None;
+            }
+        }
+        Some(taken)
+    }
+
     /// The names the pattern takes, in their order.
     pub fn names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();

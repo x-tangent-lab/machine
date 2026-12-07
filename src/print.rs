@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::layout::format;
 use crate::parse::{Error as ParseError, parse};
 use crate::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Literal, MachineDefinition, Module, Parameter,
-    Pattern, PatternField, Rename, StateDefinition, Step, Target, Term, TypeBody, TypeDefinition,
-    TypeExpression, TypeField, Use,
+    Argument, Arm, Body, Cap, Definition, Ending, Limit, Literal, MachineDefinition, Module,
+    Parameter, Pattern, PatternField, Rename, StateDefinition, Step, Target, Term, TypeBody,
+    TypeDefinition, TypeExpression, TypeField, Use,
 };
 use crate::value::head_name;
 
@@ -193,6 +193,10 @@ fn write_state(state: &StateDefinition, depth: usize, out: &mut String) {
         }
         out.push(']');
     }
+    if let Some(limit) = &state.limit {
+        out.push(' ');
+        out.push_str(&written_limit(limit));
+    }
     out.push_str(": ");
     write_step(&state.step, out);
     out.push('\n');
@@ -231,7 +235,7 @@ fn write_step(step: &Step, out: &mut String) {
             }
             if let Some(limit) = limit {
                 out.push(' ');
-                out.push_str(&written_duration(*limit));
+                out.push_str(&written_limit(limit));
             }
         }
         Step::Run(term) => out.push_str(&written_term(term, false)),
@@ -239,9 +243,19 @@ fn write_step(step: &Step, out: &mut String) {
 }
 
 fn write_arm(arm: &Arm, out: &mut String) {
+    if arm.early {
+        out.push('!');
+    }
     out.push_str(&written_patterns(&arm.patterns));
     out.push_str(" -> ");
     write_target(&arm.target, out);
+}
+
+fn written_limit(limit: &Limit) -> String {
+    match limit {
+        Limit::Duration(duration) => written_duration(*duration),
+        Limit::Value(name) => name.clone(),
+    }
 }
 
 fn write_target(target: &Target, out: &mut String) {
@@ -495,7 +509,7 @@ fn quoted_text(text: &str) -> String {
 
 /// Formats a duration as a single compact token without spaces (as the parser
 /// reads lengths of time, e.g. `1h30m`, `7d`, `500ms`).
-fn written_duration(duration: Duration) -> String {
+pub(crate) fn written_duration(duration: Duration) -> String {
     let total_secs = duration.as_secs();
     let days = total_secs / 86_400;
     let hours = (total_secs % 86_400) / 3_600;

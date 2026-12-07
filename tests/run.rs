@@ -52,6 +52,7 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
             environment: vec![("GREET".into(), "hello".into())],
         },
         entry: 1,
+        limit: None,
     };
     let out = running.shell(&ok_task);
     assert_eq!(
@@ -96,6 +97,7 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
             environment: Vec::new(),
         },
         entry: 1,
+        limit: None,
     };
     assert_eq!(
         plain.shell(&fail_task),
@@ -117,6 +119,7 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
             environment: Vec::new(),
         },
         entry: 1,
+        limit: None,
     };
     assert_eq!(
         plain.shell(&sig_task),
@@ -138,6 +141,7 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
             environment: Vec::new(),
         },
         entry: 1,
+        limit: None,
     };
     let Val::Outcome {
         head: Head::Fail,
@@ -320,6 +324,7 @@ mixed -> @ok | @fail(...)
             environment: vec![("OVERRIDE".into(), "from-state".into())],
         },
         entry: 1,
+        limit: None,
     };
     let lines: Mutex<Vec<(String, Stream, String)>> = Mutex::new(Vec::new());
     let hook = |state: &str, stream: Stream, line: &str| {
@@ -438,6 +443,160 @@ fn cancel_and_answer_timeout_kill_process_groups() {
     assert!(
         !process_alive(child_pid),
         "answer grandchild {child_pid} survived timeout"
+    );
+}
+
+/// Per-step work timeouts and `!` early-exit arms (`fail-fast`, `race`)
+/// terminate grandchild process groups, let subsequent states run, and handle
+/// immediate loop re-entry without stale completion races.
+#[cfg(unix)]
+#[test]
+fn step_timeout_and_early_exit_cancel_process_groups() {
+    let dir = scratch("step-timeout-and-early");
+    let timeout_pid = dir.join("timeout.pid");
+    let ff_pid = dir.join("ff.pid");
+    let cleanup_marker = dir.join("cleanup.done");
+    let race_pid = dir.join("race.pid");
+    let retry_log = dir.join("retry.log");
+    let file = dir.join("flow.machine");
+    fs::write(
+        &file,
+        format!(
+            r#"
+use std: fail-fast, race
+
+timed -> @ok(timed-out) | @fail(...)
+  run 150ms: $ sleep 30 & echo $! > {timeout_pid}; wait
+    @timeout                    -> ^@ok(timed-out)
+    @ok                         -> ^@fail(finished)
+    @fail as F                  -> ^F
+
+slow-ff = $ sleep 30 & echo $! > {ff_pid}; wait
+fast-fail = $ while [ ! -s {ff_pid} ]; do sleep 0.01; done; exit 7
+
+ff-then-cleanup -> @ok(cleaned) | @fail(...)
+  run: fail-fast(slow-ff & fast-fail)
+    @ok                         -> ^@fail(unexpected)
+    @fail                       -> cleanup
+  cleanup: $ echo cleaned > {cleanup_marker}
+    @ok                         -> ^@ok(cleaned)
+    @fail as F                  -> ^F
+
+slow-race = $ sleep 30 & echo $! > {race_pid}; wait
+fast-ok = $ while [ ! -s {race_pid} ]; do sleep 0.01; done; echo won
+
+racer -> @ok(Text) | @fail(...)
+  run: race(slow-race & fast-ok)
+    @ok(OUT, *)                 -> ^@ok(OUT)
+    @fail as F                  -> ^F
+
+slow-retry = $ echo slow >> {retry_log}; sleep 30
+fast-retry = $ sleep 0.03; exit 3
+
+retry-ff -> @ok(exhausted) | @fail(...)
+  try[2]: fail-fast(slow-retry & fast-retry)
+    @ok                         -> ^@fail(unexpected)
+    @exhausted                  -> ^@ok(exhausted)
+    @fail                       -> try
+"#,
+            timeout_pid = timeout_pid.display(),
+            ff_pid = ff_pid.display(),
+            cleanup_marker = cleanup_marker.display(),
+            race_pid = race_pid.display(),
+            retry_log = retry_log.display(),
+        ),
+    )
+    .unwrap();
+
+    let prog = Program::load(&file, &[]).unwrap();
+    let running = Running {
+        show: false,
+        ..Running::default()
+    };
+    let run_flat = |start: &str| {
+        let flat = prog.flatten(Some(start), &BTreeMap::new()).unwrap();
+        assert_eq!(flat.check(), Vec::<String>::new());
+        flat.run_with(
+            flat.start().unwrap(),
+            &RunOptions::default(),
+            |task, ctx| {
+                running.shell_with(
+                    task,
+                    &ShellOptions {
+                        cancel: Some(&ctx.cancel),
+                        tag: false,
+                        on_output: None,
+                    },
+                )
+            },
+            |_, _| None,
+        )
+        .unwrap()
+    };
+
+    // 1. Per-step work timeout triggers `@timeout` and kills the grandchild PGID.
+    let res = run_flat("timed");
+    assert_eq!(
+        res,
+        Ran::Ended(
+            "^@ok(timed-out)".into(),
+            Val::outcome(Head::Ok, vec![Val::Text("timed-out".into())])
+        )
+    );
+    let pid = wait_for_pid(&timeout_pid);
+    thread::sleep(Duration::from_millis(50));
+    assert!(!process_alive(pid), "timed-out grandchild {pid} survived");
+
+    // 2. `fail-fast` cancels the slow sibling's PGID and continues to `cleanup`.
+    let res = run_flat("ff-then-cleanup");
+    assert_eq!(
+        res,
+        Ran::Ended(
+            "^@ok(cleaned)".into(),
+            Val::outcome(Head::Ok, vec![Val::Text("cleaned".into())])
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&cleanup_marker).unwrap().trim(),
+        "cleaned"
+    );
+    let pid = wait_for_pid(&ff_pid);
+    thread::sleep(Duration::from_millis(50));
+    assert!(!process_alive(pid), "fail-fast sibling {pid} survived");
+
+    // 3. `race` cancels the slow sibling's PGID and returns the winner's output.
+    let res = run_flat("racer");
+    assert_eq!(
+        res,
+        Ran::Ended(
+            "^@ok(OUT)".into(),
+            Val::outcome(Head::Ok, vec![Val::Text("won".into())])
+        )
+    );
+    let pid = wait_for_pid(&race_pid);
+    thread::sleep(Duration::from_millis(50));
+    assert!(!process_alive(pid), "race sibling {pid} survived");
+
+    // 4. Re-entering `fail-fast` in a loop spawns fresh `slow-retry` tasks per
+    // visit and cancels each obsolete visit cleanly until `@exhausted`.
+    let res = run_flat("retry-ff");
+    assert_eq!(
+        res,
+        Ran::Ended(
+            "^@ok(exhausted)".into(),
+            Val::outcome(Head::Ok, vec![Val::Text("exhausted".into())])
+        )
+    );
+    let retry_contents = fs::read_to_string(&retry_log).unwrap();
+    let slow_runs: Vec<&str> = retry_contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        slow_runs.len(),
+        2,
+        "expected 2 fresh slow runs: {slow_runs:?}"
     );
 }
 
@@ -746,5 +905,47 @@ url = "https://example.test/7"
         let stdout = String::from_utf8_lossy(&out.stdout);
         // `{{TAGS}}` splats in `Work::Arguments` -> printf "%s:%s" 7 ci release -> "7:cirelease:"
         assert!(stdout.contains("7:ci"), "{stdout}");
+    }
+
+    /// CLI `race(fast-work & slow-wait)` cancels the unanswered wait promptly
+    /// even while stdin stays open, exiting 0 instead of hanging.
+    #[test]
+    fn cli_race_work_and_wait_exits_promptly() {
+        let dir = scratch("cli-race-wait");
+        let file = dir.join("race.machine");
+        fs::write(
+            &file,
+            r#"
+use std: race
+
+fast = $ sleep 0.05; echo done
+ask -> @ok(Text) | @fail
+  wait: ? "Never answered" 1h
+    @ok(ANS)                    -> ^@ok(ANS)
+    @fail                       -> ^@fail
+
+top = race(fast & ask)
+"#,
+        )
+        .unwrap();
+        let entry = format!("entry={}", file.display());
+        let started = std::time::Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_machine"))
+            .args(["run", &entry, "start=top"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Keep stdin open for the duration of the run so the wait can only
+        // terminate via early-exit cancellation.
+        let _keep_stdin_open = child.stdin.take();
+        let output = child.wait_with_output().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "CLI race(fast & wait) took too long: {elapsed:?}"
+        );
     }
 }

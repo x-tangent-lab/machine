@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use machine::syntax::Head;
-use machine::{At, Does, Doing, Flat, Program, Ran, Val};
+use machine::{At, Does, Doing, Flat, Program, Ran, Stopped, Val};
 
 /// The folder of the fixture: `factory/` and `shared/`.
 fn fixture() -> PathBuf {
@@ -2103,4 +2104,531 @@ send(PR: Pr, TAGS: [Text], DELTA: Number = -3) -> @ok
         ("TAGS".to_owned(), Val::List(vec![Val::Text("ci".into())])),
     ]);
     assert!(prog.flatten(Some("send"), &bad_args).is_err());
+}
+
+#[test]
+fn work_step_timeouts_and_variable_limits() {
+    // 1. Literal and variable limits on work states and waits resolve into
+    // Step.limit / Task.limit, render in DOT, add `@timeout` to exploration,
+    // and accept both bare duration defaults (`10m`) and quoted strings.
+    let flat = loaded(
+        r#"
+flow(LIMIT = 2m, WAIT_LIMIT = "45s") -> @ok | @fail(timed-out) | @fail(...)
+  @fail as F                    -> ^F
+
+  first[2] LIMIT: $ run-first
+    @ok                         -> second
+    @timeout                    -> first
+    @exhausted                  -> ^@fail(exhausted)
+  second 500ms: ["run-second"]
+    @ok                         -> ask
+    @timeout                    -> ^@fail(timed-out)
+  ask: ? "Ship?" WAIT_LIMIT
+    @ok(yes)                    -> ^@ok
+    @ok                         -> ^@fail(declined)
+    @timeout                    -> ^@fail(timed-out)
+"#,
+        "flow",
+        &[],
+    );
+    assert_eq!(flat.check(), Vec::<String>::new());
+    assert_eq!(flat.states()["first"].limit, Some(Duration::from_secs(120)));
+    assert_eq!(
+        flat.states()["second"].limit,
+        Some(Duration::from_millis(500))
+    );
+    let pos = flat.start().unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending")
+    };
+    assert_eq!(tasks[0].limit, Some(Duration::from_secs(120)));
+    let pos = flat.next(&pos, "first", &command("", 0, "")).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending second")
+    };
+    assert_eq!(tasks[0].limit, Some(Duration::from_millis(500)));
+    let pos = flat.next(&pos, "second", &command("", 0, "")).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending ask")
+    };
+    assert_eq!(tasks[0].limit, Some(Duration::from_secs(45)));
+    assert!(matches!(
+        tasks[0].doing,
+        Doing::Wait {
+            limit: Some(d),
+            ..
+        } if d == Duration::from_secs(45)
+    ));
+    let dot = flat.graph();
+    assert!(dot.contains("limit 2m"), "{dot}");
+    assert!(dot.contains("limit 500ms"), "{dot}");
+    assert!(dot.contains("limit 45s"), "{dot}");
+    let found = flat.explore();
+    assert!(found.ends.contains_key("^@fail(timed-out)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+
+    // 2. Entry arg overrides variable duration limit; missing limit parameter
+    // stays checkable via `check_all` / `check` and is refused by `check_runnable`.
+    let overridden = loaded(
+        r#"
+work(TIMEOUT) -> @ok | @fail(slow) | @fail(...)
+  run TIMEOUT: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "work",
+        &[("TIMEOUT", Val::Text("7s".into()))],
+    );
+    assert_eq!(
+        overridden.states()["run"].limit,
+        Some(Duration::from_secs(7))
+    );
+    assert!(overridden.check_runnable().is_ok());
+
+    let module = machine::parse(
+        r#"
+work(TIMEOUT) -> @ok | @fail(slow) | @fail(...)
+  run TIMEOUT: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+    )
+    .unwrap();
+    let prog = Program::of(module, &BTreeMap::new()).unwrap();
+    assert_eq!(prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+    let flat_missing = prog.flatten(Some("work"), &BTreeMap::new()).unwrap();
+    assert_eq!(flat_missing.check(), Vec::<String>::new());
+    assert_eq!(
+        flat_missing.check_runnable(),
+        Err(Stopped::Missing {
+            state: "run".into(),
+            value: "TIMEOUT".into(),
+        })
+    );
+
+    // 3. Static refusals for work and wait limits.
+    let refuse = |src: &str, needle: &str| {
+        let module = machine::parse(src).unwrap();
+        let err = Program::of(module, &BTreeMap::new())
+            .unwrap()
+            .flatten(Some("m"), &BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            err.0.iter().any(|msg| msg.contains(needle)),
+            "expected `{needle}` in {err}"
+        );
+    };
+
+    // Unhandled `@timeout` on a timed work state.
+    refuse(
+        r#"
+m -> @ok | @fail(...)
+  run 5s: $ true
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+        "route it by name",
+    );
+    // Zero literal duration.
+    refuse(
+        r#"
+m -> @ok | @fail(...)
+  run 0s: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "greater than zero",
+    );
+    // Zero variable duration.
+    refuse(
+        r#"
+m(T = 0s) -> @ok | @fail(...)
+  run T: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "greater than zero",
+    );
+    // Invalid duration string in variable.
+    refuse(
+        r#"
+m(T = "soon") -> @ok | @fail(...)
+  run T: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "not a length of time",
+    );
+    // Non-text machine parameter as limit.
+    refuse(
+        r#"
+m(T: Number = 5) -> @ok | @fail(...)
+  run T: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "is a length of time",
+    );
+    // State parameter as limit (only known at runtime).
+    refuse(
+        r#"
+m -> @ok | @fail(...)
+  first: $ echo 5s
+    @ok(T, *)                   -> second(T)
+    @fail as F                  -> ^F
+  second(T) T: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        "parameter of its machine",
+    );
+    // State header limit on a Wait state.
+    refuse(
+        r#"
+m -> @ok | @fail
+  ask 5s: ? "Ready?"
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+"#,
+        "after `? …`, not on the state header",
+    );
+    // State header limit on a call / parallel step.
+    refuse(
+        r#"
+step = $ true
+
+m -> @ok | @fail(...)
+  run 5s: step
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+        "applies to work states",
+    );
+}
+
+#[test]
+fn early_exit_arms_fail_fast_and_race() {
+    // 1. `std: fail-fast` exits immediately when any branch fails (even a
+    // later branch while an earlier branch is still pending), and falls
+    // through to normal `[...] as OKS` when all branches succeed.
+    let ff = loaded(
+        r#"
+use std: fail-fast
+
+a -> @ok(a) | @fail(a)
+  step: $ true
+    @ok                         -> ^@ok(a)
+    @fail                       -> ^@fail(a)
+
+b -> @ok(b) | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok(b)
+    @fail                       -> ^@fail(b)
+
+top -> @ok | @fail(a) | @fail(b)
+  run: fail-fast(a & b)
+    @ok                         -> ^@ok
+    @fail(a)                    -> ^@fail(a)
+    @fail(b)                    -> ^@fail(b)
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(ff.check(), Vec::<String>::new());
+    let start = ff.start().unwrap();
+    let At::Pending(tasks) = ff.at(&start) else {
+        panic!("pending")
+    };
+    assert_eq!(tasks.len(), 2);
+    // Second branch (`b`) fails while `a` is still running -> immediate exit!
+    let pos = ff
+        .next(&start, "run/fail-fast/run/b/step", &command("", 1, ""))
+        .unwrap();
+    assert_eq!(
+        ff.at(&pos),
+        At::End(
+            "^@fail(b)",
+            &Val::outcome(Head::Fail, vec![Val::Text("b".into())])
+        )
+    );
+    // Both succeed -> normal `[...] as OKS` arm fires.
+    let pos = ff
+        .next(&start, "run/fail-fast/run/a/step", &command("", 0, ""))
+        .unwrap();
+    assert!(matches!(ff.at(&pos), At::Pending(ref t) if t.len() == 1));
+    let pos = ff
+        .next(&pos, "run/fail-fast/run/b/step", &command("", 0, ""))
+        .unwrap();
+    assert_eq!(ff.at(&pos), At::End("^@ok", &Val::ok()));
+    // `explore()` reaches BOTH `^@fail(a)` and `^@fail(b)` plus `^@ok`.
+    let found = ff.explore();
+    assert!(found.ends.contains_key("^@ok"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(a)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(b)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+
+    // 2. `std: race` exits immediately on first `@ok`, including on `Flat::start`
+    // when one branch is immediate `()` (which also specializes `race` to `@ok` only).
+    let race_unit = loaded(
+        r#"
+use std: race
+
+slow = $ sleep 10
+
+top -> @ok(...)
+  run: race(slow & ())
+    @ok as W                    -> ^W
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(race_unit.check(), Vec::<String>::new());
+    let pos = race_unit.start().unwrap();
+    assert_eq!(race_unit.at(&pos), At::End("^W", &Val::ok()));
+
+    let race_two = loaded(
+        r#"
+use std: race
+
+a -> @ok(a) | @fail(a)
+  step: $ true
+    @ok                         -> ^@ok(a)
+    @fail                       -> ^@fail(a)
+
+b -> @ok(b) | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok(b)
+    @fail                       -> ^@fail(b)
+
+top -> @ok(a) | @ok(b) | @fail(none)
+  run: race(a & b)
+    @ok(a)                      -> ^@ok(a)
+    @ok(b)                      -> ^@ok(b)
+    @fail                       -> ^@fail(none)
+"#,
+        "top",
+        &[],
+    );
+    let start = race_two.start().unwrap();
+    let pos = race_two
+        .next(&start, "run/race/run/b/step", &command("", 0, ""))
+        .unwrap();
+    assert_eq!(
+        race_two.at(&pos),
+        At::End(
+            "^@ok(b)",
+            &Val::outcome(Head::Ok, vec![Val::Text("b".into())])
+        )
+    );
+    let found = race_two.explore();
+    assert!(found.ends.contains_key("^@ok(a)"), "{found:?}");
+    assert!(found.ends.contains_key("^@ok(b)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(none)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+
+    // 3. `fail-fast` on a static DAG returns the root failure (never `@blocked`),
+    // and its specialized return type excludes `@blocked`.
+    let dag_ff = loaded(
+        r#"
+use std: fail-fast
+
+a -> @ok | @fail(a)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(a)
+
+b -> @ok | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(b)
+
+c -> @ok | @fail(c)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(c)
+
+top -> @ok | @fail(a) | @fail(b) | @fail(c)
+  run: fail-fast(a & b < a & c)
+    @ok                         -> ^@ok
+    @fail(a)                    -> ^@fail(a)
+    @fail(b)                    -> ^@fail(b)
+    @fail(c)                    -> ^@fail(c)
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(dag_ff.check(), Vec::<String>::new());
+    let start = dag_ff.start().unwrap();
+    // `a` fails while `c` is still running: `b` becomes `@blocked`, and
+    // topological left-to-right scanning returns `a`'s root failure `@fail(a)`.
+    let pos = dag_ff
+        .next(&start, "run/fail-fast/run/a/step", &command("", 1, ""))
+        .unwrap();
+    assert_eq!(
+        dag_ff.at(&pos),
+        At::End(
+            "^@fail(a)",
+            &Val::outcome(Head::Fail, vec![Val::Text("a".into())])
+        )
+    );
+
+    // 4. Multiple early arms: even when branch 0 always fails with `@fail(a)`,
+    // a second early arm for `@fail(b)` remains reachable because branch 1 can
+    // finish first at runtime, whereas a shadowed early arm is still refused.
+    let multi_early = loaded(
+        r#"
+always-a -> @fail(a)
+  step: $ false
+    @                           -> ^@fail(a)
+
+maybe-b -> @ok | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(b)
+
+top -> @fail(a) | @fail(b)
+  run: always-a & maybe-b
+    ![..., @fail(a), ...]       -> ^@fail(a)
+    ![..., @fail(b), ...]       -> ^@fail(b)
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(multi_early.check(), Vec::<String>::new());
+    let start = multi_early.start().unwrap();
+    let pos = multi_early
+        .next(&start, "run/maybe-b/step", &command("", 1, ""))
+        .unwrap();
+    assert_eq!(
+        multi_early.at(&pos),
+        At::End(
+            "^@fail(b)",
+            &Val::outcome(Head::Fail, vec![Val::Text("b".into())])
+        )
+    );
+
+    // 5. Static refusals for invalid `!` early arms.
+    let refuse = |src: &str, needle: &str| {
+        let module = machine::parse(src).unwrap();
+        let err = Program::of(module, &BTreeMap::new())
+            .unwrap()
+            .flatten(Some("top"), &BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            err.0.iter().any(|msg| msg.contains(needle)),
+            "expected `{needle}` in {err}"
+        );
+    };
+
+    // `!` on a non-parallel state.
+    refuse(
+        r#"
+top -> @ok | @fail(...)
+  run: $ true
+    !@fail as F                 -> ^F
+    @ok                         -> ^@ok
+"#,
+        "only appear on a parallel state",
+    );
+    // `!` as a shared arm.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok | @fail(...)
+  ![..., @fail as F, ...]       -> ^F
+
+  run: a & b
+    [...]                       -> ^@ok
+"#,
+        "not as shared arms",
+    );
+    // `!` after a normal arm.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok | @fail(...)
+  run: a & b
+    [@ok, @ok]                  -> ^@ok
+    ![..., @fail as F, ...]     -> ^F
+"#,
+        "must appear before normal arms",
+    );
+    // `!` with a non-list pattern.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok | @fail(...)
+  run: a & b
+    !*                          -> ^@ok
+"#,
+        "must match a list pattern",
+    );
+    // `!` binding the whole list with `as`.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok(...) | @fail(...)
+  run: a & b
+    ![..., @fail, ...] as ALL   -> ^@ok(ALL)
+    [...]                       -> ^@ok
+"#,
+        "cannot bind the whole list",
+    );
+    // `!` matching an all-unfinished tuple (`![...]`).
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok
+  run: a & b
+    ![...]                      -> ^@ok
+"#,
+        "at least one finished branch",
+    );
+    // `!` ending with bare `^`.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> [@ok(...) | @fail(...)]
+  run: a & b
+    ![..., @fail, ...]          -> ^
+    [...]                       -> ^
+"#,
+        "must name the outcome it ends with",
+    );
+    // Shadowed early arm.
+    refuse(
+        r#"
+a = $ true
+b = $ true
+
+top -> @ok | @fail(...)
+  run: a & b
+    ![..., @fail as F, ...]     -> ^F
+    ![..., @fail(1, ...), ...]  -> ^@fail(one)
+    [...]                       -> ^@ok
+"#,
+        "can never match",
+    );
 }

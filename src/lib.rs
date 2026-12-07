@@ -31,6 +31,9 @@ pub use crate::run::{
 };
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
+/// Visit-count maps along a pending task's active position chain.
+pub(crate) type VisitChain = Vec<BTreeMap<String, u32>>;
+
 /// A machine with every call copied in where it is made: what is checked,
 /// explored, drawn and run.
 ///
@@ -64,6 +67,13 @@ pub struct Step {
     /// How many times one run of its machine may enter it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visits: Option<u32>,
+    /// How long one run of its work may take at most, before ending `@timeout`.
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<Duration>,
     /// The calls that copied it in, the outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub within: Vec<Call>,
@@ -77,9 +87,15 @@ pub struct Step {
     pub samples: Vec<Val>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// An arm, or a new name: the patterns it takes, and what follows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub early: bool,
     pub patterns: Vec<Pat>,
     /// How it is written, for what is drawn and explored.
     pub written: String,
@@ -256,13 +272,14 @@ pub enum At<'a> {
 }
 
 /// The work or the wait of one state that a run is in: the state, what it
-/// does, filled in, and how many times one call of its machine has entered
-/// it, this time included.
+/// does, filled in, how many times one call of its machine has entered it
+/// (this time included), and its time limit if any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub state: String,
     pub doing: Doing,
     pub entry: u32,
+    pub limit: Option<Duration>,
 }
 
 /// An outcome that leads nowhere from the state that ended with it, or the
@@ -350,14 +367,52 @@ impl Flat {
                 state: state.clone(),
                 doing: work.filled(&position.slots),
                 entry: position.visits.get(state).copied().unwrap_or(1),
+                limit: step.limit,
             }],
             Does::Wait(asking) => vec![Task {
                 state: state.clone(),
                 doing: asking.filled(&position.slots),
                 entry: position.visits.get(state).copied().unwrap_or(1),
+                limit: asking.limit,
             }],
             Does::Call { .. } | Does::End {} | Does::Open {} => Vec::new(),
         }
+    }
+
+    /// Per-task instance keys for every pending task at `position`, recording
+    /// the visit maps along its active position chain so re-entering a parallel
+    /// state after an early exit produces a distinct key for the same state name.
+    pub(crate) fn task_keys(&self, position: &Position) -> BTreeMap<String, VisitChain> {
+        let mut keys = BTreeMap::new();
+        self.collect_task_keys(position, &mut Vec::new(), &mut keys);
+        keys
+    }
+
+    fn collect_task_keys(
+        &self,
+        position: &Position,
+        chain: &mut VisitChain,
+        keys: &mut BTreeMap<String, VisitChain>,
+    ) {
+        if position.ended.is_some() {
+            return;
+        }
+        let step = &self.states[&position.state];
+        chain.push(position.visits.clone());
+        match &step.does {
+            Does::Parallel(branches) => {
+                for (branch, state) in branches.iter().zip(&position.branches) {
+                    if let BranchState::Active(branch_position) = state {
+                        branch.flat.collect_task_keys(branch_position, chain, keys);
+                    }
+                }
+            }
+            Does::Work(_) | Does::Wait(_) => {
+                keys.insert(position.state.clone(), chain.clone());
+            }
+            Does::Call { .. } | Does::End {} | Does::Open {} => {}
+        }
+        chain.pop();
     }
 
     /// Where the run goes once the work or the wait of a state that the run
@@ -403,7 +458,19 @@ impl Flat {
                     let here = position.state.clone();
                     return match self.joined(&position) {
                         Some(list) => self.feed(position, &here, list, &mut moves).map(Some),
-                        None => Ok(Some(position)),
+                        None => {
+                            let partial: Vec<Option<Val>> =
+                                position.branches.iter().map(BranchState::outcome).collect();
+                            if let Some((_, arm, bound)) = self.early_match_partial(&here, &partial)
+                            {
+                                let to = arm.to.clone();
+                                position.state = here;
+                                position.branches.clear();
+                                self.follow(position, &to, &bound, &mut moves).map(Some)
+                            } else {
+                                Ok(Some(position))
+                            }
+                        }
                     };
                 }
                 Ok(None)
@@ -426,6 +493,29 @@ impl Flat {
             outcomes.push(state.outcome()?);
         }
         Some(Val::List(outcomes))
+    }
+
+    /// Checks whether any early (`!`) arm of `state` matches a partial list of
+    /// branch outcomes, returning its index, rule, and matched bindings.
+    pub(crate) fn early_match_partial<'a>(
+        &'a self,
+        state: &str,
+        partial: &[Option<Val>],
+    ) -> Option<(usize, &'a Rule, Bindings)> {
+        let step = &self.states[state];
+        for (index, arm) in step.arms.iter().enumerate() {
+            if !arm.early {
+                break;
+            }
+            if let Some(bound) = arm
+                .patterns
+                .iter()
+                .find_map(|pattern| pattern.matches_partial(partial))
+            {
+                return Some((index, arm, bound));
+            }
+        }
+        None
     }
 
     /// Computes the closure of pending DAG branches in topological order:
@@ -579,7 +669,18 @@ impl Flat {
                 Self::settle_branches(branches, &mut position)?;
                 match self.joined(&position) {
                     Some(list) => self.feed(position, state, list, moves),
-                    None => Ok(position),
+                    None => {
+                        let partial: Vec<Option<Val>> =
+                            position.branches.iter().map(BranchState::outcome).collect();
+                        if let Some((_, arm, bound)) = self.early_match_partial(state, &partial) {
+                            let to = arm.to.clone();
+                            position.state = state.to_owned();
+                            position.branches.clear();
+                            self.follow(position, &to, &bound, moves)
+                        } else {
+                            Ok(position)
+                        }
+                    }
                 }
             }
             Does::Work(_) | Does::Wait(_) | Does::Open {} | Does::End {} => Ok(position),

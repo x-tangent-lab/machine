@@ -15,3 +15,18 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
   run: jobs
     [..., @ok as W, ...]        -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
+
+# Runs `jobs` side by side, cancelling the remaining branches as soon as any
+# branch fails. Succeeds with the list of their outcomes when every one
+# succeeds.
+fail-fast(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+  run: jobs
+    ![..., @fail as F, ...]     -> ^F
+    [...] as OKS                -> ^@ok(OKS)
+
+# Runs `jobs` side by side, cancelling the remaining branches as soon as any
+# branch succeeds. Fails with the list of every failure when none succeeds.
+race(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+  run: jobs
+    ![..., @ok as W, ...]       -> ^W
+    [...] as FAILS              -> ^@fail(FAILS)

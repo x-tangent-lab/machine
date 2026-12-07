@@ -16,7 +16,7 @@ This describes the crate as it is on `main` on 6 December 2026.
 - Let a program build machines in code: the syntax tree of a file is public.
 - It does not know what data means, or what a wait is for. Both are for the caller.
 - It does not build a machine during a run. Every state and arm is known when the files load: a list that a run finds never becomes items.
-- It does not limit how long a command takes. A wait has a limit, and a command takes one from `timeout`.
+- A work state (`$`, `[…]`, `{…}`) or a wait (`?`) may carry a time limit, as a duration literal (`10m`) or a machine parameter holding a duration (`TIMEOUT`); work commands that exceed their limit have their process group terminated and end with `@timeout`.
 - It does not let machines side by side tell each other anything.
 
 ## Rules
@@ -186,11 +186,12 @@ merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
 
 ### States
 
-- A state is a function too. It is written as its name, its parameters if it has any, its cap if it has one, `:` and its step. Its arms follow, each on a line, indented deeper.
+- A state is a function too. It is written as its name, its parameters if it has any, its cap if it has one, its time limit if it has one, `:` and its step. Its arms follow, each on a line, indented deeper.
 - The first state of a machine is where a run of it starts. It takes no parameter.
 - The parameters of a state are values only. Each is `Text` unless it says its type, and may have a default.
 - An arm that leads to a state gives it its parameters: `asking(SEEN)`.
-- A state with parameters and a cap writes the parameters first: `ask(TITLE)[5]`.
+- A state with parameters, a cap and a time limit writes them in that order: `ask(TITLE)[5] 10m:` or `run[MAX] TIMEOUT:`.
+- A state time limit applies to work states (`$`, `[…]`, `{…}`) only; wait limits stay after `? …`, and calls or parallel lists take none. A time limit is a positive length of time (`10m`) or a machine `Text` parameter holding a length of time (resolved when the files load; bare duration literals such as `TIMEOUT = 10m` also evaluate as `Text`). Adding a time limit adds `@timeout` to what the state can end with.
 
 ### Machines inside a machine
 
@@ -254,6 +255,7 @@ Where an arm leads:
 - A shared arm is written before the first state. Every state of the machine tries the shared arms after its own.
 - A shared arm that no state can reach is refused. One that only some states reach is not.
 - Shared arms do not reach the states of a machine that a state calls.
+- An arm on a parallel state (or on a state running a list-typed machine parameter) may be prefixed with `!` to make it an early-exit arm, as `![..., @fail as F, ...] -> ^F`. Early arms must appear before normal arms, cannot be shared arms, must use list patterns with no whole-list `as` binding and at least one non-`...` field, and cannot end with bare `^`. While branches are still running, each completion (and entry, if an immediate branch such as `()` completes) tests early arms against the partial list of finished branch outcomes: `...` skips unfinished branches, while concrete patterns require a finished outcome. When an early arm matches, the parallel state exits immediately without waiting for the remaining branches, and `Flat::run_with` cancels obsolete branch tasks.
 
 ### Patterns
 
@@ -311,13 +313,13 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 | Machines one after the other | `empty, todo` | the outcome of the last one that ran |
 | `()` | `()` | `@ok` |
 
-- A state with a cap can also end with `@exhausted`.
+- A state with a cap can also end with `@exhausted`. A work state with a time limit can also end with `@timeout`.
 - A command line is `$` and the rest of the line, which the shell runs as it is written. A line that ends with `\` goes on with the next line.
 - An argument list is quoted texts between brackets, separated by commas. Its first text is the program, and the others are its arguments. It is run with no shell, and may go over several lines.
 - Exit status 0 is `@ok`. Any other is `@fail`, with the status as its first value.
 - What a command writes as output and as errors comes back as text, each without its last line break.
 - Data is a JSON object, over several lines when needed. The program that runs the machine does it, and gives the outcome it ended with.
-- A wait is `?`, then what it is about, as quoted text or as a JSON object, then its limit, if it has one: `1h`, `7d`, `1h30m`.
+- A wait is `?`, then what it is about, as quoted text or as a JSON object, then its limit, if it has one: a positive length of time (`1h`, `7d`, `1h30m`) or a machine parameter holding one (`TIMEOUT`).
 - A wait ends with `@ok` and the answer, as text. Its arms say what each answer means: `@ok(no)` takes the answer `no`.
 - A wait ends with `@fail`, with no value, when the command that answers it fails, and with `@timeout` when its limit passes.
 - A wait with no limit waits for as long as it takes.
@@ -471,7 +473,7 @@ open-pr(BRANCH, TITLE) -> @ok(created, Pr) | @ok(exists, Pr) | @fail(...)
 
 ### The standard library
 
-The module `std` holds two machines, written in the language itself. This is the whole of `src/std.machine`:
+The module `std` holds four machines, written in the language itself. This is the whole of `src/std.machine`:
 
 ```machine
 # std.machine, shipped with the command
@@ -491,12 +493,27 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
   run: jobs
     [..., @ok as W, ...]        -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
+
+# Runs `jobs` side by side, cancelling the remaining branches as soon as any
+# branch fails. Succeeds with the list of their outcomes when every one
+# succeeds.
+fail-fast(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+  run: jobs
+    ![..., @fail as F, ...]     -> ^F
+    [...] as OKS                -> ^@ok(OKS)
+
+# Runs `jobs` side by side, cancelling the remaining branches as soon as any
+# branch succeeds. Fails with the list of every failure when none succeeds.
+race(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+  run: jobs
+    ![..., @ok as W, ...]       -> ^W
+    [...] as FAILS              -> ^@fail(FAILS)
 ```
 
-- Nothing in the language is made for them: they use outcomes as values, list patterns with `...`, `as` for a whole outcome, and a machine parameter.
-- They are imported like any machine: `use std: all`.
-- The first arm of `all` takes every list that holds a failure, so only lists of successes reach the second.
-- At each call, what `all` and `any` end with is worked out from the list they are given, and the arms of the calling state are checked against that.
+- Nothing in the language is made for them: they use outcomes as values, list patterns with `...`, `!` early-exit arms, `as` for a whole outcome, and a machine parameter.
+- They are imported like any machine: `use std: all, fail-fast, race`.
+- `all` and `any` wait for every branch and pick the first failure or success in source order; `fail-fast` and `race` exit as soon as any branch fails or succeeds and cancel the remaining branches.
+- At each call, what `all`, `any`, `fail-fast` and `race` end with is worked out from the list they are given, and the arms of the calling state are checked against that.
 
 ### Lexical rules
 
@@ -513,7 +530,7 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 | A command line | `$ cargo fmt` | `$` between spaces, outside brackets, then the rest of the line as it is |
 | Data | a JSON object | JSON, from `{` to the `}` that closes it |
 | Words of the language | `use`, `as`, `type` | no name is one of them |
-| Symbols | `->` `^` `\|` `&` `<` `,` `:` `=` `.` `*` `...` `?` `(` `)` `[` `]` | |
+| Symbols | `->` `^` `\|` `&` `<` `,` `:` `=` `.` `*` `...` `?` `!` `(` `)` `[` `]` | |
 
 - A lowercase name followed at once by a capital or `_` is refused: a name is lowercase, and a value's name is capitals.
 - What a place holds is told by its case: at the head of a pattern or of an end, a lowercase name is an outcome of a machine's own; between the parentheses of an outcome, it is a literal.
@@ -552,7 +569,7 @@ header   = name [ params ] [ "->" outcomes ]
 params   = "(" [ param { "," param } ] ")"
 param    = VALUE [ ":" type ] [ "=" given ]
          | name ":" [ "(" [ type { "," type } ] ")" "->" ] outcomes [ "=" given ]
-state    = name [ params ] [ "[" ( NUMBER | VALUE ) "]" ] ":" step NL { arm }
+state    = name [ params ] [ "[" ( NUMBER | VALUE ) "]" ] [ DURATION | VALUE ] ":" step NL { arm }
 
 outcomes = type { "|" type }
 type     = "Text" | "Number" | Type
@@ -564,7 +581,7 @@ kind     = "@ok" | "@fail" | "@exhausted" | "@timeout" | "@blocked"
 step     = "$" LINE
          | "[" STRING { "," STRING } "]"
          | OBJECT
-         | "?" ( STRING | OBJECT ) [ DURATION ]
+         | "?" ( STRING | OBJECT ) [ DURATION | VALUE ]
          | expr
 expr     = branch { "&" branch } | branch { "," branch }
 given    = branch { "&" branch }
@@ -575,14 +592,14 @@ term     = "(" ")" | "(" expr ")"
          | [ name "." ] name [ args ]
          | VALUE [ "." name ]
          | Type args
-         | STRING | NUMBER
+         | STRING | NUMBER | DURATION
 args     = "(" [ arg { "," arg } ] ")"
 arg      = alts "->" ending
          | ( VALUE | name ) "=" given
          | name "(" [ VALUE { "," VALUE } ] ")" "=" given
          | given
 
-arm      = alts "->" target NL
+arm      = [ "!" ] alts "->" target NL
 alts     = pattern { "|" pattern }
 pattern  = ( ( kind | name ) [ "(" [ pfield { "," pfield } ] ")" ]
            | "@" | "*" | "[" [ lfield { "," lfield } ] "]" ) [ "as" VALUE ]
@@ -616,7 +633,7 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - Duplicate explicit labels in one sequence or parallel list, or two states that would still come to one name, are refused.
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
 - A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
-- With what it does, a state holds the new names of its outcomes, its arms as they are written, its cap, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
+- With what it does, a state holds the new names of its outcomes, its arms as they are written (marking early-exit arms with `early`), its cap, its optional work time `limit`, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
 - A flat machine is data: it is written and read as JSON.
 
 ### The arguments of a run
@@ -650,7 +667,7 @@ The text of a file:
 | "`\t` in text: only `\"`, `\\` and `\n` are written so" | quoted text holds another escape |
 | "a bracket that is never closed" | a `(`, `[` or `{` is open when the file ends |
 | "data whose braces are never closed", "data that is not JSON: …" | what follows a `{` is not JSON |
-| "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @" | `@` is followed by another word |
+| "`@okay` is no kind: @ok, @fail, @exhausted, @timeout, @blocked or @" | `@` is followed by another word |
 | "`buildX…` mixes cases: a name is lowercase, a value's name capitals" | a lowercase name runs into a capital or `_` |
 | "`Max_rounds` mixes cases: a type is a capital, then lowercase" | a word has a capital first, a lowercase letter, and `_` |
 | "`3x` is neither a number nor a length of time" | digits run into letters that are no length of time |
@@ -795,6 +812,12 @@ States and caps:
 | "[0]: a cap is from 1 to 4294967295" | a cap is 0, or too large |
 | "[TRIES]: a cap takes a parameter of its machine, known when the file loads" | a cap names a parameter of its state, or a name that is not in sight |
 | "[TRIES]: a cap is a number from 1" | a cap names a value that is no number from 1, or that the run does not give |
+| "a time limit must be greater than zero", "TIMEOUT: a time limit must be greater than zero" | a state or wait limit is `0s` |
+| "TIMEOUT: `nope` is not a length of time" | a machine parameter used as a time limit does not parse as a duration |
+| "TIMEOUT: a time limit takes a parameter of its machine, known when the file loads" | a time limit names a state parameter or a name not in sight |
+| "TIMEOUT: a time limit is a length of time, as \"10m\"" | a time limit names a non-text machine parameter |
+| "put a wait's time limit after `? …`, not on the state header" | a wait state puts a time limit before `:` |
+| "a time limit applies to work states (`$`, `[…]`, `{…}`), not calls or parallel lists" | a call or parallel state puts a time limit before `:` |
 
 Arms and patterns:
 
@@ -812,6 +835,13 @@ Arms and patterns:
 | "LINES is already a value that fix sees: values never change, so a name is taken once" | a pattern takes a name that is in sight |
 | "LINES is taken twice in one pattern" | a pattern takes a name twice |
 | "one ... in a pattern's parentheses" | `...` stands twice, in any form but `[..., P, ...]` |
+| "early arms (`!`) belong on a parallel state, not as shared arms" | a shared arm starts with `!` |
+| "early arms (`!`) can only appear on a parallel state" | an arm on a non-parallel state starts with `!` |
+| "early arms (`!`) must appear before normal arms" | a `!` arm follows a normal arm |
+| "an early arm must match a list pattern" | a `!` arm uses a non-list pattern |
+| "an early arm cannot bind the whole list with `as`: unfinished branches have no outcome" | a `!` arm binds the whole list with `as` |
+| "an early arm must match at least one finished branch" | a `!` arm has only `...` (or empty `[]`) |
+| "an early arm must name the outcome it ends with: unfinished branches have no whole list" | a `!` arm ends with bare `^` |
 
 Where arms lead:
 
@@ -851,12 +881,12 @@ Where arms lead:
 - An outcome that no arm takes is refused, and so is the outcome of a state that the run is not in: "the run cannot take the outcome `…` of the state `…`".
 - Entering a state counts. When its cap is used up, the state does not run: its arms take `@exhausted`, and its new names are not tried.
 - Entering a call forgets the counts of every state under it.
-- A state that runs machines side by side starts each of them, with the values in sight. Once all have ended, it ends with the list of their outcomes, in the order written.
+- A state that runs machines side by side starts each ready branch, with the values in sight. As branches finish (or on entry when an immediate branch finishes), any `!` early-exit arms are checked against the partial list of finished outcomes; if one matches, the parallel state transitions immediately without waiting for remaining branches. Otherwise, once all branches have ended or been blocked, it ends with the list of their outcomes, in the order written.
 
 ### A whole run
 
 - A whole run goes from a position, such as the start, to the end of the machine. The caller does the work of each state and gives the outcome it ended with, and the caller answers each wait.
-- Machines side by side have their work and their waits done at the same time. `run_with` accepts `RunOptions` with an optional work-only `concurrency` bound (`Wait` tasks are never queued behind it) and a `Cancel` handle.
+- Machines side by side have their work and their waits done at the same time. `run_with` accepts `RunOptions` with an optional work-only `concurrency` bound (`Wait` tasks are never queued behind it) and a `Cancel` handle. When an early-exit `!` arm exits or restarts a parallel state, `run_with` cancels obsolete sibling tasks via their task-local child `Cancel` handles and discards their late completions.
 - Before anything runs, a run is refused when a state is a machine that the run was not given, or uses a value that the run does not give (`Flat::check_runnable` exposes the same check to step-by-step callers).
 - When cancelled via `Cancel`, no new tasks start, tracked child process groups are terminated (`SIGTERM`, brief grace, then `SIGKILL`), and `run_with` returns `Stopped::Cancelled(position)` at the last consistent position.
 - A wait may have no answer yet. The run goes on with what else there is to do. Once nothing is left but waits without an answer, it stops, at a position from which a run goes on later.
@@ -868,7 +898,7 @@ Where arms lead:
 - A command line runs as `/bin/sh -c` and the line. An argument list runs its program with its arguments, and no shell. On Unix, each command and answer command runs in its own process group (`process_group(0)`) so timeouts and cancellation terminate the entire process tree.
 - A command has the environment of the run, any base `env` on `Running`, and the values that its state sees (taking precedence), and runs in `dir` when set.
 - A command reads nothing: its input is empty.
-- What a command writes is always kept, as the values of its outcome: `@ok(output, errors)` for exit status 0, and `@fail(status, output, errors)` otherwise. Bytes that are not text are replaced.
+- What a command writes is always kept, as the values of its outcome: `@ok(output, errors)` for exit status 0, and `@fail(status, output, errors)` otherwise. Bytes that are not text are replaced. When the task carries a time `limit` and the command does not finish before it expires, its process group is terminated (`SIGTERM`, brief grace, then `SIGKILL`) and the task returns `@timeout`.
 - A program that a signal ended has the status that a shell gives it: 128 and the number of the signal.
 - A program that cannot start fails with 127, an empty output, and why as its errors.
 - Showing: unless it is turned off, what commands write, output and errors, goes to the standard error as it comes. Single-task steps stay byte-transparent; when more than one work task runs concurrently, lines are automatically prefixed with `[<state>] `. `Running::shell_with` also supports a line-buffered `on_output` hook receiving `(state, Stream, line)` (flushing partial trailing lines on EOF).
@@ -919,7 +949,7 @@ Where arms lead:
 - It tells, for each end of the machine, how many paths lead to it, the shortest and the longest.
 - A path is its moves. A move is a state and the arm that its outcome took, as it is written: `look:@ok(LINES, *)`. The end is last.
 - States that work, wait or run machines side by side make moves. A state that only starts what it calls makes none.
-- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: first structural combinations (all-first, single-branch deviations, and all-same-head tuples), then arm-guided witness synthesis for any arm still uncovered. One list is kept per arm (and per distinct forwarded outcome when an arm passes a bound outcome through whole, up to the cap).
+- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: first structural combinations (all-first, single-branch deviations, and all-same-head tuples), then arm-guided witness synthesis for any arm still uncovered, plus single-branch partial completions for `!` early-exit arms so every branch that can trigger an early exit is explored. One list is kept per arm (and per distinct forwarded outcome when an arm passes a bound outcome through whole, up to the cap).
 - It tells the states and the ends that no path reaches, those of machines side by side included.
 - It tells the arms that no path takes, each as its state and how the arm is written. An arm that takes `@exhausted` only is never told: entering takes it, and no outcome does.
 - It tells the outcomes that no run can take, each as its state and the outcome.
@@ -930,7 +960,7 @@ Where arms lead:
 
 - The graph is in DOT, the language of Graphviz.
 - A point leads to the state where the machine starts.
-- A state that works is a box. A state that waits is a rounded box, with its limit, as `limit 1h`.
+- A state that works is a box, showing `limit <dur>` when it has a time limit. A state that waits is a rounded box, with its limit, as `limit 1h`.
 - A state with a cap shows it, as `visits 3`.
 - An end is a double circle.
 - A state that starts what it calls is a circle, with a bold arrow to what it starts.
@@ -1023,7 +1053,7 @@ publish(
 - `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
-- A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
+- A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, its entry count, and its optional `limit`, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
 - `run` does a whole run from a position, and `run_with` adds `RunOptions` (work-only `concurrency` and `Cancel`) while passing a `Context` (`cancel`, `concurrent`) to each task. `check_runnable` runs the same pre-run open/missing validation for custom step-by-step callers.
 - `run` does the tasks of machines side by side at the same time, each on a thread of its own. A task that panics makes the run panic.
 - `shell_check` gives what keeps a flat machine from running with commands as its work: the states whose work is data.
@@ -1137,11 +1167,11 @@ The command ends with one of four codes:
 
 - `/bin/sh`, for work that is a command line, for the command that answers waits, and for the commands before and after a state.
 - A Unix system: the status of a program that a signal ended is read as Unix gives it.
-- A number is written from 0 to 9223372036854775807: no negative number can be written.
+- A number is a signed 64-bit integer from `-9223372036854775808` to `9223372036854775807`.
 - One step of a run makes 100000 moves at most, through calls and ends. More is refused as a circle of calls and ends, which no machine that passed `check` comes near.
 - Exploring makes 1000000 moves at most, follows a path for 2000 moves at most, and tries a state that runs machines side by side with 256 lists at most.
 - Exploring can tell as not reached a state or an end that a run reaches, when an outcome that is passed on whole is told apart further on by its values.
-- The command gives whole numbers and text as arguments. A parameter of the machine that starts whose type is a record or a list cannot be given by the command.
+- The command gives whole numbers, text, lists and tables (validated into typed records) as arguments via `arg.<NAME>`.
 - The header of a machine of one step is not checked when its step runs machines, or when it is the machine that starts. An outcome that such a header lists and that nothing gives is not refused.
 - A machine of one step that runs machines side by side cannot be the machine that starts: `check` says that no run ends from it.
 - A state that is given a value under a name that it does not have is not refused: the value is passed over.
@@ -1166,7 +1196,7 @@ The command ends with one of four codes:
 - `src/print.rs`: printing: syntax trees as machine text, for canonical formatting of programmatic modules (`format_module`) and for diagnostics, graphs and exploration.
 - `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
 - `src/main.rs`: the `machine` command.
-- `src/std.machine`: the standard library, `all` and `any`.
+- `src/std.machine`: the standard library, `all`, `any`, `fail-fast` and `race`.
 - `tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
 
 ## Tests
@@ -1183,7 +1213,7 @@ The command ends with one of four codes:
   - a run stops at waits without an answer, at a position that is data, and goes on later from it with the values it was given;
   - nominal record identity across modules and aliases, nested JSON readings, `|` alternative type checking, higher-order machine typing, missing values on one-step machines, and multi-branch parallel exploration.
 - The layout, in `tests/layout.rs`: the files of the example and the standard library are in their layout already, and come back to it from another indentation and from arrows out of their column; comments stay where they stand, in lines that break or join; laying out twice changes nothing; and `format_module` round-trips every file and programmatic tree while refusing invalid trees.
-- Running and the command, in `tests/run.rs`: `Running::shell` outcomes, signals, missing binaries, `prefix`, `before`/`after` hooks, and numbered `logs`; `answer` replies, empty answers, failures, and timeouts; and `machine run`/`resume` with parallel waits, save/resume deadlines, and consecutive stdin answers.
+- Running and the command, in `tests/run.rs`: `Running::shell` outcomes, signals, missing binaries, `prefix`, `before`/`after` hooks, numbered `logs`, and work step timeouts killing process groups; `answer` replies, empty answers, failures, and timeouts; `fail-fast`/`race` sibling cancellation and post-exit continuation; and `machine run`/`resume` with parallel waits, save/resume deadlines, consecutive stdin answers, and `race` against an unanswered wait.
 
 ## Decisions
 
@@ -1223,7 +1253,7 @@ The command ends with one of four codes:
 - `^` alone is kept, next to `as` (28 November 2026).
 - An arm runs no work: a command between two states is a state of its own (28 November 2026).
 - Data is data: what it is for is not a question for the language (28 November 2026).
-- The standard library holds `all` and `any` only, for now (28 November 2026).
+- The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions: sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts (`state(PARAMS)[CAP] LIMIT:`) with variable duration limits, and `!` early-exit arms on parallel states with `std: fail-fast` and `std: race`.
 - The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)".
 - The library keeps a model that a program can build in code (28 November 2026).
 - The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).

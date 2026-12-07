@@ -1177,6 +1177,15 @@ impl<'p> Expanding<'p> {
             if state.cap.is_some() {
                 left.add(Space::outcome(Head::Exhausted, Vec::new()));
             }
+            if state.limit.is_some()
+                && matches!(
+                    state.step,
+                    Written::Command(_) | Written::Arguments(_) | Written::Data(_)
+                )
+            {
+                left.add(Space::outcome(Head::Timeout, Vec::new()));
+            }
+            let mut early_left = left.clone();
             for arm in state.arms.iter().chain(&body.shared) {
                 self.here = arm.place;
                 let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = arm
@@ -1189,9 +1198,10 @@ impl<'p> Expanding<'p> {
                         (pat, typed)
                     })
                     .collect();
+                let active_left = if arm.early { &early_left } else { &left };
                 let reachable = compiled
                     .iter()
-                    .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }));
+                    .any(|(pat, typed)| active_left.may_typed(&TypedPat { pat, types: typed }));
                 if !reachable {
                     continue;
                 }
@@ -1199,7 +1209,7 @@ impl<'p> Expanding<'p> {
                 let mut bound: BTreeMap<String, Ty> = BTreeMap::new();
                 for (pat, typed) in &compiled {
                     let tp = TypedPat { pat, types: typed };
-                    let meeting = left.meet_typed(&tp);
+                    let meeting = active_left.meet_typed(&tp);
                     if meeting.is_empty() {
                         continue;
                     }
@@ -1242,7 +1252,11 @@ impl<'p> Expanding<'p> {
                     }
                 }
                 for (pat, typed) in &compiled {
-                    left = left.minus_typed(&TypedPat { pat, types: typed });
+                    let tp = TypedPat { pat, types: typed };
+                    left = left.minus_typed(&tp);
+                    if arm.early {
+                        early_left = early_left.minus_early_typed(&tp);
+                    }
                 }
             }
         }
