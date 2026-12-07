@@ -21,7 +21,10 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use machine::syntax::Head;
-use machine::{Doing, Ending, Flat, Position, Program, Ran, Running, Val};
+use machine::{
+    Cancel, Doing, Ending, Flat, Position, Program, Ran, RunOptions, Running, ShellOptions,
+    Stopped, Val,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -62,6 +65,14 @@ struct Described {
     before: Option<String>,
     /// A command line run once that work or wait has ended.
     after: Option<String>,
+    /// Working directory for commands and before/after hooks.
+    #[serde(default, deserialize_with = "placed")]
+    dir: Option<PathBuf>,
+    /// Extra base environment variables applied before state values.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    /// Maximum number of work tasks running concurrently (waits are unbounded).
+    concurrency: Option<usize>,
 }
 
 impl Described {
@@ -73,6 +84,8 @@ impl Described {
             prefix: self.prefix.clone(),
             before: self.before.clone(),
             after: self.after.clone(),
+            dir: self.dir.clone(),
+            env: self.env.clone(),
         }
     }
 }
@@ -266,6 +279,9 @@ fn act(verb: &str, flat: &Flat, described: &Described) -> Result<u8, Box<dyn Err
 /// from its start. A run that saves itself starts a file of its own, which
 /// may not be there yet.
 fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
+    if described.concurrency == Some(0) {
+        return Err("concurrency must be at least 1".into());
+    }
     let mut wrong = flat.check();
     wrong.extend(flat.shell_check());
     if !wrong.is_empty() {
@@ -289,6 +305,7 @@ fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
         start,
         answer,
         &described.running(),
+        described.concurrency,
         kept,
         BTreeMap::new(),
     )
@@ -317,6 +334,7 @@ fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 position,
                 answer,
                 &saved.running,
+                saved.concurrency,
                 Some(kept),
                 waits,
             )
@@ -334,6 +352,9 @@ struct Saved {
     /// How it does its work.
     #[serde(default)]
     running: Running,
+    /// Work-only concurrency bound, if one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<usize>,
     run: Progress,
 }
 
@@ -410,6 +431,7 @@ fn go(
     from: Position,
     answer: Option<&str>,
     running: &Running,
+    concurrency: Option<usize>,
     kept: Option<Kept>,
     waits: BTreeMap<String, Since>,
 ) -> Result<u8, Box<dyn Error>> {
@@ -427,23 +449,41 @@ fn go(
     }
     let saving = kept.is_some();
     let answers = Answers::listen(saving);
+    let cancel = Cancel::new();
+    let wake_answers = Arc::clone(&answers);
+    let sig_guard =
+        signals::Guard::install(cancel.clone(), Arc::new(move || wake_answers.cancel()));
+    let options = RunOptions {
+        concurrency,
+        cancel: Some(cancel),
+    };
     let waits = Mutex::new(waits);
     let timeout = || Val::outcome(Head::Timeout, Vec::new());
     // A reader that has left misses what it would have read: the run goes
     // on, as the work it started does.
-    let ran = flat.run(
+    let ran = flat.run_with(
         from,
-        |task| {
+        &options,
+        |task, ctx| {
             let state = task.state.as_str();
             let _ = print(&json!({ "start": state }));
-            let outcome = running.shell(task);
-            let _ = print(&Done {
-                state,
-                outcome: outcome.to_string(),
-            });
+            let outcome = running.shell_with(
+                task,
+                &ShellOptions {
+                    cancel: Some(&ctx.cancel),
+                    tag: ctx.concurrent,
+                    on_output: None,
+                },
+            );
+            if !ctx.cancel.is_cancelled() {
+                let _ = print(&Done {
+                    state,
+                    outcome: outcome.to_string(),
+                });
+            }
             outcome
         },
-        |task| {
+        |task, ctx| {
             let (state, doing) = (task.state.as_str(), &task.doing);
             let Doing::Wait { about, limit, .. } = doing else {
                 return Some(Val::fail());
@@ -469,10 +509,14 @@ fn go(
                 .early(state)
                 .or_else(|| (left() == Some(Duration::ZERO)).then(timeout))
                 .or_else(|| {
-                    answer.and_then(|command| machine::answer(command, state, doing, left()))
+                    answer.and_then(|command| {
+                        machine::answer_with(command, state, doing, left(), Some(&ctx.cancel))
+                    })
                 })
                 .or_else(|| (!saving).then(|| answers.wait(state, left())));
-            if let Some(outcome) = &outcome {
+            if !ctx.cancel.is_cancelled()
+                && let Some(outcome) = &outcome
+            {
                 locked(&waits).remove(state);
                 running.after(task, outcome);
                 let _ = print(&Done {
@@ -483,10 +527,16 @@ fn go(
             outcome
         },
     );
+    let caught_signal = sig_guard.as_ref().and_then(signals::Guard::caught);
+    drop(sig_guard);
     // A machine that the run was not given, a state that misses a value,
     // or an answer that no arm takes, is said as what is wrong.
     let ran = match ran {
         Ok(ran) => ran,
+        Err(Stopped::Cancelled(_)) => {
+            let code = caught_signal.map_or(1, |sig| (128 + sig) as u8);
+            return Ok(code);
+        }
         Err(stopped) => return Ok(said(&[stopped.to_string()])),
     };
     let (run, ended) = match ran {
@@ -508,6 +558,7 @@ fn go(
             machine,
             answer,
             running,
+            concurrency,
             run,
         })?;
     }
@@ -528,6 +579,8 @@ struct Answers {
     waiting: Mutex<Waiting>,
     /// Whether the input has ended, after which no answer comes.
     over: AtomicBool,
+    /// Whether the run was cancelled by a signal.
+    cancelled: AtomicBool,
 }
 
 /// The states that wait, and the answers that came before their state
@@ -547,6 +600,7 @@ impl Answers {
         let answers = Arc::new(Answers {
             waiting: Mutex::new(Waiting::default()),
             over: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         });
         if first {
             if !io::stdin().is_terminal() {
@@ -600,10 +654,20 @@ impl Answers {
         locked(&self.waiting).early.get_mut(state)?.pop_front()
     }
 
+    /// Wakes every thread waiting on stdin answers after cancellation.
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.over.store(true, Ordering::SeqCst);
+        locked(&self.waiting).states.clear();
+    }
+
     /// Waits for the answer to a state, for as long as the limit says:
     /// `@timeout` once the limit has passed, or the input has ended.
     fn wait(&self, state: &str, limit: Option<Duration>) -> Val {
         let timeout = || Val::outcome(Head::Timeout, Vec::new());
+        if self.cancelled.load(Ordering::SeqCst) {
+            return timeout();
+        }
         let (answer, answered) = mpsc::channel();
         {
             let mut waiting = locked(&self.waiting);
@@ -651,4 +715,118 @@ fn said(wrong: &[String]) -> u8 {
         eprintln!("machine: {wrong}");
     }
     u8::from(!wrong.is_empty())
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    use machine::Cancel;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    extern "C" fn handle(sig: i32) {
+        CAUGHT.store(sig, Ordering::SeqCst);
+        let fd = WRITE_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let byte = sig as u8;
+            // SAFETY: POSIX `write` on a pipe descriptor is async-signal-safe.
+            unsafe {
+                write(fd, (&byte as *const u8).cast::<c_void>(), 1);
+            }
+        }
+    }
+
+    pub struct Guard {
+        write_fd: i32,
+        watcher: Option<JoinHandle<()>>,
+    }
+
+    impl Guard {
+        pub fn install(cancel: Cancel, on_cancel: Arc<dyn Fn() + Send + Sync>) -> Option<Guard> {
+            let mut fds = [-1i32; 2];
+            if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            CAUGHT.store(0, Ordering::SeqCst);
+            WRITE_FD.store(write_fd, Ordering::SeqCst);
+            unsafe {
+                signal(SIGINT, handle as *const () as usize);
+                signal(SIGTERM, handle as *const () as usize);
+            }
+            let watcher = thread::spawn(move || {
+                let mut byte = 0u8;
+                let n = unsafe { read(read_fd, (&mut byte as *mut u8).cast::<c_void>(), 1) };
+                unsafe {
+                    close(read_fd);
+                }
+                if n > 0 && byte != 0 {
+                    on_cancel();
+                    cancel.cancel();
+                }
+            });
+            Some(Guard {
+                write_fd,
+                watcher: Some(watcher),
+            })
+        }
+
+        pub fn caught(&self) -> Option<i32> {
+            let sig = CAUGHT.load(Ordering::SeqCst);
+            (sig > 0).then_some(sig)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                signal(SIGINT, SIG_DFL);
+                signal(SIGTERM, SIG_DFL);
+            }
+            WRITE_FD.store(-1, Ordering::SeqCst);
+            let zero = 0u8;
+            unsafe {
+                write(self.write_fd, (&zero as *const u8).cast::<c_void>(), 1);
+                close(self.write_fd);
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    use machine::Cancel;
+    use std::sync::Arc;
+
+    pub struct Guard;
+
+    impl Guard {
+        pub fn install(_cancel: Cancel, _on_cancel: Arc<dyn Fn() + Send + Sync>) -> Option<Guard> {
+            Some(Guard)
+        }
+
+        pub fn caught(&self) -> Option<i32> {
+            None
+        }
+    }
 }
