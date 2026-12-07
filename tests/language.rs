@@ -1088,3 +1088,392 @@ top(FOO, FOO_BAR) -> @ok | @fail(...)
     assert!(flat.states()["first"].missing.is_empty());
     assert!(flat.states()["unused-branch"].missing.contains("FOO"));
 }
+
+/// Record types are nominally distinct by defining module and definition, work
+/// across import aliases, read nested JSON structures recursively, validate
+/// all fields on `Val::Record`, and refuse cyclic type definitions.
+#[test]
+fn records_keep_nominal_identity_and_nested_readings() {
+    let mod_a = machine::parse(
+        r#"
+type Item = (id: Number)
+type Author = (name: Text)
+type Commit = (sha: Text, author: Author, scores: [[Number]])
+
+make -> @ok(Item)
+  run: ()
+    @ok                         -> ^@ok(Item(7))
+
+take-item(X: Item) -> @ok(Number)
+  run: ()
+    @ok                         -> ^@ok(X.id)
+"#,
+    )
+    .unwrap();
+    let mod_b = machine::parse(
+        r#"
+type Item = (id: Number)
+
+consume(X: Item) -> @ok(Number)
+  run: ()
+    @ok                         -> ^@ok(X.id)
+"#,
+    )
+    .unwrap();
+    let modules = BTreeMap::from([
+        (PathBuf::from("a.machine"), mod_a),
+        (PathBuf::from("b.machine"), mod_b),
+    ]);
+
+    // Passing `a.Item` to `b.consume` expecting `b.Item` must be refused even
+    // though both records have the same name and fields.
+    let collide = machine::parse(
+        r#"
+use a: make
+use b: consume
+
+top -> @ok(Number)
+  first: make
+    @ok(X)                      -> use-it(X)
+  use-it(X): consume(X)
+    @ok(N)                      -> ^@ok(N)
+"#,
+    )
+    .unwrap();
+    let wrong = Program::of(collide, &modules)
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong
+            .0
+            .iter()
+            .any(|msg| msg.contains("X of consume is a Item")),
+        "{wrong}"
+    );
+
+    // Matching `a.Item` with `b.Item` pattern annotation must be refused.
+    let mismatch_pat = machine::parse(
+        r#"
+use a: make
+use b: Item as OtherItem
+
+top -> @ok
+  first: make
+    @ok(X: OtherItem)           -> ^@ok
+    @ok                         -> ^@ok
+"#,
+    )
+    .unwrap();
+    let wrong = Program::of(mismatch_pat, &modules)
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong.0.iter().any(|msg| msg.contains("can never match")),
+        "{wrong}"
+    );
+
+    // Renaming a record on import preserves identity with its defining module.
+    let aliased = machine::parse(
+        r#"
+use a: Item as AliasItem, make, take-item
+
+top -> @ok(Number)
+  first: make
+    @ok(X: AliasItem)           -> second(X)
+  second(X: AliasItem): take-item(AliasItem(X.id))
+    @ok(N)                      -> ^@ok(N)
+"#,
+    )
+    .unwrap();
+    let flat = Program::of(aliased, &modules)
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap();
+    assert!(flat.check().is_empty());
+    let (out, _) = ran(&flat, |_, _, _| unreachable!());
+    assert_eq!(out, Val::outcome(Head::Ok, vec![Val::Number(7)]));
+
+    // Nested JSON reading (`[Commit]` referencing `Author` not imported here,
+    // plus `[[Number]]`), and rejecting incomplete `Val::Record` on Data.
+    let nested = machine::parse(
+        r#"
+use a: Commit
+
+top -> @ok([Commit]) | @fail(bad)
+  fetch: $ fetch-commits
+    @ok(CS: [Commit], *)        -> check-data(CS)
+    @ok                         -> ^@fail(bad)
+    @fail                       -> ^@fail(bad)
+  check-data(CS: [Commit]): {"kind": "verify"}
+    @ok(C: Commit)              -> ^@ok(CS)
+    *                           -> ^@fail(bad)
+"#,
+    )
+    .unwrap();
+    let flat = Program::of(nested, &modules)
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap();
+    assert!(flat.check().is_empty());
+
+    let good_json = r#"[{"sha":"abc","author":{"name":"alice"},"scores":[[1,2]]}]"#;
+    let bad_nested_json = r#"[{"sha":"abc","author":{"name":99},"scores":[[1,2]]}]"#;
+    let (out, _) = ran(&flat, |state, _, _| match state {
+        "fetch" => command("", 0, bad_nested_json),
+        _ => unreachable!(),
+    });
+    assert_eq!(out, Val::outcome(Head::Fail, vec![Val::Text("bad".into())]));
+
+    // Incomplete Val::Record (missing required fields) must not match `C: Commit`.
+    let (out, _) = ran(&flat, |state, _, _| match state {
+        "fetch" => command("", 0, good_json),
+        "check-data" => Val::outcome(
+            Head::Ok,
+            vec![Val::Record {
+                ty: "Commit".into(),
+                fields: BTreeMap::new(),
+            }],
+        ),
+        _ => unreachable!(),
+    });
+    assert_eq!(out, Val::outcome(Head::Fail, vec![Val::Text("bad".into())]));
+
+    // Complete Val::Record with nested valid fields succeeds.
+    let complete_commit = Val::Record {
+        ty: "Commit".into(),
+        fields: BTreeMap::from([
+            ("sha".into(), Val::Text("abc".into())),
+            (
+                "author".into(),
+                Val::Record {
+                    ty: "Author".into(),
+                    fields: BTreeMap::from([("name".into(), Val::Text("alice".into()))]),
+                },
+            ),
+            (
+                "scores".into(),
+                Val::List(vec![Val::List(vec![Val::Number(1)])]),
+            ),
+        ]),
+    };
+    let (out, _) = ran(&flat, |state, _, _| match state {
+        "fetch" => command("", 0, good_json),
+        "check-data" => Val::outcome(Head::Ok, vec![complete_commit.clone()]),
+        _ => unreachable!(),
+    });
+    assert!(matches!(out, Val::Outcome { head: Head::Ok, .. }));
+
+    // Cyclic type definitions are refused cleanly instead of overflowing.
+    for cyclic in [
+        "type Node = (next: Node)\ntop(N: Node) -> @ok\n  run: ()\n    @ok -> ^@ok\n",
+        "type Tree = (children: [Tree])\ntop -> @ok | @fail\n  run: $ true\n    @ok(T: Tree, *) -> ^@ok\n    @ -> ^@fail\n",
+        "type Alpha = (b: Beta)\ntype Beta = (a: Alpha)\ntop -> @ok | @fail\n  run: $ true\n    @ok(X: Alpha, *) -> ^@ok\n    @ -> ^@fail\n",
+        "type Rec = @ok | Rec\ntop -> Rec\n  run: ()\n    @ok -> ^@ok\n",
+    ] {
+        let m = machine::parse(cyclic).unwrap();
+        let wrong = Program::of(m, &BTreeMap::new())
+            .unwrap()
+            .flatten(Some("top"), &BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            wrong.0.iter().any(|msg| msg.contains("refers to itself")),
+            "{cyclic} -> {wrong}"
+        );
+    }
+}
+
+/// Alternatives joined by `|` may bind the same name with compatible types,
+/// and refuse incompatible types.
+#[test]
+fn alternatives_check_bound_names_and_types() {
+    let valid = loaded(
+        r#"
+top -> @ok(Text) | @fail(...)
+  run: $ cmd
+    @ok(MSG, *)                 -> ^@ok(MSG)
+    @fail(2, MSG, *) | @fail(4, *, MSG) -> ^@ok(MSG)
+    @fail as F                  -> ^F
+"#,
+        "top",
+        &[],
+    );
+    let (out, _) = ran(&valid, |_, _, _| command("from-err", 4, "from-out"));
+    assert_eq!(
+        out,
+        Val::outcome(Head::Ok, vec![Val::Text("from-err".into())])
+    );
+
+    let incompatible = machine::parse(
+        r#"
+top -> @ok | @fail(...)
+  run: $ cmd
+    @ok                         -> ^@ok
+    @fail(X, *, *) | @fail(*, X, *) -> use-x(X)
+  use-x(X): $ echo "$X"
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+    )
+    .unwrap();
+    let wrong = Program::of(incompatible, &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong
+            .0
+            .iter()
+            .any(|msg| msg.contains("both sides of | give X the same type")),
+        "{wrong}"
+    );
+}
+
+/// Higher-order machines accept stricter subtypes without dead-arm errors
+/// inside the callee, propagate specialized outcomes to callers, and allow
+/// named machines with defaulted machine parameters.
+#[test]
+fn higher_order_machines_preserve_subtypes_and_specialize_outcomes() {
+    // `all(ok-a & ok-b)` compiles despite infallible branches and needs no `@fail` arm.
+    let infallible = loaded(
+        r#"
+use std: all
+
+ok-a -> @ok
+  run: ()
+    @ok                         -> ^@ok
+
+ok-b -> @ok
+  run: ()
+    @ok                         -> ^@ok
+
+top -> @ok
+  run: all(ok-a & ok-b)
+    @ok                         -> ^@ok
+"#,
+        "top",
+        &[],
+    );
+    let (out, _) = ran(&infallible, |_, _, _| unreachable!());
+    assert_eq!(out, Val::ok());
+
+    // `all(a & b)` specializes its failure outcomes so callers and `fits`
+    // see only `@fail(a) | @fail(b)` instead of wide `@fail(...)`.
+    let specialized = loaded(
+        r#"
+use std: all
+
+a -> @ok | @fail(a)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(a)
+
+b -> @ok | @fail(b)
+  step: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(b)
+
+wrap(job: @ok(...) | @fail(a) | @fail(b)) -> @ok | @fail(a) | @fail(b)
+  run: job
+    @ok                         -> ^@ok
+    @fail(a)                    -> ^@fail(a)
+    @fail(b)                    -> ^@fail(b)
+
+top -> @ok | @fail(a) | @fail(b)
+  run: wrap(all(a & b))
+    @ok                         -> ^@ok
+    @fail(a)                    -> ^@fail(a)
+    @fail(b)                    -> ^@fail(b)
+"#,
+        "top",
+        &[],
+    );
+    let (out, _) = ran(&specialized, |state, _, _| {
+        if state.ends_with("/b/step") {
+            command("err", 1, "")
+        } else {
+            command("", 0, "")
+        }
+    });
+    assert_eq!(out, Val::outcome(Head::Fail, vec![Val::Text("b".into())]));
+
+    // Passing a stricter subtype to a nested higher-order machine using `all`
+    // still compiles cleanly.
+    let nested_ho = loaded(
+        r#"
+use std: all
+
+ok-a -> @ok
+  run: ()
+    @ok                         -> ^@ok
+
+ok-b -> @ok
+  run: ()
+    @ok                         -> ^@ok
+
+outer(job: @ok | @fail(...)) -> @ok | @fail(...)
+  run: all(job & ok-b)
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+
+top -> @ok
+  run: outer(ok-a)
+    @ok                         -> ^@ok
+"#,
+        "top",
+        &[],
+    );
+    let (out, _) = ran(&nested_ho, |_, _, _| unreachable!());
+    assert_eq!(out, Val::ok());
+
+    // Passing a machine by name to a machine parameter works when its own
+    // machine parameters have defaults.
+    let defaulted_mp = loaded(
+        r#"
+inner(X, helper: @ok = ()) -> @ok
+  run: helper
+    @ok                         -> check
+  check: $ echo "$X"
+    @ok                         -> ^@ok
+    @fail                       -> ^@ok
+
+caller(f: (Text) -> @ok) -> @ok
+  run: f("hi")
+    @ok                         -> ^@ok
+
+top = caller(inner)
+"#,
+        "top",
+        &[],
+    );
+    let (out, _) = ran(&defaulted_mp, |_, _, _| command("", 0, ""));
+    assert_eq!(out, Val::ok());
+
+    // A genuinely shadowed arm against a parameter's declared type is still
+    // refused even when a stricter subtype is passed.
+    let dead_arm = machine::parse(
+        r#"
+ok-only -> @ok
+  run: ()
+    @ok                         -> ^@ok
+
+bad(job: @ok | @fail(a)) -> @ok | @fail(a)
+  run: job
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(a)
+    @fail(a)                    -> ^@fail(a)
+
+top = bad(ok-only)
+"#,
+    )
+    .unwrap();
+    let wrong = Program::of(dead_arm, &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong.0.iter().any(|msg| msg.contains("can never match")),
+        "{wrong}"
+    );
+}
