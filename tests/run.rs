@@ -671,9 +671,9 @@ top -> @ok | @fail(...)
         assert_eq!(out.status.code(), Some(75), "{out:?}");
         assert!(save.exists());
 
-        // Starting a new run over an existing save file fails with 125.
+        // Starting a new run over an existing save file fails with 1.
         let overwrite = machine_bin(&["run", &entry_arg, "start=top", &save_arg], None);
-        assert_eq!(overwrite.status.code(), Some(125), "{overwrite:?}");
+        assert_eq!(overwrite.status.code(), Some(1), "{overwrite:?}");
 
         // Resuming with no answer keeps waiting (exit 75).
         let still_waiting = machine_bin(&["resume", save.to_str().unwrap()], Some(""));
@@ -801,9 +801,9 @@ par = all(a & b)
         let serial_err = String::from_utf8_lossy(&serial.stderr);
         assert!(serial_err.contains("from-a\n") && !serial_err.contains("[run/a]"));
 
-        // `concurrency=0` is refused cleanly.
+        // `concurrency=0` is refused cleanly by `clic` validation (`min = 1`).
         let bad = machine_bin(&["run", &entry, "start=par", "concurrency=0"], None);
-        assert_eq!(bad.status.code(), Some(125), "{bad:?}");
+        assert_eq!(bad.status.code(), Some(1), "{bad:?}");
 
         // `SIGTERM` stops the run with 143 and leaves no orphan grandchild.
         #[cfg(unix)]
@@ -878,7 +878,7 @@ good-two -> @ok | @fail
 type Pr = (number: Number, url: Text)
 
 show(PR: Pr, TAGS: [Text]) -> @ok
-  run: ["printf", "%s:%s", "{{PR.number}}", "{{TAGS}}"]
+  run: ["printf", "%s:%s:%s", "{{PR.number}}", "{{PR.url}}", "{{TAGS}}"]
     @ok                         -> ^@ok
     @fail                       -> ^@ok
 "#,
@@ -900,11 +900,115 @@ url = "https://example.test/7"
 "#,
         )
         .unwrap();
-        let out = machine_bin(&["run", toml.to_str().unwrap()], None);
+        let out = machine_bin(&["run", "-c", toml.to_str().unwrap()], None);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // `{{TAGS}}` splats in `Work::Arguments` -> printf "%s:%s" 7 ci release -> "7:cirelease:"
-        assert!(stdout.contains("7:ci"), "{stdout}");
+        // `{{TAGS}}` splats in `Work::Arguments` -> printf "%s:%s:%s" 7 https://example.test/7 ci release
+        assert!(stdout.contains("7:https://example.test/7:ci"), "{stdout}");
+
+        // JSON config file (`-c flow.json`), POSIX `--flag` overrides, `--unset`,
+        // `--help`, `--version`, and standard usage exit code 2.
+        let json_cfg = dir.join("flow.json");
+        fs::write(
+            &json_cfg,
+            r#"{
+  "entry": "flow.machine",
+  "start": "show",
+  "arg": {
+    "TAGS": ["json", "cfg"],
+    "PR": { "number": 11, "url": "https://example.test/11" }
+  }
+}"#,
+        )
+        .unwrap();
+        let out = machine_bin(
+            &[
+                "run",
+                "-c",
+                json_cfg.to_str().unwrap(),
+                "--arg.PR.number=12",
+                "--arg.PR.url=\"12\"",
+                "--no-show",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("12:12:json"), "{stdout}");
+
+        // Leading-zero text stays Text; inline JSON and inline TOML record literals both work.
+        let leading_zero = machine_bin(
+            &[
+                "run",
+                "-c",
+                json_cfg.to_str().unwrap(),
+                "--arg.PR.url=007",
+                "--no-show",
+            ],
+            None,
+        );
+        assert_eq!(leading_zero.status.code(), Some(0), "{leading_zero:?}");
+        assert!(
+            String::from_utf8_lossy(&leading_zero.stdout).contains("11:007:json"),
+            "{leading_zero:?}"
+        );
+
+        let inline_json = machine_bin(
+            &[
+                "run",
+                "-c",
+                json_cfg.to_str().unwrap(),
+                r#"--arg.PR={"number": 15, "url": "https://example.test/15"}"#,
+                "--no-show",
+            ],
+            None,
+        );
+        assert_eq!(inline_json.status.code(), Some(0), "{inline_json:?}");
+        assert!(
+            String::from_utf8_lossy(&inline_json.stdout)
+                .contains("15:https://example.test/15:json"),
+            "{inline_json:?}"
+        );
+
+        let inline_toml = machine_bin(
+            &[
+                "run",
+                "-c",
+                json_cfg.to_str().unwrap(),
+                r#"--arg.PR={ number = 16, url = "https://example.test/16" }"#,
+                "--no-show",
+            ],
+            None,
+        );
+        assert_eq!(inline_toml.status.code(), Some(0), "{inline_toml:?}");
+        assert!(
+            String::from_utf8_lossy(&inline_toml.stdout)
+                .contains("16:https://example.test/16:json"),
+            "{inline_toml:?}"
+        );
+
+        // `--unset` clears an inherited config arg so `check` still passes while `run` refuses missing arg.
+        let unset_check = machine_bin(
+            &["check", "-c", toml.to_str().unwrap(), "--unset", "arg.TAGS"],
+            None,
+        );
+        assert_eq!(unset_check.status.code(), Some(0), "{unset_check:?}");
+        let unset_run = machine_bin(
+            &["run", "-c", toml.to_str().unwrap(), "--unset", "arg.TAGS"],
+            None,
+        );
+        assert_eq!(unset_run.status.code(), Some(1), "{unset_run:?}");
+
+        // `--help`, `--version`, and CLI usage error (`exit::USAGE = 2`).
+        let help = machine_bin(&["--help"], None);
+        assert_eq!(help.status.code(), Some(0), "{help:?}");
+        let ver = machine_bin(&["--version"], None);
+        assert_eq!(ver.status.code(), Some(0), "{ver:?}");
+        assert!(String::from_utf8_lossy(&ver.stdout).contains("machine 0.2.0"));
+        let missing_entry = machine_bin(&["check"], None);
+        assert_eq!(missing_entry.status.code(), Some(2), "{missing_entry:?}");
+        let bad_flag = machine_bin(&["run", "--not-a-flag"], None);
+        assert_eq!(bad_flag.status.code(), Some(2), "{bad_flag:?}");
     }
 
     /// CLI `race(fast-work & slow-wait)` cancels the unanswered wait promptly
@@ -985,7 +1089,7 @@ ask -> @ok | @fail
         without.as_object_mut().unwrap().remove("schema_version");
         fs::write(&missing, serde_json::to_vec(&without).unwrap()).unwrap();
         let out = machine_bin(&["resume", missing.to_str().unwrap()], None);
-        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("schema_version"),
             "{out:?}"
@@ -996,7 +1100,7 @@ ask -> @ok | @fail
         saved["schema_version"] = serde_json::json!(machine::SCHEMA_VERSION + 1);
         fs::write(&future, serde_json::to_vec(&saved).unwrap()).unwrap();
         let out = machine_bin(&["resume", future.to_str().unwrap()], None);
-        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("unsupported schema_version"),
             "{out:?}"

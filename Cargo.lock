@@ -4,12 +4,17 @@ version = 4
 
 [[package]]
 name = "clic"
-version = "0.1.0"
-source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v0.1.0#a8bf316577cc141fcfcf88d92bf54e927621d9fd"
+version = "1.1.0"
+source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
 dependencies = [
- "serde",
+ "clic-derive",
  "toml",
 ]
+
+[[package]]
+name = "clic-derive"
+version = "1.1.0"
+source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
 
 [[package]]
 name = "equivalent"

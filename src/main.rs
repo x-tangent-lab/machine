@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -21,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use clic::Clic;
 use machine::syntax::Head;
 use machine::{
     Cancel, Doing, Ending, Flat, Position, Program, Ran, RunOptions, Running, ShellOptions,
@@ -33,116 +33,131 @@ use serde_json::{Value, json};
 /// `sysexits` has for "try again later".
 const SAVED: u8 = 75;
 
-/// What the command reads: which file and machine to start, where modules
-/// are found, the run's arguments, and how a run answers its waits and
-/// keeps itself.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Described {
-    #[serde(deserialize_with = "clic::path")]
-    entry: PathBuf,
+/// Describe, check, explore, draw, run, and format state machines.
+#[derive(Clic)]
+#[clic(name = "machine", version, no_env, overrides = "both")]
+struct Cli {
+    /// Entry `.machine` file, resolved relative to the config file or working folder.
+    entry: Option<clic::Path>,
+    /// Machine of the entry file to start (omit for the only one, or all in `check`).
     start: Option<String>,
     /// Roots of module paths, after the entry's folder.
-    #[serde(default)]
-    library: Vec<Root>,
-    /// The arguments of the start, by name.
-    #[serde(default)]
-    arg: BTreeMap<String, Value>,
-    /// A command line that answers each wait, in place of the input.
+    #[clic(default)]
+    library: Vec<clic::Path>,
+    /// Arguments given to the starting machine, by name.
+    #[clic(default)]
+    arg: BTreeMap<String, ArgValue>,
+    /// Command line that answers each wait, in place of standard input.
     answer: Option<String>,
-    /// The file where a run saves itself once nothing is left to do but
-    /// waits without an answer, in place of waiting for one.
-    #[serde(default, deserialize_with = "placed")]
-    save: Option<PathBuf>,
-    /// Whether what commands write is shown on the standard error.
-    show: Option<bool>,
-    /// A folder where what commands write is kept.
-    #[serde(default, deserialize_with = "placed")]
-    logs: Option<PathBuf>,
-    /// An argument list put before every command.
-    #[serde(default)]
+    /// File where a run saves itself once only unanswered waits are left.
+    save: Option<clic::Path>,
+    /// Whether what commands write goes to standard error as it comes.
+    #[clic(default = true)]
+    show: bool,
+    /// Folder where each run of each state's command keeps what it writes.
+    logs: Option<clic::Path>,
+    /// Argument list put before every command of a state.
+    #[clic(default)]
     prefix: Vec<String>,
-    /// A command line run before each state's work or wait.
+    /// Command line run before each state's work or wait.
     before: Option<String>,
-    /// A command line run once that work or wait has ended.
+    /// Command line run once each state's work or wait has ended.
     after: Option<String>,
     /// Working directory for commands and before/after hooks.
-    #[serde(default, deserialize_with = "placed")]
-    dir: Option<PathBuf>,
-    /// Extra base environment variables applied before state values.
-    #[serde(default)]
+    dir: Option<clic::Path>,
+    /// Base environment variables applied before state values.
+    #[clic(default)]
     env: BTreeMap<String, String>,
-    /// Maximum number of work tasks running concurrently (waits are unbounded).
+    /// Maximum number of concurrent work tasks (waits are unbounded).
+    #[clic(min = 1)]
     concurrency: Option<usize>,
+    #[clic(subcommand)]
+    command: Command,
 }
 
-impl Described {
+#[derive(Clic)]
+enum Command {
+    /// Check the flat machine (or every top-level machine and type when `start` is omitted).
+    Check,
+    /// Explore every path of the flat machine and print JSON lines.
+    Explore,
+    /// Print the flat machine as versioned JSON (`schema_version = 1`).
+    Flatten,
+    /// Print the flat machine as a Graphviz DOT graph.
+    Graph,
+    /// Run the flat machine with commands as its work.
+    Run,
+    /// Resume a run previously saved with `--save`.
+    #[clic(no_config)]
+    Resume {
+        /// Saved run file.
+        #[clic(positional)]
+        file: PathBuf,
+    },
+    /// Format machine files and folders in place.
+    #[clic(no_config)]
+    Fmt {
+        /// Machine files or folders to format.
+        #[clic(positional, non_empty)]
+        files: Vec<PathBuf>,
+    },
+}
+
+impl Cli {
     /// How the run does its work.
     fn running(&self) -> Running {
         Running {
-            show: self.show.unwrap_or(true),
-            logs: self.logs.clone(),
+            show: self.show,
+            logs: self.logs.as_ref().map(|path| path.0.clone()),
             prefix: self.prefix.clone(),
             before: self.before.clone(),
             after: self.after.clone(),
-            dir: self.dir.clone(),
+            dir: self.dir.as_ref().map(|path| path.0.clone()),
             env: self.env.clone(),
         }
     }
 }
 
-/// A root of module paths, from where it is written.
-#[derive(Deserialize)]
-struct Root(#[serde(deserialize_with = "clic::path")] PathBuf);
-
-fn placed<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<PathBuf>, D::Error> {
-    clic::path(data).map(Some)
-}
-
 fn main() -> ExitCode {
-    let verbs = [
-        "check", "explore", "flatten", "fmt", "graph", "run", "resume",
-    ];
-    let chain = clic::chain("machine", &verbs, env::args_os().skip(1));
-    let status = chain.map_err(Into::into).and_then(|(verb, chain)| {
-        if verb == "resume" {
-            return resume(&chain);
+    let cli = Cli::parse();
+    let status = match &cli.command {
+        Command::Resume { file } => resume(file),
+        Command::Fmt { files } => formatted(files),
+        Command::Check | Command::Explore | Command::Flatten | Command::Graph | Command::Run => {
+            dispatch(&cli)
         }
-        if verb == "fmt" {
-            return formatted(&chain);
-        }
-        let described: Described = clic::described(&chain)?;
-        let mut roots: Vec<PathBuf> = described
-            .library
-            .iter()
-            .map(|root| root.0.clone())
-            .collect();
-        if let Some(path) = env::var_os("MACHINE_PATH") {
-            roots.extend(env::split_paths(&path));
-        }
-        let program = match Program::load(&described.entry, &roots) {
-            Ok(program) => program,
-            Err(wrong) => return Ok(said(&wrong.0)),
-        };
-        let arguments: BTreeMap<String, Val> = described
-            .arg
-            .iter()
-            .map(|(name, value)| (name.clone(), argument(value)))
-            .collect();
-        if verb == "check" && described.start.is_none() {
-            return Ok(said(&program.check_all(&arguments)));
-        }
-        Ok(
-            match program.flatten(described.start.as_deref(), &arguments) {
-                Ok(flat) => act(verb, &flat, &described)?,
-                Err(wrong) => said(&wrong.0),
-            },
-        )
-    });
+    };
     ExitCode::from(status.unwrap_or_else(|error: Box<dyn Error>| {
         eprintln!("machine: {error}");
-        clic::FAILED
+        clic::exit::ERROR
     }))
+}
+
+fn dispatch(cli: &Cli) -> Result<u8, Box<dyn Error>> {
+    let Some(entry) = &cli.entry else {
+        eprintln!("machine: missing required option `entry`");
+        return Ok(clic::exit::USAGE);
+    };
+    let mut roots: Vec<PathBuf> = cli.library.iter().map(|root| root.0.clone()).collect();
+    if let Some(path) = env::var_os("MACHINE_PATH") {
+        roots.extend(env::split_paths(&path));
+    }
+    let program = match Program::load(entry, &roots) {
+        Ok(program) => program,
+        Err(wrong) => return Ok(said(&wrong.0)),
+    };
+    let arguments: BTreeMap<String, Val> = cli
+        .arg
+        .iter()
+        .map(|(name, value)| (name.clone(), value.0.clone()))
+        .collect();
+    if matches!(cli.command, Command::Check) && cli.start.is_none() {
+        return Ok(said(&program.check_all(&arguments)));
+    }
+    Ok(match program.flatten(cli.start.as_deref(), &arguments) {
+        Ok(flat) => act(&cli.command, &flat, cli)?,
+        Err(wrong) => said(&wrong.0),
+    })
 }
 
 /// Writes each machine file it is given, or that a folder it is given
@@ -150,13 +165,10 @@ fn main() -> ExitCode {
 /// file is laid out before any is written, and one that cannot be read or
 /// laid out is said with its name, and left as it is. It ends with 1 when
 /// it changed a file, so that a check can tell a file out of its layout.
-fn formatted(given: &[OsString]) -> Result<u8, Box<dyn Error>> {
-    if given.is_empty() {
-        return Err("fmt takes the machine files to lay out, or folders that hold them".into());
-    }
+fn formatted(given: &[PathBuf]) -> Result<u8, Box<dyn Error>> {
     let mut files = Vec::new();
     let mut wrong = Vec::new();
-    for given in given.iter().map(Path::new) {
+    for given in given.iter().map(PathBuf::as_path) {
         if !given.is_dir() {
             files.push(given.to_owned());
             continue;
@@ -197,7 +209,7 @@ fn formatted(given: &[OsString]) -> Result<u8, Box<dyn Error>> {
     }
     if !wrong.is_empty() {
         said(&wrong);
-        return Ok(clic::FAILED);
+        return Ok(clic::exit::ERROR);
     }
     Ok(u8::from(!laid.is_empty()))
 }
@@ -219,6 +231,108 @@ fn held(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// A starting-machine argument read from `clic`'s merged tree (config files
+/// and CLI overrides).
+struct ArgValue(Val);
+
+impl clic::value::Value for ArgValue {
+    const TYPE_SPEC: clic::value::TypeSpec = clic::value::TypeSpec::Custom("value");
+
+    fn read(entry: &clic::tree::Entry, ctx: &mut clic::value::ReadCtx) -> Option<Self> {
+        entry_to_json(entry, ctx).map(|value| Self(argument(&value)))
+    }
+}
+
+/// Converts a `clic` tree entry into JSON so whole numbers, arrays, and
+/// nested record tables keep their native types across config files and
+/// CLI overrides.
+fn entry_to_json(entry: &clic::tree::Entry, ctx: &mut clic::value::ReadCtx) -> Option<Value> {
+    use clic::tree::{Node, Scalar};
+    match &entry.node {
+        Node::Scalar(Scalar::Int(i)) => Some(
+            i64::try_from(*i)
+                .map(|n| Value::Number(n.into()))
+                .or_else(|_| u64::try_from(*i).map(|n| Value::Number(n.into())))
+                .unwrap_or_else(|_| Value::String(i.to_string())),
+        ),
+        Node::Scalar(Scalar::Uint(u)) => Some(
+            u64::try_from(*u)
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or_else(|_| Value::String(u.to_string())),
+        ),
+        Node::Scalar(Scalar::Float(f)) => Some(
+            serde_json::Number::from_f64(*f)
+                .map_or_else(|| Value::String(f.to_string()), Value::Number),
+        ),
+        Node::Scalar(Scalar::Bool(b)) => Some(Value::Bool(*b)),
+        Node::Scalar(Scalar::String(s)) => Some(Value::String(s.clone())),
+        Node::Scalar(Scalar::Null) => Some(Value::Null),
+        Node::Scalar(Scalar::OsString(_)) => {
+            ctx.error(
+                entry,
+                clic::ErrorKind::Deserialize,
+                "argument must be valid UTF-8",
+            );
+            None
+        }
+        Node::Typed { value, .. } => Some(match canonical_i64(value) {
+            Some(n) => Value::Number(n.into()),
+            None => Value::String(value.clone()),
+        }),
+        Node::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut ok = true;
+            for item in items {
+                match entry_to_json(item, ctx) {
+                    Some(v) => out.push(v),
+                    None => ok = false,
+                }
+            }
+            ok.then_some(Value::Array(out))
+        }
+        Node::Table(table) => {
+            let mut out = serde_json::Map::with_capacity(table.len());
+            let mut ok = true;
+            for (key, child) in table {
+                ctx.push(key.clone());
+                match entry_to_json(child, ctx) {
+                    Some(v) => {
+                        out.insert(key.clone(), v);
+                    }
+                    None => ok = false,
+                }
+                ctx.pop();
+            }
+            ok.then_some(Value::Object(out))
+        }
+        other => {
+            ctx.error(
+                entry,
+                clic::ErrorKind::Deserialize,
+                format!("unsupported argument value type `{}`", other.type_name()),
+            );
+            None
+        }
+    }
+}
+
+/// Parses an unquoted canonical base-10 `i64` (rejecting leading zeros, `+`,
+/// and `-0` so strings like `007` or `+1` stay text).
+fn canonical_i64(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let valid = digits == "0"
+        || (digits
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() && *b != b'0')
+            && digits.bytes().all(|b| b.is_ascii_digit()));
+    if valid && text != "-0" {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
 /// A value of the chain, as the run gives it: whole numbers as numbers,
 /// arrays as lists, and tables or other values as JSON text (which typed
 /// record parameters read into records).
@@ -233,12 +347,12 @@ fn argument(value: &Value) -> Val {
     }
 }
 
-/// Does what the verb says with a flat machine, and returns the status to
+/// Does what the command says with a flat machine, and returns the status to
 /// end with.
-fn act(verb: &str, flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
-    match verb {
-        "check" => Ok(said(&flat.check())),
-        "explore" => {
+fn act(command: &Command, flat: &Flat, cli: &Cli) -> Result<u8, Box<dyn Error>> {
+    match command {
+        Command::Check => Ok(said(&flat.check())),
+        Command::Explore => {
             let found = flat.explore();
             #[derive(Serialize)]
             struct Paths<'a> {
@@ -267,33 +381,31 @@ fn act(verb: &str, flat: &Flat, described: &Described) -> Result<u8, Box<dyn Err
             }
             Ok(0)
         }
-        "graph" => {
+        Command::Graph => {
             print!("{}", flat.graph());
             Ok(0)
         }
-        "flatten" => {
+        Command::Flatten => {
             let mut printed = io::stdout().lock();
             serde_json::to_writer_pretty(&mut printed, flat)?;
             writeln!(printed)?;
             Ok(0)
         }
-        _ => run(flat, described),
+        Command::Run => run(flat, cli),
+        Command::Resume { .. } | Command::Fmt { .. } => unreachable!(),
     }
 }
 
 /// Runs a machine whose work is commands, once it has passed every check,
 /// from its start. A run that saves itself starts a file of its own, which
 /// may not be there yet.
-fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
-    if described.concurrency == Some(0) {
-        return Err("concurrency must be at least 1".into());
-    }
+fn run(flat: &Flat, cli: &Cli) -> Result<u8, Box<dyn Error>> {
     let mut wrong: Vec<String> = flat.check().into_iter().map(|d| d.to_string()).collect();
     wrong.extend(flat.shell_check());
     if !wrong.is_empty() {
         return Ok(said(&wrong));
     }
-    let kept = match &described.save {
+    let kept = match &cli.save {
         Some(path) => {
             let kept = Kept::lock(path)?;
             if path.exists() {
@@ -305,13 +417,13 @@ fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
         None => None,
     };
     let start = flat.start()?;
-    let answer = described.answer.as_deref();
+    let answer = cli.answer.as_deref();
     go(
         flat,
         start,
         answer,
-        &described.running(),
-        described.concurrency,
+        &cli.running(),
+        cli.concurrency,
         kept,
         BTreeMap::new(),
     )
@@ -319,11 +431,7 @@ fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
 
 /// Goes on with the run that a file keeps, from where it stopped, and
 /// keeps it there again. A run that has ended says so again.
-fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
-    let [path] = chain else {
-        return Err("resume takes the file that a run saved, alone".into());
-    };
-    let path = Path::new(path);
+fn resume(path: &Path) -> Result<u8, Box<dyn Error>> {
     let kept = Kept::lock(path)?;
     let read = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let saved: Saved =
