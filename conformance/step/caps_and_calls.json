@@ -1,0 +1,524 @@
+{
+  "name": "caps-and-calls",
+  "source": "flow -> @ok | @fail(gave-up) | @fail(aborted)\n  try[2]: inner\n    @ok                         -> ^@ok\n    @fail(retry, REASON)        -> fix(REASON)\n    @exhausted                  -> ^@fail(gave-up)\n  fix(REASON): {\"fix\": \"{{REASON}}\"}\n    @ok                         -> try\n    *                           -> ^@fail(aborted)\n\n  inner -> @ok | @fail(retry, Text)\n    check[2]: {\"check\": true}\n      @ok                       -> ^@ok\n      @fail(abort)              -> ^^@fail(aborted)\n      @fail(transient)          -> check\n      @exhausted                -> ^@fail(retry, \"exhausted-inner\")\n      *                         -> ^@fail(retry, \"other\")\n",
+  "start": "flow",
+  "args": {},
+  "flat": {
+    "schema_version": 1,
+    "machine": "flow",
+    "start": "try",
+    "states": {
+      "^@fail(aborted)": {
+        "end": {}
+      },
+      "^@fail(gave-up)": {
+        "end": {}
+      },
+      "^@ok": {
+        "end": {}
+      },
+      "fix": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "fix",
+                {
+                  "value": {
+                    "slot": "fix:REASON"
+                  }
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "enter": {
+                "state": "try"
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "end": {
+                "state": "^@fail(aborted)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "aborted"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      },
+      "try": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "try/inner"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "end": {
+                "state": "^@ok",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": []
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "literal": "retry"
+                    },
+                    {
+                      "bind": {
+                        "name": "REASON"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(retry, REASON)",
+            "to": {
+              "enter": {
+                "state": "fix",
+                "binds": [
+                  [
+                    "fix:REASON",
+                    {
+                      "bound": "REASON"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@exhausted"
+                }
+              }
+            ],
+            "written": "@exhausted",
+            "to": {
+              "end": {
+                "state": "^@fail(gave-up)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "gave-up"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "visits": 2
+      },
+      "try/inner": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "try/inner/check"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "try",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "try/inner/check": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "check",
+                {
+                  "other": true
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "feed": {
+                "state": "try/inner",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": []
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "literal": "abort"
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(abort)",
+            "to": {
+              "end": {
+                "state": "^@fail(aborted)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "aborted"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "literal": "transient"
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(transient)",
+            "to": {
+              "enter": {
+                "state": "try/inner/check"
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@exhausted"
+                }
+              }
+            ],
+            "written": "@exhausted",
+            "to": {
+              "feed": {
+                "state": "try/inner",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "retry",
+                      "exhausted-inner"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "try/inner",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "retry",
+                      "other"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "visits": 2,
+        "within": [
+          {
+            "state": "try",
+            "machine": "inner"
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": [
+              "abort"
+            ]
+          },
+          {
+            "kind": "@fail",
+            "values": [
+              "transient"
+            ]
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "inner-cap-resets-across-outer-retries-until-exhausted",
+      "initial_pending": [
+        {
+          "state": "try/inner/check",
+          "doing": {
+            "data": {
+              "check": true
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fix",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_refused": true
+        },
+        {
+          "state": "try/inner/check",
+          "outcome": {
+            "kind": "@fail",
+            "values": [
+              "transient"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "try/inner/check",
+              "doing": {
+                "data": {
+                  "check": true
+                }
+              },
+              "entry": 2
+            }
+          ]
+        },
+        {
+          "state": "try/inner/check",
+          "outcome": {
+            "kind": "@fail",
+            "values": [
+              "transient"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fix",
+              "doing": {
+                "data": {
+                  "fix": "exhausted-inner"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fix",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "try/inner/check",
+              "doing": {
+                "data": {
+                  "check": true
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "try/inner/check",
+          "outcome": {
+            "kind": "@fail",
+            "values": [
+              "weird"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fix",
+              "doing": {
+                "data": {
+                  "fix": "other"
+                }
+              },
+              "entry": 2
+            }
+          ]
+        },
+        {
+          "state": "fix",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(gave-up)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "gave-up"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "two-level-caret-escapes-both-machines",
+      "initial_pending": [
+        {
+          "state": "try/inner/check",
+          "doing": {
+            "data": {
+              "check": true
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "try/inner/check",
+          "outcome": {
+            "kind": "@fail",
+            "values": [
+              "abort"
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(aborted)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "aborted"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

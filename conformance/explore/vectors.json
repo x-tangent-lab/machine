@@ -1,0 +1,147 @@
+[
+  {
+    "name": "retry-with-timeout",
+    "source": "flow -> @ok | @fail(done) | @fail(...)\n  run[2] 5s: $ true\n    @ok                         -> ^@ok\n    @timeout                    -> run\n    @exhausted                  -> ^@fail(done)\n    @fail as F                  -> ^F\n",
+    "start": "flow",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@fail(done)": {
+          "paths": 1,
+          "shortest": [
+            "run:@timeout",
+            "run:@timeout",
+            "^@fail(done)"
+          ],
+          "longest": [
+            "run:@timeout",
+            "run:@timeout",
+            "^@fail(done)"
+          ]
+        },
+        "^@ok": {
+          "paths": 2,
+          "shortest": [
+            "run:@ok",
+            "^@ok"
+          ],
+          "longest": [
+            "run:@timeout",
+            "run:@ok",
+            "^@ok"
+          ]
+        },
+        "^F": {
+          "paths": 2,
+          "shortest": [
+            "run:@fail as F",
+            "^F"
+          ],
+          "longest": [
+            "run:@timeout",
+            "run:@fail as F",
+            "^F"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
+  },
+  {
+    "name": "fail-fast-reaches-both-branches",
+    "source": "use std: fail-fast\n\na -> @ok | @fail(a)\n  step: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail(a)\n\nb -> @ok | @fail(b)\n  step: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail(b)\n\ntop -> @ok | @fail(a) | @fail(b)\n  run: fail-fast(a & b)\n    @ok                         -> ^@ok\n    @fail(a)                    -> ^@fail(a)\n    @fail(b)                    -> ^@fail(b)\n",
+    "start": "top",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@fail(a)": {
+          "paths": 1,
+          "shortest": [
+            "run/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(a)"
+          ],
+          "longest": [
+            "run/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(a)"
+          ]
+        },
+        "^@fail(b)": {
+          "paths": 1,
+          "shortest": [
+            "run/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(b)"
+          ],
+          "longest": [
+            "run/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(b)"
+          ]
+        },
+        "^@ok": {
+          "paths": 1,
+          "shortest": [
+            "run/fail-fast/run:[...] as OKS",
+            "^@ok"
+          ],
+          "longest": [
+            "run/fail-fast/run:[...] as OKS",
+            "^@ok"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
+  },
+  {
+    "name": "dag-in-all",
+    "source": "use std: all\n\na -> @ok | @fail(a)\n  step: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail(a)\n\nb -> @ok | @fail(b)\n  step: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail(b)\n\ntop -> @ok | @fail(a) | @fail(b)\n  run: all(a & b < a)\n    @ok                         -> ^@ok\n    @fail(a)                    -> ^@fail(a)\n    @fail(b)                    -> ^@fail(b)\n",
+    "start": "top",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@fail(a)": {
+          "paths": 1,
+          "shortest": [
+            "run/all/run:[..., @fail as F, ...]",
+            "^@fail(a)"
+          ],
+          "longest": [
+            "run/all/run:[..., @fail as F, ...]",
+            "^@fail(a)"
+          ]
+        },
+        "^@fail(b)": {
+          "paths": 1,
+          "shortest": [
+            "run/all/run:[..., @fail as F, ...]",
+            "^@fail(b)"
+          ],
+          "longest": [
+            "run/all/run:[..., @fail as F, ...]",
+            "^@fail(b)"
+          ]
+        },
+        "^@ok": {
+          "paths": 1,
+          "shortest": [
+            "run/all/run:[...] as OKS",
+            "^@ok"
+          ],
+          "longest": [
+            "run/all/run:[...] as OKS",
+            "^@ok"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
+  }
+]

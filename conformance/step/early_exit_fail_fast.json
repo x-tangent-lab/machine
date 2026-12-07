@@ -1,0 +1,516 @@
+{
+  "name": "early-exit-fail-fast",
+  "source": "use std: fail-fast\n\njob(NAME) -> @ok(Text) | @fail(Text)\n  work: {\"job\": \"{{NAME}}\"}\n    @ok                         -> ^@ok(NAME)\n    *                           -> ^@fail(NAME)\n\ntop -> @ok | @fail(Text)\n  run: fail-fast(a: job(a) & b: job(b))\n    @ok                         -> ^@ok\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 1,
+    "machine": "top",
+    "start": "run",
+    "states": {
+      "^@fail(WHO)": {
+        "end": {}
+      },
+      "^@ok": {
+        "end": {}
+      },
+      "run": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/fail-fast"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "end": {
+                "state": "^@ok",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": []
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHO"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHO)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHO)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHO"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/fail-fast": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/fail-fast/run"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "run",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/fail-fast/run": {
+        "parallel": [
+          {
+            "machine": "a",
+            "start": "run/fail-fast/run/a",
+            "states": {
+              "run/fail-fast/run/a": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/fail-fast/run/a/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/fail-fast/run/a/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/fail-fast/run/a/^": {
+                "end": {}
+              },
+              "run/fail-fast/run/a/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "a"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/fail-fast/run/a",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": [
+                              "a"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/fail-fast/run/a",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "a"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/fail-fast/run",
+                    "machine": "a"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "b",
+            "start": "run/fail-fast/run/b",
+            "states": {
+              "run/fail-fast/run/b": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/fail-fast/run/b/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/fail-fast/run/b/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/fail-fast/run/b/^": {
+                "end": {}
+              },
+              "run/fail-fast/run/b/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "b"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/fail-fast/run/b",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": [
+                              "b"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/fail-fast/run/b",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "b"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/fail-fast/run",
+                    "machine": "b"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "arms": [
+          {
+            "early": true,
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@fail",
+                          "bind": "F"
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "![..., @fail as F, ...]",
+            "to": {
+              "feed": {
+                "state": "run/fail-fast",
+                "outcome": {
+                  "bound": "F"
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest"
+                  ],
+                  "bind": "OKS"
+                }
+              }
+            ],
+            "written": "[...] as OKS",
+            "to": {
+              "feed": {
+                "state": "run/fail-fast",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "OKS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "run",
+            "machine": "fail-fast"
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "second-branch-failure-short-circuits-immediately",
+      "initial_pending": [
+        {
+          "state": "run/fail-fast/run/a/work",
+          "doing": {
+            "data": {
+              "job": "a"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/fail-fast/run/b/work",
+          "doing": {
+            "data": {
+              "job": "b"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/fail-fast/run/b/work",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(WHO)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "b"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "all-ok-falls-through-to-normal-arm",
+      "initial_pending": [
+        {
+          "state": "run/fail-fast/run/a/work",
+          "doing": {
+            "data": {
+              "job": "a"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/fail-fast/run/b/work",
+          "doing": {
+            "data": {
+              "job": "b"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/fail-fast/run/a/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/fail-fast/run/b/work",
+              "doing": {
+                "data": {
+                  "job": "b"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/fail-fast/run/b/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@ok",
+            "outcome": {
+              "kind": "@ok",
+              "values": []
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

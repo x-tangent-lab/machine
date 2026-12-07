@@ -1,0 +1,574 @@
+{
+  "name": "data-records-and-timeouts",
+  "source": "type Pr = (number: Number, url: Text)\n\nflow(PR: Pr, TAGS: [Text], DELTA: Number = -3) -> @ok(Pr) | @fail(Text)\n  send 5s: {\n      \"pr\": \"{{PR}}\",\n      \"num\": \"{{PR.number}}\",\n      \"tags\": \"{{TAGS}}\",\n      \"delta\": \"{{DELTA}}\",\n      \"label\": \"PR #{{PR.number}} ({{DELTA}})\"\n    }\n    @ok(NEXT: Pr)               -> ask(NEXT)\n    @ok                         -> ^@fail(bad-json)\n    @timeout                    -> ^@fail(timed-out)\n    *                           -> ^@fail(other)\n  ask(NEXT: Pr): ? {\"approve\": \"{{NEXT}}\"} 1m\n    @ok(yes)                    -> ^@ok(NEXT)\n    @ok                         -> ^@fail(declined)\n    @timeout                    -> ^@fail(wait-timeout)\n    @fail                       -> ^@fail(wait-failed)\n",
+  "start": "flow",
+  "args": {
+    "PR": {
+      "record": "Pr",
+      "fields": {
+        "number": 42,
+        "url": "https://example.test/42"
+      }
+    },
+    "TAGS": [
+      "ci",
+      "release"
+    ]
+  },
+  "flat": {
+    "schema_version": 1,
+    "machine": "flow",
+    "start": "send",
+    "states": {
+      "^@fail(bad-json)": {
+        "end": {}
+      },
+      "^@fail(declined)": {
+        "end": {}
+      },
+      "^@fail(other)": {
+        "end": {}
+      },
+      "^@fail(timed-out)": {
+        "end": {}
+      },
+      "^@fail(wait-failed)": {
+        "end": {}
+      },
+      "^@fail(wait-timeout)": {
+        "end": {}
+      },
+      "^@ok(NEXT)": {
+        "end": {}
+      },
+      "ask": {
+        "wait": {
+          "about": {
+            "object": [
+              [
+                "approve",
+                {
+                  "value": {
+                    "slot": "ask:NEXT"
+                  }
+                }
+              ]
+            ]
+          },
+          "limit": "1m",
+          "answers": [
+            "yes"
+          ]
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "literal": "yes"
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(yes)",
+            "to": {
+              "end": {
+                "state": "^@ok(NEXT)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "slot": "ask:NEXT"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "end": {
+                "state": "^@fail(declined)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "declined"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@timeout"
+                }
+              }
+            ],
+            "written": "@timeout",
+            "to": {
+              "end": {
+                "state": "^@fail(wait-timeout)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "wait-timeout"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail"
+                }
+              }
+            ],
+            "written": "@fail",
+            "to": {
+              "end": {
+                "state": "^@fail(wait-failed)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "wait-failed"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": [
+              "yes"
+            ]
+          },
+          {
+            "kind": "@ok",
+            "values": [
+              "x"
+            ]
+          },
+          {
+            "kind": "@timeout",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          }
+        ]
+      },
+      "send": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "delta",
+                {
+                  "value": {
+                    "known": -3
+                  }
+                }
+              ],
+              [
+                "label",
+                {
+                  "text": [
+                    {
+                      "text": "PR #"
+                    },
+                    {
+                      "fill": {
+                        "known": 42
+                      }
+                    },
+                    {
+                      "text": " ("
+                    },
+                    {
+                      "fill": {
+                        "known": -3
+                      }
+                    },
+                    {
+                      "text": ")"
+                    }
+                  ]
+                }
+              ],
+              [
+                "num",
+                {
+                  "value": {
+                    "known": 42
+                  }
+                }
+              ],
+              [
+                "pr",
+                {
+                  "value": {
+                    "known": {
+                      "fields": {
+                        "number": 42,
+                        "url": "https://example.test/42"
+                      },
+                      "record": "Pr"
+                    }
+                  }
+                }
+              ],
+              [
+                "tags",
+                {
+                  "value": {
+                    "known": [
+                      "ci",
+                      "release"
+                    ]
+                  }
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "NEXT",
+                        "reading": {
+                          "record": {
+                            "ty": "Pr",
+                            "fields": [
+                              [
+                                "number",
+                                "number"
+                              ],
+                              [
+                                "url",
+                                "text"
+                              ]
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(NEXT: Pr)",
+            "to": {
+              "enter": {
+                "state": "ask",
+                "binds": [
+                  [
+                    "ask:NEXT",
+                    {
+                      "bound": "NEXT"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "end": {
+                "state": "^@fail(bad-json)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "bad-json"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@timeout"
+                }
+              }
+            ],
+            "written": "@timeout",
+            "to": {
+              "end": {
+                "state": "^@fail(timed-out)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "timed-out"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "end": {
+                "state": "^@fail(other)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "other"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "limit": "5s",
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": [
+              "{\"number\":1,\"url\":\"x\"}"
+            ]
+          },
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@timeout",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "native-json-record-reading-and-wait-approval",
+      "initial_pending": [
+        {
+          "state": "send",
+          "doing": {
+            "data": {
+              "pr": {
+                "number": 42,
+                "url": "https://example.test/42"
+              },
+              "num": 42,
+              "tags": [
+                "ci",
+                "release"
+              ],
+              "delta": -3,
+              "label": "PR #42 (-3)"
+            }
+          },
+          "entry": 1,
+          "limit": "5s"
+        }
+      ],
+      "steps": [
+        {
+          "state": "send",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "{\"number\": 99, \"url\": \"https://example.test/99\"}"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "ask",
+              "doing": {
+                "wait": {
+                  "about": {
+                    "approve": {
+                      "number": 99,
+                      "url": "https://example.test/99"
+                    }
+                  },
+                  "limit": "1m",
+                  "answers": [
+                    "yes"
+                  ]
+                }
+              },
+              "entry": 1,
+              "limit": "1m"
+            }
+          ]
+        },
+        {
+          "state": "ask",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "yes"
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(NEXT)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                {
+                  "record": "Pr",
+                  "fields": {
+                    "number": 99,
+                    "url": "https://example.test/99"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "non-record-json-falls-through-to-next-arm",
+      "initial_pending": [
+        {
+          "state": "send",
+          "doing": {
+            "data": {
+              "pr": {
+                "number": 42,
+                "url": "https://example.test/42"
+              },
+              "num": 42,
+              "tags": [
+                "ci",
+                "release"
+              ],
+              "delta": -3,
+              "label": "PR #42 (-3)"
+            }
+          },
+          "entry": 1,
+          "limit": "5s"
+        }
+      ],
+      "steps": [
+        {
+          "state": "send",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "not-a-record"
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(bad-json)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "bad-json"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "work-step-timeout-routes-to-timeout-arm",
+      "initial_pending": [
+        {
+          "state": "send",
+          "doing": {
+            "data": {
+              "pr": {
+                "number": 42,
+                "url": "https://example.test/42"
+              },
+              "num": 42,
+              "tags": [
+                "ci",
+                "release"
+              ],
+              "delta": -3,
+              "label": "PR #42 (-3)"
+            }
+          },
+          "entry": 1,
+          "limit": "5s"
+        }
+      ],
+      "steps": [
+        {
+          "state": "send",
+          "outcome": {
+            "kind": "@timeout",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(timed-out)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "timed-out"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -156,7 +156,7 @@ Empty `environment` arrays are omitted.
 | --- | --- |
 | `Known` | `{"known": Val}` |
 | `Slot` | `{"slot": "<state:NAME>"}` |
-| `Bound` | `{"bound": "<NAME>"}` (special `"_"` refers to the whole matched outcome) |
+| `Bound` | `{"bound": "<NAME>"}` (special `"^"` refers to the whole matched outcome) |
 | `Missing` | `{"missing": "<NAME>"}` |
 | `Field` | `{"field": [Expr, "<field>"]}` |
 | `Text` | `{"text": [Piece, …]}` |
@@ -319,6 +319,6 @@ Any conformant runtime executing a `Flat` IR implements three pure operations:
    - If `pos.ended` is `Some(_)`, refuse.
    - If `pos.state` is `Work`/`Wait` and `pos.state == state`, run `feed(pos, state, outcome)`.
    - If `pos.state` is `Parallel(branches)`, find the `Active` branch containing `state`, advance it recursively, run `settle_branches`, then either `feed` if all branches have outcomes or check leading `early: true` arms against the partial tuple; if an early arm matches, clear `pos.branches` and `follow`.
-   - **`feed(pos, state, outcome)`:** Apply the first matching rule in `step.renames` (if any), then the first matching rule in `step.arms` (binding `"_"` to `outcome`), and `follow` its `To` target (`Enter` evaluates `binds` into `pos.slots` then calls `enter`; `Feed` evaluates `outcome` then calls `feed`; `End` evaluates `outcome` and sets `pos.state` and `pos.ended`). Refuse if no arm matches or if a single step exceeds 100,000 internal moves.
+   - **`feed(pos, state, outcome)`:** Apply the first matching rule in `step.renames` (if any), then the first matching rule in `step.arms` (binding `"^"` to `outcome`), and `follow` its `To` target (`Enter` evaluates `binds` into `pos.slots` then calls `enter`; `Feed` evaluates `outcome` then calls `feed`; `End` evaluates `outcome` and sets `pos.state` and `pos.ended`). Refuse if no arm matches or if a single step exceeds 100,000 internal moves.
    - **Kind hierarchy in `Pat::Outcome`:** `@fail` matches `@fail`, `@exhausted`, `@timeout`, and `@blocked`; all other heads match exact equality. `Pat::Kind` (`@`) matches any non-`Named` head.
    - **Partial matching for `early: true` arms:** Only `Pat::List` with `bind: None` matches partial tuples. `[Rest, found, Rest]` scans left-to-right skipping `None` slots and returns the first matching finished slot. Positional patterns align fields against `branches.len()`, skipping `Rest` and requiring `Some(val)` at every non-`Rest` slot.

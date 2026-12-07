@@ -1,0 +1,116 @@
+[
+  {
+    "name": "valid-library-check-all",
+    "source": "type Pr = (number: Number, url: Text)\n\nopen(PR: Pr) -> @ok(Number) | @fail(...)\n  run 5s: {\"pr\": \"{{PR}}\", \"num\": \"{{PR.number}}\"}\n    @ok(N: Number)              -> ^@ok(N)\n    @timeout                    -> ^@fail(slow)\n    *                           -> ^@fail(bad)\n\nsimple = $ true\n",
+    "ok": true
+  },
+  {
+    "name": "valid-diamond-dag-in-all",
+    "source": "use std: all\n\njob(NAME) -> @ok | @fail(Text)\n  work: {\"job\": \"{{NAME}}\"}\n    @ok                         -> ^@ok\n    *                           -> ^@fail(NAME)\n\ntop -> @ok | @fail(Text)\n  run: all(a: job(a) & b: job(b) & c: job(c) < a & d: job(d) < (a, b))\n    @ok                         -> ^@ok\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+    "start": "top",
+    "ok": true
+  },
+  {
+    "name": "valid-nominal-records-across-modules",
+    "modules": {
+      "types.machine": "type Box = (id: Number)\n"
+    },
+    "source": "use types: Box\nuse types: Box as Alias\n\ntop(B: Box) -> @ok(Alias)\n  run: {\"id\": \"{{B.id}}\"}\n    *                           -> ^@ok(B)\n",
+    "start": "top",
+    "ok": true
+  },
+  {
+    "name": "refuses-nominal-record-mismatch",
+    "modules": {
+      "a.machine": "type Item = (id: Number)\n",
+      "b.machine": "type Item = (id: Number)\n"
+    },
+    "source": "use a: Item as ItemA\nuse b: Item as ItemB\n\ntop(X: ItemA) -> @ok(ItemB)\n  run: {\"id\": \"{{X.id}}\"}\n    *                           -> ^@ok(X)\n",
+    "start": "top",
+    "ok": false,
+    "contains": "does not list"
+  },
+  {
+    "name": "refuses-cyclic-type",
+    "source": "type Node = (next: Node)\n",
+    "ok": false,
+    "contains": "refers to itself"
+  },
+  {
+    "name": "refuses-uncovered-outcome",
+    "source": "top -> @ok\n  run: $ true\n    @ok                         -> ^@ok\n",
+    "start": "top",
+    "ok": false,
+    "contains": "no arm takes"
+  },
+  {
+    "name": "refuses-unreachable-arm",
+    "source": "top -> @ok | @fail(...)\n  run: $ true\n    @ok                         -> ^@ok\n    @fail as F                  -> ^F\n    @fail(1, ...)               -> ^@fail(one)\n",
+    "start": "top",
+    "ok": false,
+    "contains": "can never match"
+  },
+  {
+    "name": "refuses-uncapped-loop",
+    "source": "top -> @ok\n  spin: $ true\n    @ok                         -> spin\n    @fail                       -> ^@ok\n",
+    "start": "top",
+    "ok": false,
+    "contains": "can go round for ever"
+  },
+  {
+    "name": "refuses-cap-reset-inside-loop",
+    "source": "inner -> @ok | @fail\n  try[2]: $ true\n    @ok                         -> ^@ok\n    @exhausted                  -> ^@fail\n    @fail                       -> try\n\ntop -> @ok\n  outer: inner\n    @ok                         -> ^@ok\n    @fail                       -> outer\n",
+    "start": "top",
+    "ok": false,
+    "contains": "can go round for ever"
+  },
+  {
+    "name": "refuses-dag-forward-dependency",
+    "source": "use std: all\n\na = $ true\nb = $ true\ntop = all(a < b & b)\n",
+    "start": "top",
+    "ok": false,
+    "contains": "must appear earlier"
+  },
+  {
+    "name": "refuses-dag-self-dependency",
+    "source": "use std: all\n\na = $ true\nb = $ true\ntop = all(a < a & b)\n",
+    "start": "top",
+    "ok": false,
+    "contains": "cannot depend on itself"
+  },
+  {
+    "name": "refuses-timeout-leaking-from-machine",
+    "source": "top -> @ok | @fail(...)\n  run 5s: $ true\n    @ok                         -> ^@ok\n    @fail as F                  -> ^F\n",
+    "start": "top",
+    "ok": false,
+    "contains": "route it by name"
+  },
+  {
+    "name": "refuses-zero-duration-limit",
+    "source": "top -> @ok | @fail(...)\n  run 0s: $ true\n    @ok                         -> ^@ok\n    @timeout                    -> ^@fail(slow)\n    @fail as F                  -> ^F\n",
+    "start": "top",
+    "ok": false,
+    "contains": "greater than zero"
+  },
+  {
+    "name": "refuses-early-arm-after-normal-arm",
+    "source": "a = $ true\nb = $ true\n\ntop -> @ok | @fail(...)\n  run: a & b\n    [@ok, @ok]                  -> ^@ok\n    ![..., @fail as F, ...]     -> ^F\n",
+    "start": "top",
+    "ok": false,
+    "contains": "must appear before normal arms"
+  },
+  {
+    "name": "refuses-early-arm-whole-list-bind",
+    "source": "a = $ true\nb = $ true\n\ntop -> @ok(...) | @fail(...)\n  run: a & b\n    ![..., @fail, ...] as ALL   -> ^@ok(ALL)\n    [...]                       -> ^@ok\n",
+    "start": "top",
+    "ok": false,
+    "contains": "cannot bind the whole list"
+  },
+  {
+    "name": "refuses-early-arm-bare-caret",
+    "source": "a = $ true\nb = $ true\n\ntop -> [@ok(...) | @fail(...)]\n  run: a & b\n    ![..., @fail, ...]          -> ^\n    [...]                       -> ^\n",
+    "start": "top",
+    "ok": false,
+    "contains": "must name the outcome"
+  }
+]
