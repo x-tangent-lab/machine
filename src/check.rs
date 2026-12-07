@@ -29,7 +29,16 @@ impl Flat {
                 wrong.push(format!("no run ends from the state `{name}`"));
             }
             if let Does::Parallel(branches) = &step.does {
-                wrong.extend(branches.iter().flat_map(Flat::check));
+                for (index, branch) in branches.iter().enumerate() {
+                    for &dep in &branch.after {
+                        if dep >= index {
+                            wrong.push(format!(
+                                "branch {index} of `{name}` has an invalid dependency on branch {dep}"
+                            ));
+                        }
+                    }
+                    wrong.extend(branch.flat.check());
+                }
             }
         }
         // A cap bounds the loops through it that do not enter its call

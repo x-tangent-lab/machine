@@ -330,6 +330,17 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
             };
             format!("{label}: {inner}")
         }
+        Term::After { term, after, .. } => {
+            let base = match term.as_ref() {
+                Term::Side(_) | Term::Sequence(_) => format!("({})", written_term(term, false)),
+                _ => written_term(term, true),
+            };
+            if after.len() == 1 {
+                format!("{base} < {}", after[0])
+            } else {
+                format!("{base} < ({})", after.join(", "))
+            }
+        }
         Term::Value { name, field, .. } => match field {
             Some(field) => format!("{name}.{field}"),
             None => name.clone(),
@@ -359,6 +370,13 @@ pub(crate) fn shown_term(term: &Term) -> String {
         Term::Record { ty, .. } => format!("{ty}(…)"),
         Term::Item { name, .. } => name.clone(),
         Term::Labeled { label, term, .. } => format!("{label}: {}", shown_term(term)),
+        Term::After { term, after, .. } => {
+            if after.len() == 1 {
+                format!("{} < {}", shown_term(term), after[0])
+            } else {
+                format!("{} < ({})", shown_term(term), after.join(", "))
+            }
+        }
         Term::Unit => "()".into(),
         Term::Side(each) => each.iter().map(shown_term).collect::<Vec<_>>().join(" & "),
         Term::Sequence(each) => format!(

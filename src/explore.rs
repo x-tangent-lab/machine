@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::syntax::Head;
 use crate::types::{FieldTy, Fields, Shape, Space, Ty};
 use crate::value::{Expr, Pat, PatField, Reading};
-use crate::{Does, Flat, Position, Rule, To, Val, WHOLE};
+use crate::{Branch, Does, Flat, Position, Rule, To, Val, WHOLE};
 
 /// How many moves an exploration makes at most, over all its paths.
 const MOVES: u64 = 1_000_000;
@@ -69,14 +69,16 @@ impl Flat {
             if let Does::Parallel(branches) = &step.does {
                 let mut ends = Vec::new();
                 for branch in branches {
-                    let (found, outcomes) = branch.explored();
+                    let (found, outcomes) = branch.flat.explored();
                     exploring.found.unreached.extend(found.unreached);
                     exploring.found.untaken.extend(found.untaken);
                     exploring.refused.extend(found.refused);
                     exploring.found.cut_short |= found.cut_short;
                     ends.push(outcomes);
                 }
-                exploring.joins.insert(name, joins(self, name, &ends));
+                exploring
+                    .joins
+                    .insert(name, joins(self, name, branches, &ends));
             }
         }
         match self.start() {
@@ -199,10 +201,52 @@ fn join_key(arm_index: usize, arm: &Rule, outcome: &Val) -> (usize, Option<Strin
     (arm_index, forwarded)
 }
 
+/// Applies DAG blocking rules in topological order: any branch with a
+/// non-`@ok` predecessor becomes `@blocked`.
+fn enforce_dag(branches: &[Branch], list: &mut [Val]) {
+    let blocked = Val::outcome(Head::Blocked, Vec::new());
+    for (index, branch) in branches.iter().enumerate() {
+        let is_blocked = branch
+            .after
+            .iter()
+            .any(|&dep| !matches!(list[dep], Val::Outcome { head: Head::Ok, .. }));
+        if is_blocked {
+            list[index] = blocked.clone();
+        }
+    }
+}
+
+/// Sets every transitive ancestor of `target` to an `@ok` outcome in `list` so
+/// `target` can actually execute; returns `false` if any ancestor has no `@ok`.
+fn enable_ancestors(
+    branches: &[Branch],
+    ends: &[Vec<Val>],
+    target: usize,
+    list: &mut [Val],
+) -> bool {
+    let mut stack: Vec<usize> = branches[target].after.clone();
+    let mut visited = BTreeSet::new();
+    while let Some(dep) = stack.pop() {
+        if !visited.insert(dep) {
+            continue;
+        }
+        let Some(ok) = ends[dep]
+            .iter()
+            .find(|outcome| matches!(outcome, Val::Outcome { head: Head::Ok, .. }))
+        else {
+            return false;
+        };
+        list[dep] = ok.clone();
+        stack.extend(&branches[dep].after);
+    }
+    true
+}
+
 /// The lists of outcomes a parallel state is tried with: cheap structural
 /// combinations first (all-first, single-branch deviations, and all-same-head
-/// tuples), then arm-guided witness synthesis for any arm still uncovered.
-fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
+/// tuples, all respecting DAG dependencies), then arm-guided witness synthesis
+/// for any arm still uncovered.
+fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Vec<Val> {
     let Some(first) = ends
         .iter()
         .map(|outcomes| outcomes.first().cloned())
@@ -210,11 +254,22 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
     else {
         return Vec::new();
     };
-    let mut candidates = vec![first.clone()];
+    let has_dag = branches.iter().any(|branch| !branch.after.is_empty());
+    let mut base = first.clone();
+    if has_dag {
+        enforce_dag(branches, &mut base);
+    }
+    let mut candidates = vec![base];
     for (branch, outcomes) in ends.iter().enumerate() {
-        for outcome in outcomes.iter().skip(1) {
+        for outcome in outcomes {
             let mut list = first.clone();
+            if has_dag && !enable_ancestors(branches, ends, branch, &mut list) {
+                continue;
+            }
             list[branch] = outcome.clone();
+            if has_dag {
+                enforce_dag(branches, &mut list);
+            }
             candidates.push(list);
         }
     }
@@ -231,7 +286,7 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
         }
     }
     for head in &heads {
-        let list: Vec<Val> = ends
+        let mut list: Vec<Val> = ends
             .iter()
             .map(|outcomes| {
                 outcomes
@@ -241,6 +296,9 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
                     .clone()
             })
             .collect();
+        if has_dag {
+            enforce_dag(branches, &mut list);
+        }
         candidates.push(list);
     }
 
@@ -270,7 +328,7 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
         if covered_arms.contains(&arm_index) {
             continue;
         }
-        if let Some(witness) = find_arm_witness(flat, state, ends, arm_index, arm) {
+        if let Some(witness) = find_arm_witness(flat, state, branches, ends, arm_index, arm) {
             let list = Val::List(witness);
             if let Some((matched, rule, renamed)) = flat.matched_arm(state, &list) {
                 covered_arms.insert(matched);
@@ -283,14 +341,28 @@ fn joins(flat: &Flat, state: &str, ends: &[Vec<Val>]) -> Vec<Val> {
     joins
 }
 
-/// Searches for a branch-outcome tuple that reaches `target_arm` at `state`.
+/// Searches for a dependency-consistent branch-outcome tuple that reaches
+/// `target_arm` at `state`.
 fn find_arm_witness(
     flat: &Flat,
     state: &str,
+    branches: &[Branch],
     ends: &[Vec<Val>],
     target_arm: usize,
     arm: &Rule,
 ) -> Option<Vec<Val>> {
+    let blocked = Val::outcome(Head::Blocked, Vec::new());
+    let eff_ends: Vec<Vec<Val>> = ends
+        .iter()
+        .enumerate()
+        .map(|(index, outcomes)| {
+            let mut list = outcomes.clone();
+            if !branches[index].after.is_empty() && !list.contains(&blocked) {
+                list.push(blocked.clone());
+            }
+            list
+        })
+        .collect();
     let step = &flat.states[state];
     let no_renames = step.renames.is_empty();
     let mut forbidden_fields: Vec<&PatField> = Vec::new();
@@ -318,31 +390,31 @@ fn find_arm_witness(
         let mut budget = SEARCH_BUDGET;
         if no_renames && let Pat::List { fields, .. } = pattern {
             if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
-                for pivot in 0..ends.len() {
-                    let matching: Vec<&Val> = ends[pivot]
+                for pivot in 0..eff_ends.len() {
+                    let matching: Vec<&Val> = eff_ends[pivot]
                         .iter()
                         .filter(|val| allowed(val) && field_matches(found, val))
                         .collect();
                     if matching.is_empty() {
                         continue;
                     }
-                    let mut domains: Vec<Vec<&Val>> = ends
+                    let mut domains: Vec<Vec<&Val>> = eff_ends
                         .iter()
                         .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
                         .collect();
                     domains[pivot] = matching;
                     if let Some(found) =
-                        search_witness(flat, state, target_arm, &domains, &mut budget)
+                        search_witness(flat, state, branches, target_arm, &domains, &mut budget)
                     {
                         return Some(found);
                     }
                 }
                 continue;
             }
-            let Some(aligned) = crate::types::align(fields, ends.len()) else {
+            let Some(aligned) = crate::types::align(fields, eff_ends.len()) else {
                 continue;
             };
-            let mut domains: Vec<Vec<&Val>> = ends
+            let mut domains: Vec<Vec<&Val>> = eff_ends
                 .iter()
                 .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
                 .collect();
@@ -351,27 +423,32 @@ fn find_arm_witness(
                     domains[branch].retain(|val| field_matches(field, val));
                 }
             }
-            if let Some(found) = search_witness(flat, state, target_arm, &domains, &mut budget) {
+            if let Some(found) =
+                search_witness(flat, state, branches, target_arm, &domains, &mut budget)
+            {
                 return Some(found);
             }
             continue;
         }
-        let domains: Vec<Vec<&Val>> = ends
+        let domains: Vec<Vec<&Val>> = eff_ends
             .iter()
             .map(|outcomes| outcomes.iter().filter(|val| allowed(val)).collect())
             .collect();
-        if let Some(found) = search_witness(flat, state, target_arm, &domains, &mut budget) {
+        if let Some(found) =
+            search_witness(flat, state, branches, target_arm, &domains, &mut budget)
+        {
             return Some(found);
         }
     }
     None
 }
 
-/// Bounded backtracking search over per-branch outcome domains for a tuple that
-/// takes `target_arm`.
+/// Bounded backtracking search over per-branch outcome domains for a
+/// dependency-consistent tuple that takes `target_arm`.
 fn search_witness(
     flat: &Flat,
     state: &str,
+    branches: &[Branch],
     target_arm: usize,
     domains: &[Vec<&Val>],
     budget: &mut usize,
@@ -382,6 +459,7 @@ fn search_witness(
     fn dfs(
         flat: &Flat,
         state: &str,
+        branches: &[Branch],
         target_arm: usize,
         domains: &[Vec<&Val>],
         current: &mut Vec<Val>,
@@ -401,9 +479,23 @@ fn search_witness(
             }
             return None;
         }
+        let must_block = branches[branch]
+            .after
+            .iter()
+            .any(|&dep| !matches!(current[dep], Val::Outcome { head: Head::Ok, .. }));
         for value in &domains[branch] {
+            let is_blocked = matches!(
+                value,
+                Val::Outcome {
+                    head: Head::Blocked,
+                    ..
+                }
+            );
+            if must_block != is_blocked {
+                continue;
+            }
             current.push((*value).clone());
-            if let Some(found) = dfs(flat, state, target_arm, domains, current, budget) {
+            if let Some(found) = dfs(flat, state, branches, target_arm, domains, current, budget) {
                 return Some(found);
             }
             current.pop();
@@ -414,7 +506,15 @@ fn search_witness(
         None
     }
     let mut current = Vec::with_capacity(domains.len());
-    dfs(flat, state, target_arm, domains, &mut current, budget)
+    dfs(
+        flat,
+        state,
+        branches,
+        target_arm,
+        domains,
+        &mut current,
+        budget,
+    )
 }
 
 fn field_matches(field: &PatField, value: &Val) -> bool {
@@ -619,7 +719,7 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
             });
             samples
         }
-        Shape::List(_) | Shape::ListOf(_) => Vec::new(),
+        Shape::List { .. } | Shape::ListOf(_) => Vec::new(),
     }
 }
 

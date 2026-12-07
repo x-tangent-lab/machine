@@ -82,8 +82,12 @@ pub(crate) enum Shape {
         head: Head,
         fields: Fields,
     },
-    /// Exactly these, in this order: machines side by side.
-    List(Vec<Space>),
+    /// Exactly these, in this order: machines side by side, with optional
+    /// DAG dependencies (`after[j]` lists predecessor indices `< j`).
+    List {
+        elements: Vec<Space>,
+        after: Vec<Vec<usize>>,
+    },
     /// Any number of these.
     ListOf(Box<Space>),
     /// What only the run knows: the outcome of data.
@@ -161,6 +165,53 @@ impl Space {
     /// `@ok`, alone.
     pub(crate) fn ok() -> Space {
         Space::of(vec![Space::outcome(Head::Ok, Vec::new())])
+    }
+
+    /// `@blocked`, alone.
+    pub(crate) fn blocked() -> Space {
+        Space::of(vec![Space::outcome(Head::Blocked, Vec::new())])
+    }
+
+    /// Builds a `Shape::List` for a parallel or DAG state, adding `@blocked`
+    /// to any branch that has a predecessor able to end non-`@ok`.
+    pub(crate) fn dag_list(raw: Vec<Space>, after: Vec<Vec<usize>>) -> Shape {
+        if after.iter().all(Vec::is_empty) {
+            return Shape::List {
+                elements: raw,
+                after: Vec::new(),
+            };
+        }
+        let ok = Pat::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        };
+        let mut effective: Vec<Space> = Vec::with_capacity(raw.len());
+        for (index, mut space) in raw.into_iter().enumerate() {
+            let can_block = after[index]
+                .iter()
+                .any(|&dep| !effective[dep].minus(&ok).is_empty());
+            let can_run = after[index].iter().all(|&dep| effective[dep].may(&ok));
+            if !can_run {
+                space = Space::blocked();
+            } else if can_block {
+                space.add(Space::outcome(Head::Blocked, Vec::new()));
+            }
+            effective.push(space);
+        }
+        Shape::List {
+            elements: effective,
+            after,
+        }
+    }
+
+    /// Whether a plain pattern (no typed bindings) can match this space.
+    pub(crate) fn may(&self, pattern: &Pat) -> bool {
+        let none = BTreeMap::new();
+        self.may_typed(&TypedPat {
+            pat: pattern,
+            types: &none,
+        })
     }
 
     /// Whether every value of this space is a value of that one.
@@ -308,19 +359,29 @@ fn bind_shape(
                 bind_field(field, ty, typed, found);
             }
         }
-        (Pat::List { .. }, Shape::List(elements)) => {
+        (Pat::List { .. }, Shape::List { elements, after }) => {
             if let [PatField::Rest, found_one, PatField::Rest] = fields {
                 let mut each = Space::default();
-                for element in elements {
-                    each.extend(element.clone());
+                for (index, element) in elements.iter().enumerate() {
+                    each.extend(first_match_space(
+                        index, element, elements, after, found_one, typed,
+                    ));
                 }
                 bind_field(found_one, Ty::Out(each), typed, found);
                 return;
             }
             let aligned = align(fields, elements.len());
+            let pruned = if !after.is_empty()
+                && let Some(aligned) = &aligned
+            {
+                intersect_dag_row(fields, aligned, elements, after, typed)
+            } else {
+                None
+            };
+            let source = pruned.as_deref().unwrap_or(elements.as_slice());
             for (index, field) in fields.iter().enumerate() {
                 let ty = match aligned.as_ref().and_then(|aligned| aligned[index]) {
-                    Some(at) => Ty::Out(elements[at].clone()),
+                    Some(at) => Ty::Out(source[at].clone()),
                     None => Ty::Any,
                 };
                 bind_field(field, ty, typed, found);
@@ -462,7 +523,7 @@ fn shape_fits(shape: &Shape, other: &Shape) -> bool {
                 fields: their_fields,
             },
         ) => {
-            head == theirs
+            (head == theirs || (*head == Head::Blocked && *theirs == Head::Fail))
                 && match (fields, their_fields) {
                     (_, Fields::Any) => true,
                     (Fields::Any, Fields::Exact(_)) => false,
@@ -475,14 +536,21 @@ fn shape_fits(shape: &Shape, other: &Shape) -> bool {
                     }
                 }
         }
-        (Shape::List(elements), Shape::List(theirs)) => {
+        (
+            Shape::List { elements, .. },
+            Shape::List {
+                elements: theirs, ..
+            },
+        ) => {
             elements.len() == theirs.len()
                 && elements
                     .iter()
                     .zip(theirs)
                     .all(|(one, other)| one.fits(other))
         }
-        (Shape::List(elements), Shape::ListOf(each)) => elements.iter().all(|one| one.fits(each)),
+        (Shape::List { elements, .. }, Shape::ListOf(each)) => {
+            elements.iter().all(|one| one.fits(each))
+        }
         (Shape::ListOf(each), Shape::ListOf(theirs)) => each.fits(theirs),
         _ => false,
     }
@@ -515,18 +583,30 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, T
             _ => false,
         },
         Pat::List { fields, .. } => match shape {
-            Shape::List(elements) => {
+            Shape::List { elements, after } => {
                 if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
-                    return elements
-                        .iter()
-                        .any(|element| may_element(found, element, typed));
+                    return elements.iter().enumerate().any(|(index, element)| {
+                        let space =
+                            first_match_space(index, element, elements, after, found, typed);
+                        may_element(found, &space, typed)
+                    });
                 }
                 match align(fields, elements.len()) {
                     None => false,
-                    Some(aligned) => fields.iter().zip(&aligned).all(|(field, at)| match at {
-                        None => true,
-                        Some(at) => may_element(field, &elements[*at], typed),
-                    }),
+                    Some(aligned) => {
+                        let ok = fields.iter().zip(&aligned).all(|(field, at)| match at {
+                            None => true,
+                            Some(at) => may_element(field, &elements[*at], typed),
+                        });
+                        if !ok {
+                            return false;
+                        }
+                        if after.is_empty() {
+                            true
+                        } else {
+                            intersect_dag_row(fields, &aligned, elements, after, typed).is_some()
+                        }
+                    }
                 }
             }
             Shape::ListOf(each) => fields
@@ -545,6 +625,194 @@ fn may_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) 
         }),
         PatField::Literal(_) => false,
         _ => true,
+    }
+}
+
+/// For `[..., found, ...]` left-to-right matching on a DAG list, `@blocked` at
+/// `index` can never be the first matching element if every predecessor's
+/// non-`@ok` outcomes are already surely matched by `found`.
+fn first_match_space(
+    index: usize,
+    element: &Space,
+    elements: &[Space],
+    after: &[Vec<usize>],
+    found: &PatField,
+    typed: &BTreeMap<String, Ty>,
+) -> Space {
+    if after.is_empty() || after[index].is_empty() {
+        return element.clone();
+    }
+    let PatField::Pattern(pat) = found else {
+        return element.clone();
+    };
+    let ok = Pat::Outcome {
+        head: Head::Ok,
+        fields: None,
+        bind: None,
+    };
+    let covered_by_pred = after[index].iter().all(|&pred| {
+        elements[pred]
+            .minus(&ok)
+            .minus_typed(&TypedPat { pat, types: typed })
+            .is_empty()
+    });
+    if covered_by_pred {
+        let blocked = Pat::Outcome {
+            head: Head::Blocked,
+            fields: None,
+            bind: None,
+        };
+        element.minus(&blocked)
+    } else {
+        element.clone()
+    }
+}
+
+fn meet_pat(space: &Space, pat: &Pat) -> Space {
+    let none = BTreeMap::new();
+    let mut out = Space::default();
+    for shape in &space.0 {
+        if *shape == Shape::Anything
+            && let Pat::Outcome { head, .. } = pat
+        {
+            out.add(Shape::Outcome {
+                head: head.clone(),
+                fields: if *head == Head::Blocked {
+                    Fields::Exact(Vec::new())
+                } else {
+                    Fields::Any
+                },
+            });
+        } else if may_shape(pat, shape, &none) {
+            out.add(shape.clone());
+        }
+    }
+    out
+}
+
+fn meet_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) -> Space {
+    match field {
+        PatField::Pattern(pattern) => {
+            let mut out = Space::default();
+            for shape in &element.0 {
+                if *shape == Shape::Anything
+                    && let Pat::Outcome { head, .. } = pattern
+                {
+                    out.add(Shape::Outcome {
+                        head: head.clone(),
+                        fields: if *head == Head::Blocked {
+                            Fields::Exact(Vec::new())
+                        } else {
+                            Fields::Any
+                        },
+                    });
+                } else if may_shape(pattern, shape, typed) {
+                    out.add(shape.clone());
+                }
+            }
+            out
+        }
+        PatField::Literal(_) => Space::default(),
+        _ => element.clone(),
+    }
+}
+
+/// Intersects a positional list pattern with a DAG `Shape::List` and prunes
+/// inconsistent branch outcomes.
+fn intersect_dag_row(
+    fields: &[PatField],
+    aligned: &[Option<usize>],
+    elements: &[Space],
+    after: &[Vec<usize>],
+    typed: &BTreeMap<String, Ty>,
+) -> Option<Vec<Space>> {
+    let mut row = elements.to_vec();
+    for (field, at) in fields.iter().zip(aligned) {
+        if let Some(at) = *at {
+            row[at] = meet_element(field, &row[at], typed);
+            if row[at].is_empty() {
+                return None;
+            }
+        }
+    }
+    prune_dag_row(row, after)
+}
+
+/// Enforces DAG consistency on a tuple of branch outcome spaces:
+/// - if a predecessor cannot be `@ok`, the dependent must be `@blocked`;
+/// - if all predecessors can only be `@ok`, the dependent cannot be `@blocked`;
+/// - if a dependent cannot be `@blocked`, every predecessor must be `@ok`;
+/// - if a dependent with one predecessor must be `@blocked`, that predecessor
+///   cannot be `@ok`.
+fn prune_dag_row(mut elements: Vec<Space>, after: &[Vec<usize>]) -> Option<Vec<Space>> {
+    if after.is_empty() {
+        return Some(elements);
+    }
+    let ok = Pat::Outcome {
+        head: Head::Ok,
+        fields: None,
+        bind: None,
+    };
+    let blocked = Pat::Outcome {
+        head: Head::Blocked,
+        fields: None,
+        bind: None,
+    };
+    loop {
+        let mut changed = false;
+        for index in 0..elements.len() {
+            if after[index].is_empty() {
+                continue;
+            }
+            let must_block = after[index].iter().any(|&dep| !elements[dep].may(&ok));
+            let cannot_block = after[index]
+                .iter()
+                .all(|&dep| elements[dep].minus(&ok).is_empty());
+            let narrowed = if must_block {
+                meet_pat(&elements[index], &blocked)
+            } else if cannot_block {
+                elements[index].minus(&blocked)
+            } else {
+                elements[index].clone()
+            };
+            if narrowed.is_empty() {
+                return None;
+            }
+            if narrowed != elements[index] {
+                elements[index] = narrowed;
+                changed = true;
+            }
+        }
+        for index in (0..elements.len()).rev() {
+            if after[index].is_empty() {
+                continue;
+            }
+            if !elements[index].may(&blocked) {
+                for &dep in &after[index] {
+                    let narrowed = meet_pat(&elements[dep], &ok);
+                    if narrowed.is_empty() {
+                        return None;
+                    }
+                    if narrowed != elements[dep] {
+                        elements[dep] = narrowed;
+                        changed = true;
+                    }
+                }
+            } else if elements[index].minus(&blocked).is_empty() && after[index].len() == 1 {
+                let dep = after[index][0];
+                let narrowed = elements[dep].minus(&ok);
+                if narrowed.is_empty() {
+                    return None;
+                }
+                if narrowed != elements[dep] {
+                    elements[dep] = narrowed;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Some(elements);
+        }
     }
 }
 
@@ -671,7 +939,7 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                     .collect()
             }
         },
-        (Pat::List { fields, .. }, Shape::List(elements)) => {
+        (Pat::List { fields, .. }, Shape::List { elements, after }) => {
             let types: Vec<FieldTy> = elements
                 .iter()
                 .map(|element| FieldTy::Ty(Ty::Out(element.clone())))
@@ -684,7 +952,13 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                     .collect();
                 return match left {
                     Some(left) if left.iter().any(Space::is_empty) => Vec::new(),
-                    Some(left) => vec![Shape::List(left)],
+                    Some(left) => prune_dag_row(left, after)
+                        .map(|elements| Shape::List {
+                            elements,
+                            after: after.clone(),
+                        })
+                        .into_iter()
+                        .collect(),
                     None => vec![shape.clone()],
                 };
             }
@@ -697,15 +971,18 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                 |field, ty| element_field_left(field, ty, typed),
             );
             rows.into_iter()
-                .map(|row| {
-                    Shape::List(
-                        row.into_iter()
-                            .map(|field| match field {
-                                FieldTy::Ty(Ty::Out(space)) => space,
-                                _ => unreachable!("an element is outcomes"),
-                            })
-                            .collect(),
-                    )
+                .filter_map(|row| {
+                    let elements: Vec<Space> = row
+                        .into_iter()
+                        .map(|field| match field {
+                            FieldTy::Ty(Ty::Out(space)) => space,
+                            _ => unreachable!("an element is outcomes"),
+                        })
+                        .collect();
+                    prune_dag_row(elements, after).map(|elements| Shape::List {
+                        elements,
+                        after: after.clone(),
+                    })
                 })
                 .collect()
         }
@@ -844,7 +1121,7 @@ impl fmt::Display for Shape {
                     }
                 }
             }
-            Shape::List(elements) => {
+            Shape::List { elements, .. } => {
                 let each: Vec<String> = elements.iter().map(Space::to_string).collect();
                 write!(formatter, "[{}]", each.join(", "))
             }

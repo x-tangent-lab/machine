@@ -167,6 +167,7 @@ pub fn head_name(head: &Head) -> &str {
         Head::Fail => "@fail",
         Head::Exhausted => "@exhausted",
         Head::Timeout => "@timeout",
+        Head::Blocked => "@blocked",
         Head::Named(name) => name,
     }
 }
@@ -178,6 +179,7 @@ pub fn head_of(written: &str) -> Result<Head, String> {
         "@fail" => Head::Fail,
         "@exhausted" => Head::Exhausted,
         "@timeout" => Head::Timeout,
+        "@blocked" => Head::Blocked,
         name if !name.starts_with('@') && !name.is_empty() => Head::Named(name.to_owned()),
         other => return Err(format!("`{other}` is no kind")),
     })
@@ -196,9 +198,11 @@ impl<'de> Deserialize<'de> for Head {
 }
 
 /// Whether an outcome of this head is under that one: `@fail` takes
-/// `@exhausted` and `@timeout` too.
+/// `@exhausted`, `@timeout` and `@blocked` too.
 pub fn under(head: &Head, pattern: &Head) -> bool {
-    head == pattern || (*pattern == Head::Fail && matches!(head, Head::Exhausted | Head::Timeout))
+    head == pattern
+        || (*pattern == Head::Fail
+            && matches!(head, Head::Exhausted | Head::Timeout | Head::Blocked))
 }
 
 /// A type a value is read as, or checked against, during a run: text that a

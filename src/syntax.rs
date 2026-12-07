@@ -208,6 +208,7 @@ pub enum Head {
     Fail,
     Exhausted,
     Timeout,
+    Blocked,
     Named(String),
 }
 
@@ -245,6 +246,13 @@ pub enum Term {
     Labeled {
         label: String,
         term: Box<Term>,
+        place: Place,
+    },
+    /// `tests < build`, `e2e < (api, web)`: a parallel branch that starts
+    /// only after the named earlier branches end with `@ok`.
+    After {
+        term: Box<Term>,
+        after: Vec<String>,
         place: Place,
     },
     /// `PR`, `PR.number`: a value, or one of its fields.
