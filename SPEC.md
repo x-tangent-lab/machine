@@ -902,7 +902,7 @@ Where arms lead:
 - It tells, for each end of the machine, how many paths lead to it, the shortest and the longest.
 - A path is its moves. A move is a state and the arm that its outcome took, as it is written: `look:@ok(LINES, *)`. The end is last.
 - States that work, wait or run machines side by side make moves. A state that only starts what it calls makes none.
-- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: the first outcome of each, then each other outcome of each machine in turn, the others keeping their first. One list is kept for each arm that such a list takes.
+- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: first structural combinations (all-first, single-branch deviations, and all-same-head tuples), then arm-guided witness synthesis for any arm still uncovered. One list is kept per arm (and per distinct forwarded outcome when an arm passes a bound outcome through whole, up to the cap).
 - It tells the states and the ends that no path reaches, those of machines side by side included.
 - It tells the arms that no path takes, each as its state and how the arm is written. An arm that takes `@exhausted` only is never told: entering takes it, and no outcome does.
 - It tells the outcomes that no run can take, each as its state and the outcome.
