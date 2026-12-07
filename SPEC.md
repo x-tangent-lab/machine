@@ -634,7 +634,7 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
 - A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
 - With what it does, a state holds the new names of its outcomes, its arms as they are written (marking early-exit arms with `early`), its cap, its optional work time `limit`, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
-- A flat machine is data: it is written and read as JSON.
+- A flat machine is data: it is written and read as versioned JSON (`schema_version = 1`), specified in `IR.md`.
 
 ### The arguments of a run
 
@@ -1049,7 +1049,7 @@ publish(
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all refusals and `Flat::check` errors so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: the list of what is wrong, each with its file and line.
-- `Flat` is the flat machine. It is data, written and read as JSON. It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
@@ -1183,6 +1183,7 @@ The command ends with one of four codes:
 ## Files
 
 - `README.md`: the scope of the crate, the language in a table, the command, and the examples.
+- `IR.md`: the versioned JSON IR specification (`schema_version = 1`) for `Flat`, `Position`, `Task`/`Doing`, `Val`, `Exploration`, `Saved`, CLI NDJSON events, and deterministic stepping semantics.
 - `src/lib.rs`: the flat machine as data, its states, a position, and a run step by step. Its documentation is the README.
 - `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
 - `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.

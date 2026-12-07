@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use machine::syntax::Head;
-use machine::{At, Does, Program, Stopped, Val, format, format_module, parse};
+use machine::{
+    At, Does, Doing, Exploration, Flat, Position, Program, SCHEMA_VERSION, Stopped, Task, Val,
+    format, format_module, parse,
+};
 
 #[test]
 fn pure_core_compiles_checks_explores_and_steps_without_os() {
@@ -96,5 +99,90 @@ flow(TARGET) -> @ok(...) | @fail(Text)
             "^@fail(WHO)",
             &Val::outcome(Head::Fail, vec![Val::Text("api".into())])
         )
+    );
+
+    // Versioned JSON IR invariants: root `Flat` and `Position` carry
+    // `"schema_version": 1`, nested branches/positions do not repeat it,
+    // missing or unsupported versions are strictly rejected, and `Task`,
+    // `Doing`, and `Exploration` round-trip cleanly with humantime durations.
+    let flat_val = serde_json::to_value(&flat).unwrap();
+    assert_eq!(flat_val["schema_version"], SCHEMA_VERSION);
+    let parallel_branches = flat_val["states"]["run/fail-fast/run"]["parallel"]
+        .as_array()
+        .unwrap();
+    for branch in parallel_branches {
+        assert!(
+            branch.get("schema_version").is_none(),
+            "nested branch should omit schema_version: {branch}"
+        );
+    }
+    assert_eq!(
+        serde_json::from_value::<Flat>(flat_val.clone()).unwrap(),
+        flat
+    );
+    let mut missing_flat = flat_val.clone();
+    missing_flat
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version");
+    assert!(serde_json::from_value::<Flat>(missing_flat).is_err());
+    let mut future_flat = flat_val;
+    future_flat["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
+    let err = serde_json::from_value::<Flat>(future_flat).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported schema_version"),
+        "{err}"
+    );
+
+    let pos_val = serde_json::to_value(&start).unwrap();
+    assert_eq!(pos_val["schema_version"], SCHEMA_VERSION);
+    for branch in pos_val["branches"].as_array().unwrap() {
+        if let Some(active) = branch.get("active") {
+            assert!(
+                active.get("schema_version").is_none(),
+                "nested active branch position should omit schema_version: {active}"
+            );
+        }
+    }
+    assert_eq!(
+        serde_json::from_value::<Position>(pos_val.clone()).unwrap(),
+        start
+    );
+    let mut missing_pos = pos_val.clone();
+    missing_pos
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version");
+    assert!(serde_json::from_value::<Position>(missing_pos).is_err());
+    let mut future_pos = pos_val;
+    future_pos["schema_version"] = serde_json::json!(99);
+    let err = serde_json::from_value::<Position>(future_pos).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported schema_version"),
+        "{err}"
+    );
+
+    // `Task`, `Doing` (with `humantime_serde` duration), and `Exploration` round-trip.
+    let task = &tasks[0];
+    let task_val = serde_json::to_value(task).unwrap();
+    assert_eq!(task_val["limit"], "5s");
+    assert_eq!(serde_json::from_value::<Task>(task_val).unwrap(), *task);
+
+    let wait_doing = Doing::Wait {
+        about: serde_json::json!("Approve?"),
+        limit: Some(std::time::Duration::from_secs(90)),
+        answers: vec!["yes".into(), "no".into()],
+    };
+    let wait_val = serde_json::to_value(&wait_doing).unwrap();
+    assert_eq!(wait_val["wait"]["limit"], "1m 30s");
+    assert_eq!(
+        serde_json::from_value::<Doing>(wait_val).unwrap(),
+        wait_doing
+    );
+
+    let exp_val = serde_json::to_value(&found).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Exploration>(exp_val).unwrap(),
+        found
     );
 }

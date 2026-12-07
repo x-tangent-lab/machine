@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
@@ -37,6 +38,35 @@ pub use crate::run::{
 };
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
+/// Version of the `machine` JSON IR (`Flat`, `Position`, `Saved`).
+///
+/// Top-level serialized `Flat`, `Position`, and `Saved` documents include
+/// `"schema_version": 1` and strictly reject missing or unsupported versions
+/// on deserialization.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Zero-sized serde marker emitting `"schema_version": 1` and strictly
+/// rejecting missing or unsupported schema versions on deserialization.
+struct SchemaVersion;
+
+impl Serialize for SchemaVersion {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(SCHEMA_VERSION)
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SchemaVersion, D::Error> {
+        let version = u32::deserialize(deserializer)?;
+        if version != SCHEMA_VERSION {
+            return Err(D::Error::custom(format!(
+                "unsupported schema_version {version}: this version of machine supports schema_version {SCHEMA_VERSION}"
+            )));
+        }
+        Ok(SchemaVersion)
+    }
+}
+
 /// Visit-count maps along a pending task's active position chain.
 #[cfg(feature = "run")]
 pub(crate) type VisitChain = Vec<BTreeMap<String, u32>>;
@@ -49,15 +79,49 @@ pub(crate) type VisitChain = Vec<BTreeMap<String, u32>>;
 /// the machine called, as in `coding/implement/check`. It is written and
 /// read as data, so that a run can be kept and go on later, with the
 /// machine it started with.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Flat {
     /// The name of the machine that it is made from.
     machine: String,
     /// The item that it runs for, as a branch of a state with items.
+    item: Option<String>,
+    start: String,
+    states: BTreeMap<String, Step>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FlatWire {
+    schema_version: SchemaVersion,
+    machine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item: Option<String>,
     start: String,
     states: BTreeMap<String, Step>,
+}
+
+impl Serialize for Flat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FlatWire {
+            schema_version: SchemaVersion,
+            machine: self.machine.clone(),
+            item: self.item.clone(),
+            start: self.start.clone(),
+            states: self.states.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Flat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Flat, D::Error> {
+        let wire = FlatWire::deserialize(deserializer)?;
+        Ok(Flat {
+            machine: wire.machine,
+            item: wire.item,
+            start: wire.start,
+            states: wire.states,
+        })
+    }
 }
 
 /// A state of a flat machine.
@@ -141,17 +205,53 @@ pub struct Call {
 
 /// One branch of a parallel state: its flat machine, and the indices of
 /// earlier branches that must end with `@ok` before this branch may start.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Branch {
-    #[serde(flatten)]
     pub flat: Flat,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<usize>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct BranchWire {
+    machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item: Option<String>,
+    start: String,
+    states: BTreeMap<String, Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    after: Vec<usize>,
+}
+
+impl Serialize for Branch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BranchWire {
+            machine: self.flat.machine.clone(),
+            item: self.flat.item.clone(),
+            start: self.flat.start.clone(),
+            states: self.flat.states.clone(),
+            after: self.after.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Branch {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Branch, D::Error> {
+        let wire = BranchWire::deserialize(deserializer)?;
+        Ok(Branch {
+            flat: Flat {
+                machine: wire.machine,
+                item: wire.item,
+                start: wire.start,
+                states: wire.states,
+            },
+            after: wire.after,
+        })
+    }
+}
+
 /// The phase of one branch inside a parallel state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchState {
     /// Waiting for predecessors in `after` to end with `@ok`.
     Pending,
@@ -159,6 +259,60 @@ pub enum BranchState {
     Active(Position),
     /// Skipped with `@blocked` because a predecessor did not end with `@ok`.
     Blocked,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PositionBody {
+    state: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    visits: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branches: Vec<BranchState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slots: BTreeMap<String, Val>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<Val>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum BranchStateWire {
+    Pending,
+    Active(PositionBody),
+    Blocked,
+}
+
+impl Serialize for BranchState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            BranchState::Pending => BranchStateWire::Pending,
+            BranchState::Active(position) => BranchStateWire::Active(PositionBody {
+                state: position.state.clone(),
+                visits: position.visits.clone(),
+                branches: position.branches.clone(),
+                slots: position.slots.clone(),
+                ended: position.ended.clone(),
+            }),
+            BranchState::Blocked => BranchStateWire::Blocked,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BranchState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<BranchState, D::Error> {
+        Ok(match BranchStateWire::deserialize(deserializer)? {
+            BranchStateWire::Pending => BranchState::Pending,
+            BranchStateWire::Active(body) => BranchState::Active(Position {
+                state: body.state,
+                visits: body.visits,
+                branches: body.branches,
+                slots: body.slots,
+                ended: body.ended,
+            }),
+            BranchStateWire::Blocked => BranchState::Blocked,
+        })
+    }
 }
 
 impl BranchState {
@@ -231,21 +385,29 @@ pub struct Asking {
 }
 
 /// Work or a wait with its values filled in, as it is to be done.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Doing {
     Command {
         line: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         environment: Vec<(String, String)>,
     },
     Arguments {
         arguments: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         environment: Vec<(String, String)>,
     },
     Data(Value),
     Wait {
         about: Value,
+        #[serde(
+            default,
+            with = "humantime_serde",
+            skip_serializing_if = "Option::is_none"
+        )]
         limit: Option<Duration>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<String>,
     },
 }
@@ -254,17 +416,54 @@ pub enum Doing {
 /// calls, the values it was given, where each branch of a parallel state
 /// is, and the outcome it ended with, once it has. It is written and read
 /// as data, so that a run can go on later from it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
     pub state: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub visits: BTreeMap<String, u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<BranchState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Val>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Val>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PositionWire {
+    schema_version: SchemaVersion,
+    state: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    visits: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branches: Vec<BranchState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slots: BTreeMap<String, Val>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<Val>,
+}
+
+impl Serialize for Position {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        PositionWire {
+            schema_version: SchemaVersion,
+            state: self.state.clone(),
+            visits: self.visits.clone(),
+            branches: self.branches.clone(),
+            slots: self.slots.clone(),
+            ended: self.ended.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Position {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Position, D::Error> {
+        let wire = PositionWire::deserialize(deserializer)?;
+        Ok(Position {
+            state: wire.state,
+            visits: wire.visits,
+            branches: wire.branches,
+            slots: wire.slots,
+            ended: wire.ended,
+        })
+    }
 }
 
 /// What there is to do at a position.
@@ -281,11 +480,16 @@ pub enum At<'a> {
 /// The work or the wait of one state that a run is in: the state, what it
 /// does, filled in, how many times one call of its machine has entered it
 /// (this time included), and its time limit if any.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub state: String,
     pub doing: Doing,
     pub entry: u32,
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub limit: Option<Duration>,
 }
 

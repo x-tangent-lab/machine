@@ -948,4 +948,58 @@ top = race(fast & ask)
             "CLI race(fast & wait) took too long: {elapsed:?}"
         );
     }
+
+    /// `machine resume` strictly requires `"schema_version": 1` in saved files.
+    #[test]
+    fn cli_saved_file_validates_schema_version() {
+        let dir = scratch("cli-saved-schema");
+        let file = dir.join("wait.machine");
+        fs::write(
+            &file,
+            r#"
+ask -> @ok | @fail
+  wait: ? "Proceed?"
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+"#,
+        )
+        .unwrap();
+        let save = dir.join("run.json");
+        let entry = format!("entry={}", file.display());
+        let save_arg = format!("save={}", save.display());
+        let paused = machine_bin(&["run", &entry, &save_arg], None);
+        assert_eq!(paused.status.code(), Some(75), "{paused:?}");
+
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&save).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], machine::SCHEMA_VERSION);
+        assert_eq!(saved["machine"]["schema_version"], machine::SCHEMA_VERSION);
+        assert_eq!(
+            saved["run"]["waiting"]["position"]["schema_version"],
+            machine::SCHEMA_VERSION
+        );
+
+        // Missing schema_version is refused cleanly.
+        let missing = dir.join("missing.json");
+        let mut without = saved.clone();
+        without.as_object_mut().unwrap().remove("schema_version");
+        fs::write(&missing, serde_json::to_vec(&without).unwrap()).unwrap();
+        let out = machine_bin(&["resume", missing.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("schema_version"),
+            "{out:?}"
+        );
+
+        // Unsupported future schema_version is refused cleanly.
+        let future = dir.join("future.json");
+        saved["schema_version"] = serde_json::json!(machine::SCHEMA_VERSION + 1);
+        fs::write(&future, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let out = machine_bin(&["resume", future.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unsupported schema_version"),
+            "{out:?}"
+        );
+    }
 }

@@ -350,6 +350,11 @@ fn resume(chain: &[OsString]) -> Result<u8, Box<dyn Error>> {
 /// A run that a file keeps.
 #[derive(Serialize, Deserialize)]
 struct Saved {
+    #[serde(
+        serialize_with = "serialize_schema_version",
+        deserialize_with = "deserialize_schema_version"
+    )]
+    schema_version: u32,
     /// The machine that the run started with.
     machine: Flat,
     /// The command line that answers its waits.
@@ -361,6 +366,26 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency: Option<usize>,
     run: Progress,
+}
+
+fn serialize_schema_version<S: serde::Serializer>(
+    version: &u32,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(*version)
+}
+
+fn deserialize_schema_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    if version != machine::SCHEMA_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported schema_version {version}: this version of machine supports schema_version {}",
+            machine::SCHEMA_VERSION
+        )));
+    }
+    Ok(version)
 }
 
 /// How far a run that a file keeps has gone.
@@ -560,6 +585,7 @@ fn go(
         let answer = answer.map(str::to_owned);
         let running = running.clone();
         kept.keep(&Saved {
+            schema_version: machine::SCHEMA_VERSION,
             machine,
             answer,
             running,
