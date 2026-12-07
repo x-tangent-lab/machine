@@ -187,6 +187,12 @@ impl Then {
     }
 }
 
+/// One branch of a parallel plan, with resolved predecessor indices (`< index`).
+struct SideItem<'p> {
+    plan: Plan<'p>,
+    after: Vec<usize>,
+}
+
 /// What a term runs, once parameters, machines written in place and
 /// machines of one step are seen through.
 enum Plan<'p> {
@@ -201,7 +207,7 @@ enum Plan<'p> {
         place: Place,
         plan: Box<Plan<'p>>,
     },
-    Side(Vec<Plan<'p>>),
+    Side(Vec<SideItem<'p>>),
     Sequence(Vec<Plan<'p>>),
 }
 
@@ -355,7 +361,7 @@ impl<'p> Expanding<'p> {
                     Term::Side(each) | Term::Sequence(each) => {
                         terms.extend(each.iter().map(|term| (term, via.clone())));
                     }
-                    Term::Labeled { term, .. } => {
+                    Term::Labeled { term, .. } | Term::After { term, .. } => {
                         terms.push((term, via.clone()));
                     }
                     Term::Name {
@@ -876,7 +882,10 @@ impl<'p> Expanding<'p> {
                         each.into_iter().next().expect("one"),
                     )));
                 } else {
-                    space.add(Shape::List(each));
+                    space.add(Shape::List {
+                        elements: each,
+                        after: Vec::new(),
+                    });
                 }
             }
             TypeExpression::Named(name) => match self.type_definition(name, module) {

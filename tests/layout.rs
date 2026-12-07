@@ -259,4 +259,17 @@ flow -> @ok | @fail(...)
 ";
     assert_eq!(format(labeled).unwrap(), labeled);
     assert_eq!(format_module(&parse(labeled).unwrap()).unwrap(), labeled);
+
+    // Static DAG expressions with `< dep` and `< (dep1, dep2)` round-trip.
+    let dag = "\
+check = all(
+  api-build
+  & web-build
+  & api-tests < api-build
+  & web-tests < web-build
+  & e2e: run(SUITE = e2e) < (api-build, web-build)
+)
+";
+    assert_eq!(format(dag).unwrap(), dag);
+    assert_eq!(format_module(&parse(dag).unwrap()).unwrap(), dag);
 }

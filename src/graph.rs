@@ -29,12 +29,24 @@ impl Flat {
     ///   work, or what it waits for.
     pub fn graph(&self) -> String {
         let mut dot = String::from("digraph {\n");
+        if self.has_dag_edges() {
+            dot.push_str("compound=true\n");
+        }
         self.draw(&mut 0, &mut dot);
         dot.push_str("}\n");
         dot
     }
 
-    fn draw(&self, ids: &mut usize, dot: &mut String) {
+    fn has_dag_edges(&self) -> bool {
+        self.states.values().any(|step| match &step.does {
+            Does::Parallel(branches) => branches
+                .iter()
+                .any(|branch| !branch.after.is_empty() || branch.flat.has_dag_edges()),
+            _ => false,
+        })
+    }
+
+    fn draw(&self, ids: &mut usize, dot: &mut String) -> usize {
         // Numbers, not names, so that nothing a name holds can clash.
         let id: BTreeMap<&str, usize> = self
             .states
@@ -95,6 +107,7 @@ impl Flat {
                 ));
             }
         }
+        start
     }
 
     /// Draws one state, as the node of this number, and the machines of a
@@ -140,14 +153,25 @@ impl Flat {
             quoted(&label),
             quoted(&tooltip)
         ));
+        let mut drawn: Vec<(usize, usize)> = Vec::with_capacity(branches.len());
         for branch in branches {
+            let cluster = next(ids);
             dot.push_str(&format!(
-                "subgraph cluster_{} {{\nlabel={} style=dashed\n",
-                next(ids),
-                quoted(&named(&branch.machine, &branch.item))
+                "subgraph cluster_{cluster} {{\nlabel={} style=dashed\n",
+                quoted(&named(&branch.flat.machine, &branch.flat.item))
             ));
-            branch.draw(ids, dot);
+            let anchor = branch.flat.draw(ids, dot);
             dot.push_str("}\n");
+            drawn.push((cluster, anchor));
+        }
+        for (index, branch) in branches.iter().enumerate() {
+            let (to_cluster, to_anchor) = drawn[index];
+            for &dep in &branch.after {
+                let (from_cluster, from_anchor) = drawn[dep];
+                dot.push_str(&format!(
+                    "{from_anchor} -> {to_anchor} [ltail=cluster_{from_cluster} lhead=cluster_{to_cluster} style=dotted label=\"@ok\"]\n"
+                ));
+            }
         }
         dot.push_str("}\n");
     }

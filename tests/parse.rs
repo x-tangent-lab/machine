@@ -370,7 +370,7 @@ fn what_cannot_be_read_is_said_with_its_line() {
     assert_eq!(wrong.line, 3);
     assert_eq!(
         wrong.message,
-        "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @"
+        "`@okay` is no kind: @ok, @fail, @exhausted, @timeout, @blocked or @"
     );
     let wrong = refused("a = notify(\"open\n");
     assert_eq!(wrong.line, 1);
@@ -440,4 +440,35 @@ fn what_cannot_be_read_is_said_with_its_line() {
             ..
         } if name == "unit" && text == "--lib"
     ));
+    // Static DAG dependency syntax: `< dep` and `< (dep1, dep2)`, plus refusals.
+    let dag = parse(
+        "check = all(api-build & web-build & api-tests < api-build & e2e: run(T = all) < (api-build, web-build))\n",
+    )
+    .unwrap();
+    let Body::Step(Step::Run(Term::Name {
+        arguments: Some(args),
+        ..
+    })) = &machine(&dag, "check").body
+    else {
+        panic!("dag call")
+    };
+    let Argument::Given(Term::Side(branches)) = &args[0] else {
+        panic!("side")
+    };
+    assert_eq!(branches.len(), 4);
+    assert!(matches!(
+        &branches[2],
+        Term::After { after, .. } if after == &["api-build"]
+    ));
+    assert!(matches!(
+        &branches[3],
+        Term::After { term, after, .. }
+            if matches!(term.as_ref(), Term::Labeled { label, .. } if label == "e2e")
+            && after == &["api-build", "web-build"]
+    ));
+    let wrong = refused("a = b < ()\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("predecessor"));
+    let wrong = refused("a = c < b < a\n");
+    assert_eq!(wrong.line, 1);
 }

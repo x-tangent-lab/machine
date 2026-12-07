@@ -84,7 +84,7 @@ impl Line {
 }
 
 /// The operators that a line goes on after, or before.
-const GOING_ON: [&str; 5] = ["&", ",", "|", "=", "->"];
+const GOING_ON: [&str; 6] = ["&", ",", "|", "=", "->", "<"];
 
 /// Whether a physical line holds nothing to read.
 pub(crate) fn empty(line: &str) -> bool {
@@ -277,7 +277,7 @@ pub(crate) enum Token {
     Value(String),
     /// A type's name: `Pr`, `Text`.
     Type(String),
-    /// `@ok`, `@fail`, `@exhausted`, `@timeout`.
+    /// `@ok`, `@fail`, `@exhausted`, `@timeout`, `@blocked`.
     Kind(Head),
     /// `@` alone.
     AnyKind,
@@ -291,6 +291,7 @@ pub(crate) enum Token {
     Caret,
     Bar,
     Amp,
+    Less,
     Comma,
     Colon,
     Equals,
@@ -322,6 +323,7 @@ impl fmt::Display for Token {
             Token::Caret => "^".into(),
             Token::Bar => "|".into(),
             Token::Amp => "&".into(),
+            Token::Less => "<".into(),
             Token::Comma => ",".into(),
             Token::Colon => ":".into(),
             Token::Equals => "=".into(),
@@ -348,6 +350,7 @@ pub(crate) fn kind_name(head: &Head) -> &str {
         Head::Fail => "@fail",
         Head::Exhausted => "@exhausted",
         Head::Timeout => "@timeout",
+        Head::Blocked => "@blocked",
         Head::Named(name) => name,
     }
 }
@@ -408,10 +411,13 @@ pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
                     "fail" => Token::Kind(Head::Fail),
                     "exhausted" => Token::Kind(Head::Exhausted),
                     "timeout" => Token::Kind(Head::Timeout),
+                    "blocked" => Token::Kind(Head::Blocked),
                     other => {
                         return Err(wrong(
                             start,
-                            format!("`@{other}` is no kind: @ok, @fail, @exhausted, @timeout or @"),
+                            format!(
+                                "`@{other}` is no kind: @ok, @fail, @exhausted, @timeout, @blocked or @"
+                            ),
                         ));
                     }
                 }
@@ -439,6 +445,10 @@ pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
             '&' => {
                 at += 1;
                 Token::Amp
+            }
+            '<' => {
+                at += 1;
+                Token::Less
             }
             ',' => {
                 at += 1;
@@ -988,18 +998,18 @@ impl Cursor {
 
     /// `a & b`, `a, b`, or one term: what a state runs.
     fn expression(&mut self) -> Read<Term> {
-        let first = self.term()?;
+        let first = self.branch()?;
         if self.peek() == Some(&Token::Amp) {
             let mut each = vec![first];
             while self.take(&Token::Amp) {
-                each.push(self.term()?);
+                each.push(self.branch()?);
             }
             return Ok(Term::Side(each));
         }
         if self.peek() == Some(&Token::Comma) {
             let mut each = vec![first];
             while self.take(&Token::Comma) {
-                each.push(self.term()?);
+                each.push(self.branch()?);
             }
             return Ok(Term::Sequence(each));
         }
@@ -1008,15 +1018,48 @@ impl Cursor {
 
     /// `a & b`, or one term: an argument, whose commas belong to the call.
     fn given(&mut self) -> Read<Term> {
-        let first = self.term()?;
+        let first = self.branch()?;
         if self.peek() != Some(&Token::Amp) {
             return Ok(first);
         }
         let mut each = vec![first];
         while self.take(&Token::Amp) {
-            each.push(self.term()?);
+            each.push(self.branch()?);
         }
         Ok(Term::Side(each))
+    }
+
+    /// One term, optionally followed by `< dep` or `< (dep1, dep2)`.
+    fn branch(&mut self) -> Read<Term> {
+        let term = self.term()?;
+        let place = self.place();
+        if !self.take(&Token::Less) {
+            return Ok(term);
+        }
+        let after = if self.take(&Token::Open) {
+            if self.take(&Token::Close) {
+                return Err(Error {
+                    line: place.line,
+                    message: "expected a predecessor name after `<`".into(),
+                });
+            }
+            let mut deps = Vec::new();
+            loop {
+                deps.push(self.name("the name of a predecessor")?);
+                if self.take(&Token::Close) {
+                    break;
+                }
+                self.expect(&Token::Comma, "`,` or `)`")?;
+            }
+            deps
+        } else {
+            vec![self.name("the name of a predecessor")?]
+        };
+        Ok(Term::After {
+            term: Box::new(term),
+            after,
+            place,
+        })
     }
 
     fn term(&mut self) -> Read<Term> {

@@ -15,7 +15,7 @@ use crate::types::{Shape, Space, Ty, TypedPat, ty_fits, unify_ty};
 use crate::value::{Expr, Pat, Val};
 
 use super::{
-    Callee, Expanding, Given, Inner, Known, Level, Plan, Run, Scope, Taken, Then, a_ty,
+    Callee, Expanding, Given, Inner, Known, Level, Plan, Run, Scope, SideItem, Taken, Then, a_ty,
     has_machine_params, parameter_name,
 };
 
@@ -106,14 +106,122 @@ impl<'p> Expanding<'p> {
         match term {
             Term::Unit => Plan::Unit,
             Term::Side(each) => {
-                let mut plans = Vec::new();
-                for term in each {
-                    match self.plan(term, scope, module, place) {
-                        Plan::Side(inner) => plans.extend(inner),
-                        plan => plans.push(plan),
+                // Collect every branch name in this `&` list so forward
+                // references can be distinguished from unknown names.
+                let term_names: Vec<Option<&str>> = each
+                    .iter()
+                    .map(|term| match term {
+                        Term::After { term, .. } => side_term_name(term),
+                        other => side_term_name(other),
+                    })
+                    .collect();
+                let mut seen_indices: BTreeMap<&str, Option<Vec<usize>>> = BTreeMap::new();
+                let mut items: Vec<SideItem<'p>> = Vec::new();
+                for (pos, raw_term) in each.iter().enumerate() {
+                    let (inner_term, dep_names, dep_place) = match raw_term {
+                        Term::After {
+                            term,
+                            after,
+                            place: after_place,
+                        } => (term.as_ref(), after.as_slice(), *after_place),
+                        other => (other, &[][..], place),
+                    };
+                    let mut resolved_deps = Vec::new();
+                    let mut seen_dep_names: BTreeSet<&str> = BTreeSet::new();
+                    for dep in dep_names {
+                        if !seen_dep_names.insert(dep.as_str()) {
+                            self.refuse(
+                                module,
+                                dep_place,
+                                format!("`{dep}` is listed twice after `<`"),
+                            );
+                            continue;
+                        }
+                        if term_names[pos] == Some(dep.as_str()) {
+                            self.refuse(
+                                module,
+                                dep_place,
+                                format!("`{dep}` cannot depend on itself"),
+                            );
+                            continue;
+                        }
+                        match seen_indices.get(dep.as_str()) {
+                            Some(Some(indices)) => {
+                                for &idx in indices {
+                                    if !resolved_deps.contains(&idx) {
+                                        resolved_deps.push(idx);
+                                    }
+                                }
+                            }
+                            Some(None) => {
+                                self.refuse(
+                                    module,
+                                    dep_place,
+                                    format!(
+                                        "`{dep}` matches more than one earlier branch: give each a label"
+                                    ),
+                                );
+                            }
+                            None => {
+                                if term_names[pos + 1..].contains(&Some(dep.as_str())) {
+                                    self.refuse(
+                                        module,
+                                        dep_place,
+                                        format!(
+                                            "`{dep}` must appear earlier in the list to be depended on"
+                                        ),
+                                    );
+                                } else {
+                                    self.refuse(
+                                        module,
+                                        dep_place,
+                                        format!("no earlier branch named `{dep}` in this list"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    resolved_deps.sort_unstable();
+                    let base = items.len();
+                    match self.plan(inner_term, scope, module, place) {
+                        Plan::Side(inner) => {
+                            for mut sub in inner {
+                                if sub.after.is_empty() {
+                                    sub.after = resolved_deps.clone();
+                                } else {
+                                    for dep in &mut sub.after {
+                                        *dep += base;
+                                    }
+                                }
+                                items.push(sub);
+                            }
+                        }
+                        plan => items.push(SideItem {
+                            plan,
+                            after: resolved_deps,
+                        }),
+                    }
+                    let added: Vec<usize> = (base..items.len()).collect();
+                    if let Some(name) = term_names[pos] {
+                        seen_indices
+                            .entry(name)
+                            .and_modify(|existing| *existing = None)
+                            .or_insert(Some(added));
                     }
                 }
-                Plan::Side(plans)
+                Plan::Side(items)
+            }
+            Term::After {
+                term,
+                place: after_place,
+                ..
+            } => {
+                self.refuse(
+                    module,
+                    *after_place,
+                    "dependencies with `<` can only appear on branches of a `&` list",
+                );
+                self.plan(term, scope, module, *after_place)
             }
             Term::Sequence(each) => {
                 let mut plans = Vec::new();
@@ -596,7 +704,15 @@ impl<'p> Expanding<'p> {
             ));
         }
         if side {
-            Plan::Side(plans)
+            Plan::Side(
+                plans
+                    .into_iter()
+                    .map(|plan| SideItem {
+                        plan,
+                        after: Vec::new(),
+                    })
+                    .collect(),
+            )
         } else {
             Plan::Sequence(plans)
         }
@@ -626,12 +742,15 @@ impl<'p> Expanding<'p> {
                 Plan::Side(items) => Plan::Side(
                     items
                         .into_iter()
-                        .map(|plan| Plan::Named {
-                            name: called.to_owned(),
-                            item: item.clone(),
-                            explicit: false,
-                            place,
-                            plan: Box::new(plan),
+                        .map(|side_item| SideItem {
+                            plan: Plan::Named {
+                                name: called.to_owned(),
+                                item: item.clone(),
+                                explicit: false,
+                                place,
+                                plan: Box::new(side_item.plan),
+                            },
+                            after: side_item.after,
                         })
                         .collect(),
                 ),
@@ -983,9 +1102,14 @@ impl<'p> Expanding<'p> {
                     .1
             }
             Plan::Named { plan, .. } => self.plan_space(plan),
-            Plan::Side(plans) => Space::of(vec![Shape::List(
-                plans.iter().map(|plan| self.plan_space(plan)).collect(),
-            )]),
+            Plan::Side(items) => {
+                let spaces: Vec<Space> = items
+                    .iter()
+                    .map(|item| self.plan_space(&item.plan))
+                    .collect();
+                let after: Vec<Vec<usize>> = items.iter().map(|item| item.after.clone()).collect();
+                Space::of(vec![Space::dag_list(spaces, after)])
+            }
             Plan::Sequence(plans) => {
                 let mut space = Space::default();
                 for (index, plan) in plans.iter().enumerate() {
@@ -1181,6 +1305,14 @@ enum Resolved<'p> {
     Inner(Inner<'p>),
 }
 
+fn side_term_name(term: &Term) -> Option<&str> {
+    match term {
+        Term::Labeled { label, .. } => Some(label),
+        Term::Name { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
 /// The items of a term given to a value: `a & b`, `(a, b)`, with named
 /// items for other text. `None` for one value.
 fn items_of(term: &Term) -> Option<Vec<(String, String)>> {
@@ -1211,7 +1343,9 @@ fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) 
         Term::Side(each) | Term::Sequence(each) => each
             .iter()
             .any(|term| term_uses_machine_param(term, machines)),
-        Term::Labeled { term, .. } => term_uses_machine_param(term, machines),
+        Term::Labeled { term, .. } | Term::After { term, .. } => {
+            term_uses_machine_param(term, machines)
+        }
         Term::Name {
             module,
             name,

@@ -113,15 +113,49 @@ pub struct Call {
     pub item: Option<String>,
 }
 
+/// One branch of a parallel state: its flat machine, and the indices of
+/// earlier branches that must end with `@ok` before this branch may start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Branch {
+    #[serde(flatten)]
+    pub flat: Flat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<usize>,
+}
+
+/// The phase of one branch inside a parallel state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BranchState {
+    /// Waiting for predecessors in `after` to end with `@ok`.
+    Pending,
+    /// Running at this position (or ended once `ended` is `Some`).
+    Active(Position),
+    /// Skipped with `@blocked` because a predecessor did not end with `@ok`.
+    Blocked,
+}
+
+impl BranchState {
+    /// The outcome of this branch once it has ended or been blocked.
+    pub fn outcome(&self) -> Option<Val> {
+        match self {
+            BranchState::Pending => None,
+            BranchState::Active(position) => position.ended.clone(),
+            BranchState::Blocked => Some(Val::outcome(syntax::Head::Blocked, Vec::new())),
+        }
+    }
+}
+
 /// What a state of a flat machine does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Does {
     Work(Work),
     Wait(Asking),
-    /// The flat machines that run side by side, in their order. The state
-    /// ends with the list of their outcomes once they all have ended.
-    Parallel(Vec<Flat>),
+    /// The flat machines that run side by side, in their order, with optional
+    /// static dependencies on earlier branches. The state ends with the list
+    /// of their outcomes once every branch has ended or been blocked.
+    Parallel(Vec<Branch>),
     /// A call, a sequence or `()`: it starts this, and takes the outcome
     /// that the end of what it started gives it.
     Call {
@@ -200,7 +234,7 @@ pub struct Position {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub visits: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub branches: Vec<Position>,
+    pub branches: Vec<BranchState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Val>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,7 +338,10 @@ impl Flat {
             Does::Parallel(branches) => branches
                 .iter()
                 .zip(&position.branches)
-                .flat_map(|(branch, position)| branch.tasks(position))
+                .flat_map(|(branch, state)| match state {
+                    BranchState::Active(position) => branch.flat.tasks(position),
+                    BranchState::Pending | BranchState::Blocked => Vec::new(),
+                })
                 .collect(),
             Does::Work(work) => vec![Task {
                 state: state.clone(),
@@ -352,10 +389,14 @@ impl Flat {
         match &self.states[&position.state].does {
             Does::Parallel(branches) => {
                 for (index, branch) in branches.iter().enumerate() {
-                    let moved = branch.advance(&position.branches[index], state, outcome)?;
+                    let BranchState::Active(branch_position) = &position.branches[index] else {
+                        continue;
+                    };
+                    let moved = branch.flat.advance(branch_position, state, outcome)?;
                     let Some(moved) = moved else { continue };
                     let mut position = position.clone();
-                    position.branches[index] = moved;
+                    position.branches[index] = BranchState::Active(moved);
+                    Self::settle_branches(branches, &mut position)?;
                     let here = position.state.clone();
                     return match self.joined(&position) {
                         Some(list) => self.feed(position, &here, list, &mut moves).map(Some),
@@ -371,17 +412,50 @@ impl Flat {
         }
     }
 
-    /// The outcome of a parallel state whose branches have all ended: the
-    /// list of their outcomes, in their order.
+    /// The outcome of a parallel state whose branches have all ended or been
+    /// blocked: the list of their outcomes, in their order.
     fn joined(&self, position: &Position) -> Option<Val> {
         let Does::Parallel(branches) = &self.states[&position.state].does else {
             return None;
         };
-        let mut outcomes = Vec::new();
-        for (_, position) in branches.iter().zip(&position.branches) {
-            outcomes.push(position.ended.clone()?);
+        let mut outcomes = Vec::with_capacity(branches.len());
+        for (_, state) in branches.iter().zip(&position.branches) {
+            outcomes.push(state.outcome()?);
         }
         Some(Val::List(outcomes))
+    }
+
+    /// Computes the closure of pending DAG branches in topological order:
+    /// starts any pending branch whose predecessors have all ended `@ok`, and
+    /// marks blocked any pending branch with a non-`@ok` or blocked predecessor.
+    fn settle_branches(branches: &[Branch], position: &mut Position) -> Result<(), Refused> {
+        for (index, branch) in branches.iter().enumerate() {
+            if !matches!(position.branches[index], BranchState::Pending) {
+                continue;
+            }
+            let mut all_ok = true;
+            let mut blocked = false;
+            for &dep in &branch.after {
+                match position.branches.get(dep).and_then(BranchState::outcome) {
+                    Some(Val::Outcome {
+                        head: syntax::Head::Ok,
+                        ..
+                    }) => {}
+                    Some(_) => {
+                        blocked = true;
+                        break;
+                    }
+                    None => all_ok = false,
+                }
+            }
+            if blocked {
+                position.branches[index] = BranchState::Blocked;
+            } else if all_ok {
+                let started = branch.flat.start_with(position.slots.clone())?;
+                position.branches[index] = BranchState::Active(started);
+            }
+        }
+        Ok(())
     }
 
     /// The position once a state has ended with an outcome: its new names
@@ -498,11 +572,8 @@ impl Flat {
                 self.follow(position, start, &Bindings::new(), moves)
             }
             Does::Parallel(branches) => {
-                let slots = position.slots.clone();
-                position.branches = branches
-                    .iter()
-                    .map(|branch| branch.start_with(slots.clone()))
-                    .collect::<Result<_, _>>()?;
+                position.branches = vec![BranchState::Pending; branches.len()];
+                Self::settle_branches(branches, &mut position)?;
                 match self.joined(&position) {
                     Some(list) => self.feed(position, state, list, moves),
                     None => Ok(position),

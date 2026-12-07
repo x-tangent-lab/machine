@@ -565,7 +565,7 @@ fn term_names(term: &Term, used: &mut BTreeSet<String>) {
         Term::Side(each) | Term::Sequence(each) => {
             each.iter().for_each(|term| term_names(term, used))
         }
-        Term::Labeled { term, .. } => term_names(term, used),
+        Term::Labeled { term, .. } | Term::After { term, .. } => term_names(term, used),
         Term::Name {
             module,
             name,

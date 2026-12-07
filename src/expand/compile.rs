@@ -12,7 +12,7 @@ use crate::syntax::{
 };
 use crate::types::{FieldTy, Fields, Shape, Space, Ty, TypedPat, ty_fits, unify_ty};
 use crate::value::{Expr, Pat, PatField, Val};
-use crate::{Call, Does, Flat, Rule, To, WHOLE};
+use crate::{Branch, Call, Does, Flat, Rule, To, WHOLE};
 
 use super::{
     Callee, Expanding, Inner, Known, Level, Plan, Run, Scope, Then, a_ty, has_machine_params,
@@ -557,8 +557,9 @@ impl<'p> Expanding<'p> {
         }
     }
 
-    /// A parallel state: one flat machine for each machine of the list,
-    /// and the list of their outcomes.
+    /// A parallel state: one flat machine for each machine of the list, with
+    /// optional DAG dependencies on earlier branches, and the list of their
+    /// outcomes.
     pub(super) fn parallel(
         &mut self,
         plan: Plan<'p>,
@@ -566,13 +567,17 @@ impl<'p> Expanding<'p> {
         module: usize,
         place: Place,
     ) -> (Does, Space) {
-        let Plan::Side(mut plans) = plan else {
+        let Plan::Side(items) = plan else {
             unreachable!("a parallel state runs a list");
         };
+        let (mut plans, afters): (Vec<Plan<'p>>, Vec<Vec<usize>>) = items
+            .into_iter()
+            .map(|item| (item.plan, item.after))
+            .unzip();
         self.disambiguate_siblings(&mut plans, true, module, place);
         let mut branches = Vec::new();
         let mut spaces = Vec::new();
-        for plan in plans {
+        for (plan, after) in plans.into_iter().zip(&afters) {
             let (machine, item, end) = branch_meta(&plan, prefix);
             self.flats.push(BTreeMap::new());
             let mut ends = BTreeSet::new();
@@ -597,18 +602,21 @@ impl<'p> Expanding<'p> {
                 }
             };
             let states = self.flats.pop().expect("a branch under way");
-            branches.push(Flat {
-                machine,
-                item,
-                start,
-                states,
+            branches.push(Branch {
+                flat: Flat {
+                    machine,
+                    item,
+                    start,
+                    states,
+                },
+                after: after.clone(),
             });
             spaces.push(space);
         }
         let mut named: BTreeSet<&str> = BTreeSet::new();
         let mut twice = Vec::new();
         for branch in &branches {
-            for state in branch.states.keys() {
+            for state in branch.flat.states.keys() {
                 if !named.insert(state) {
                     twice.push(state.clone());
                 }
@@ -621,9 +629,30 @@ impl<'p> Expanding<'p> {
                 format!("two states would be named `{state}`"),
             );
         }
+        // Check that every DAG predecessor can end with `@ok`, otherwise the
+        // dependent branch could never start.
+        let ok = Pat::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        };
+        for (index, after) in afters.iter().enumerate() {
+            for &dep in after {
+                if !spaces[dep].may(&ok) {
+                    self.refuse(
+                        module,
+                        place,
+                        format!(
+                            "branch `{}` can never start because `{}` never ends with `@ok`",
+                            branches[index].flat.machine, branches[dep].flat.machine
+                        ),
+                    );
+                }
+            }
+        }
         (
             Does::Parallel(branches),
-            Space::of(vec![Shape::List(spaces)]),
+            Space::of(vec![Space::dag_list(spaces, afters)]),
         )
     }
 

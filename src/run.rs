@@ -115,7 +115,9 @@ impl Flat {
             }
             match &step.does {
                 Does::Open {} => Some(Stopped::Open(name.clone())),
-                Does::Parallel(branches) => branches.iter().find_map(Flat::unrunnable),
+                Does::Parallel(branches) => {
+                    branches.iter().find_map(|branch| branch.flat.unrunnable())
+                }
                 _ => None,
             }
         })
@@ -131,7 +133,11 @@ impl Flat {
                 Does::Work(Work::Data(_)) => wrong.push(format!(
                     "{name} is data, which machine run does not do: a program that uses the library does"
                 )),
-                Does::Parallel(branches) => wrong.extend(branches.iter().flat_map(Flat::shell_check)),
+                Does::Parallel(branches) => wrong.extend(
+                    branches
+                        .iter()
+                        .flat_map(|branch| branch.flat.shell_check()),
+                ),
                 _ => {}
             }
         }
