@@ -677,7 +677,7 @@ fn nested(piece: &str, mut depth: usize) -> usize {
 fn spaced(before: &Token, after: &Token) -> bool {
     match (before, after) {
         (Token::Use, Token::Dot) => true,
-        (Token::Open | Token::OpenList | Token::Dot | Token::Caret, _) => false,
+        (Token::Open | Token::OpenList | Token::Dot | Token::Caret | Token::Bang, _) => false,
         (_, Token::Comma | Token::Colon | Token::Close | Token::CloseList | Token::Dot) => false,
         (
             Token::Name(_) | Token::Value(_) | Token::Type(_) | Token::Kind(_) | Token::AnyKind,

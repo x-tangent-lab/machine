@@ -17,7 +17,7 @@ use humantime_serde::re::humantime;
 use serde_json::Value;
 
 use crate::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Literal,
+    Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
     MachineDefinition, Module, ModulePath, Parameter, Pattern, PatternField, Place, Rename,
     StateDefinition, States, Step, Target, Term, TypeBody, TypeDefinition, TypeExpression,
     TypeField, Use,
@@ -303,6 +303,7 @@ pub(crate) enum Token {
     OpenList,
     CloseList,
     Question,
+    Bang,
     Use,
     As,
     TypeWord,
@@ -335,6 +336,7 @@ impl fmt::Display for Token {
             Token::OpenList => "[".into(),
             Token::CloseList => "]".into(),
             Token::Question => "?".into(),
+            Token::Bang => "!".into(),
             Token::Use => "use".into(),
             Token::As => "as".into(),
             Token::TypeWord => "type".into(),
@@ -504,6 +506,10 @@ pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
             '?' => {
                 at += 1;
                 Token::Question
+            }
+            '!' => {
+                at += 1;
+                Token::Bang
             }
             '0'..='9' => {
                 let word: String = text[at..]
@@ -1003,7 +1009,12 @@ impl Cursor {
                     Some(Token::Duration(limit)) => {
                         let limit = *limit;
                         self.at += 1;
-                        Some(limit)
+                        Some(Limit::Duration(limit))
+                    }
+                    Some(Token::Value(name)) => {
+                        let name = name.clone();
+                        self.at += 1;
+                        Some(Limit::Value(name))
                     }
                     _ => None,
                 };
@@ -1157,6 +1168,9 @@ impl Cursor {
             }
             Some(Token::Text(text)) => Ok(Term::Text(text)),
             Some(Token::Number(number)) => Ok(Term::Number(number)),
+            Some(Token::Duration(duration)) => {
+                Ok(Term::Text(crate::print::written_duration(duration)))
+            }
             _ => {
                 self.at -= 1;
                 self.wrong(format!("{} has no meaning here", self.here()))
@@ -1414,6 +1428,7 @@ impl Cursor {
 
     fn arm(&mut self) -> Read<Arm> {
         let place = self.place();
+        let early = self.take(&Token::Bang);
         let patterns = self.alternatives()?;
         self.expect(&Token::Arrow, "`->` and where the arm leads")?;
         let target = if self.peek() == Some(&Token::Caret) {
@@ -1438,6 +1453,7 @@ impl Cursor {
         };
         self.end()?;
         Ok(Arm {
+            early,
             patterns,
             target,
             place,
@@ -1471,6 +1487,12 @@ impl Cursor {
                     }
                 }
             }
+        }
+        if matches!(
+            self.tokens.get(at),
+            Some((Token::Duration(_) | Token::Value(_), _))
+        ) {
+            at += 1;
         }
         matches!(self.tokens.get(at), Some((Token::Colon, _)))
     }
@@ -1700,7 +1722,7 @@ impl Reading<'_> {
             let cursor = Cursor::new(line)?;
             if matches!(
                 cursor.peek(),
-                Some(Token::Kind(_) | Token::AnyKind | Token::Star | Token::OpenList)
+                Some(Token::Kind(_) | Token::AnyKind | Token::Star | Token::OpenList | Token::Bang)
             ) {
                 return cursor.wrong(
                     "an arm at the indent of the states, after them: shared arms come before the first state",
@@ -1755,6 +1777,19 @@ impl Reading<'_> {
         } else {
             None
         };
+        let limit = match cursor.peek() {
+            Some(Token::Duration(duration)) => {
+                let duration = *duration;
+                cursor.at += 1;
+                Some(Limit::Duration(duration))
+            }
+            Some(Token::Value(name)) => {
+                let name = name.clone();
+                cursor.at += 1;
+                Some(Limit::Value(name))
+            }
+            _ => None,
+        };
         cursor.expect(&Token::Colon, "`:`")?;
         let step = cursor.step()?;
         self.at += 1;
@@ -1768,6 +1803,7 @@ impl Reading<'_> {
             name,
             parameters,
             cap,
+            limit,
             step,
             arms,
             place,

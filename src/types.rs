@@ -250,6 +250,18 @@ impl Space {
         )
     }
 
+    /// What remains reachable for subsequent early (`!`) arms after an earlier
+    /// early arm matched on partial branch tuples (where non-matching branches
+    /// may still be unfinished).
+    pub(crate) fn minus_early_typed(&self, pattern: &TypedPat) -> Space {
+        Space::of(
+            self.0
+                .iter()
+                .flat_map(|shape| minus_early_shape(shape, pattern.pat, pattern.types))
+                .collect(),
+        )
+    }
+
     /// Whether a typed pattern can match a value of this space.
     pub(crate) fn may_typed(&self, pattern: &TypedPat) -> bool {
         self.0
@@ -264,6 +276,16 @@ impl Space {
             .iter()
             .filter(|shape| may_shape(pattern.pat, shape, pattern.types));
         Space::of(meeting.cloned().collect())
+    }
+
+    /// Whether every shape of this space is a list of outcomes (parallel
+    /// branches or a list-typed machine parameter).
+    pub(crate) fn is_list(&self) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|shape| matches!(shape, Shape::List { .. } | Shape::ListOf(_)))
     }
 
     /// Whether it holds an outcome that only the run gives: `@exhausted` or
@@ -618,6 +640,9 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, T
 }
 
 fn may_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) -> bool {
+    if element.is_empty() {
+        return false;
+    }
     match field {
         PatField::Pattern(pattern) => element.may_typed(&TypedPat {
             pat: pattern,
@@ -999,6 +1024,66 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
             vec![shape.clone()]
         }
         _ => vec![shape.clone()],
+    }
+}
+
+/// What remains of `shape` for subsequent early (`!`) arms when `pattern` was
+/// tried as an earlier early arm on partial tuples (where other branches may
+/// still be unfinished).
+fn minus_early_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Vec<Shape> {
+    if !may_shape(pattern, shape, typed) {
+        return vec![shape.clone()];
+    }
+    match (pattern, shape) {
+        (Pat::List { fields, .. }, Shape::List { elements, after }) => {
+            if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
+                let left: Option<Vec<Space>> = elements
+                    .iter()
+                    .map(|element| element_left(found, element, typed))
+                    .collect();
+                return match left {
+                    Some(left) if left.iter().all(Space::is_empty) => Vec::new(),
+                    Some(left) => vec![Shape::List {
+                        elements: left,
+                        after: after.clone(),
+                    }],
+                    None => vec![shape.clone()],
+                };
+            }
+            if let Some(aligned) = align(fields, elements.len()) {
+                let concrete: Vec<(&PatField, usize)> = fields
+                    .iter()
+                    .zip(&aligned)
+                    .filter_map(|(field, at)| at.map(|index| (field, index)))
+                    .collect();
+                if let [(field, at)] = concrete.as_slice()
+                    && let Some(rem) = element_left(field, &elements[*at], typed)
+                {
+                    let mut next = elements.clone();
+                    next[*at] = rem;
+                    return if next.iter().all(Space::is_empty) {
+                        Vec::new()
+                    } else {
+                        vec![Shape::List {
+                            elements: next,
+                            after: after.clone(),
+                        }]
+                    };
+                }
+            }
+            vec![shape.clone()]
+        }
+        (Pat::List { fields, .. }, Shape::ListOf(each)) => {
+            if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
+                return match element_left(found, each, typed) {
+                    Some(left) if left.is_empty() => Vec::new(),
+                    Some(left) => vec![Shape::ListOf(Box::new(left))],
+                    None => vec![shape.clone()],
+                };
+            }
+            vec![shape.clone()]
+        }
+        _ => minus_shape(shape, pattern, typed),
     }
 }
 

@@ -118,6 +118,9 @@ impl Flat {
         let mut tooltip = name.to_owned();
         let shape = match &step.does {
             Does::Work(work) => {
+                if let Some(limit) = step.limit {
+                    label = format!("{label}\nlimit {}", humantime::format_duration(limit));
+                }
                 tooltip = format!("{tooltip}\n{}", written_work(work));
                 "shape=box"
             }

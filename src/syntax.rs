@@ -134,12 +134,13 @@ pub enum Parameter {
     },
 }
 
-/// A state: its name, its parameters, its cap, its step and its arms.
+/// A state: its name, its parameters, its cap, its time limit, its step and its arms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateDefinition {
     pub name: String,
     pub parameters: Vec<Parameter>,
     pub cap: Option<Cap>,
+    pub limit: Option<Limit>,
     pub step: Step,
     pub arms: Vec<Arm>,
     pub place: Place,
@@ -153,6 +154,14 @@ pub enum Cap {
     Value(String),
 }
 
+/// How long a work step or wait may run at most: a duration literal, or a
+/// parameter of the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Limit {
+    Duration(Duration),
+    Value(String),
+}
+
 /// What a state does, or a machine of one step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -163,10 +172,7 @@ pub enum Step {
     /// A JSON object, for the program that runs the machine.
     Data(Value),
     /// `? "…" 1d`: a wait for an answer from outside.
-    Wait {
-        about: Value,
-        limit: Option<Duration>,
-    },
+    Wait { about: Value, limit: Option<Limit> },
     /// A call, a list of machines, or `()`.
     Run(Term),
 }
@@ -297,9 +303,11 @@ pub struct Rename {
     pub to: Ending,
 }
 
-/// An arm: the patterns it takes, and where it leads.
+/// An arm: whether it short-circuits a parallel state (`!`), the patterns it
+/// takes, and where it leads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arm {
+    pub early: bool,
     pub patterns: Vec<Pattern>,
     pub target: Target,
     pub place: Place,

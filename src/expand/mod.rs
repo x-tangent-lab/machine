@@ -13,12 +13,15 @@ mod plan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use std::time::Duration;
+
+use humantime_serde::re::humantime;
 use serde_json::Value;
 
 use crate::explore::samples;
 use crate::load::{Name, Program, Refusals};
 use crate::syntax::{
-    Argument, Body, Definition, Head, Literal, MachineDefinition, Parameter, Place, Rename,
+    Argument, Body, Definition, Head, Limit, Literal, MachineDefinition, Parameter, Place, Rename,
     Step as Written, Term, TypeBody, TypeDefinition, TypeExpression, TypeField,
 };
 use crate::types::{FieldTy, Fields, RecordTy, Shape, Space, Ty, ty_fits};
@@ -215,6 +218,7 @@ impl Then {
         let mut arms = Vec::new();
         if let Then::Next { ok, .. } = self {
             arms.push(Rule {
+                early: false,
                 patterns: vec![Pat::Outcome {
                     head: Head::Ok,
                     fields: None,
@@ -225,6 +229,7 @@ impl Then {
             });
         }
         arms.push(Rule {
+            early: false,
             patterns: vec![Pat::Anything { bind: None }],
             written: "*".into(),
             to: self.to(whole(), ends),
@@ -750,9 +755,13 @@ impl<'p> Expanding<'p> {
             }
             Body::Step(written) => {
                 let then = Then::End("^".into());
-                let (does, space) = self.work(written, &scope, &machine.name, entry, machine.place);
+                let (does, space, missing_limit) =
+                    self.work(written, &scope, &machine.name, entry, machine.place);
                 let arms = then.arms(&mut ends);
                 let mut step = plain(does);
+                if let Some(name) = missing_limit {
+                    step.missing.insert(name);
+                }
                 step.arms = arms;
                 step.samples = samples(&space, &[], &step.arms);
                 self.keep(&machine.name, step, entry, machine.place);
@@ -1401,8 +1410,80 @@ impl<'p> Expanding<'p> {
 
     // Work.
 
-    /// The work of a state, or of a machine of one step, and what it ends
-    /// with.
+    /// Resolves a literal or parameter-driven time limit, returning
+    /// `(resolved_duration, optional_missing_param_name)`.
+    pub(super) fn resolve_limit(
+        &mut self,
+        limit: &Limit,
+        scope: &Scope,
+        module: usize,
+        place: Place,
+    ) -> (Option<Duration>, Option<String>) {
+        match limit {
+            Limit::Duration(duration) => {
+                if duration.is_zero() {
+                    self.refuse(module, place, "a time limit must be greater than zero");
+                    (None, None)
+                } else {
+                    (Some(*duration), None)
+                }
+            }
+            Limit::Value(value) => match self.seen(scope, value) {
+                Some(Known {
+                    expr: Expr::Known(Val::Text(text)),
+                    ..
+                }) => match humantime::parse_duration(text.trim()) {
+                    Ok(duration) if !duration.is_zero() => (Some(duration), None),
+                    Ok(_) => {
+                        self.refuse(
+                            module,
+                            place,
+                            format!("{value}: a time limit must be greater than zero"),
+                        );
+                        (None, None)
+                    }
+                    Err(_) => {
+                        self.refuse(
+                            module,
+                            place,
+                            format!("{value}: `{text}` is not a length of time"),
+                        );
+                        (None, None)
+                    }
+                },
+                Some(Known {
+                    expr: Expr::Missing(missing_name),
+                    ty: Ty::Text | Ty::Any,
+                    ..
+                }) => (None, Some(missing_name)),
+                Some(Known {
+                    expr: Expr::Slot(_),
+                    ..
+                })
+                | None => {
+                    self.refuse(
+                        module,
+                        place,
+                        format!(
+                            "{value}: a time limit takes a parameter of its machine, known when the file loads"
+                        ),
+                    );
+                    (None, None)
+                }
+                Some(_) => {
+                    self.refuse(
+                        module,
+                        place,
+                        format!("{value}: a time limit is a length of time, as \"10m\""),
+                    );
+                    (None, None)
+                }
+            },
+        }
+    }
+
+    /// The work of a state, or of a machine of one step, what it ends with,
+    /// and any missing parameter named as its wait limit.
     fn work(
         &mut self,
         step: &'p Written,
@@ -1410,7 +1491,7 @@ impl<'p> Expanding<'p> {
         name: &str,
         module: usize,
         place: Place,
-    ) -> (Does, Space) {
+    ) -> (Does, Space, Option<String>) {
         let empty = || {
             Does::Work(Work::Arguments {
                 arguments: Vec::new(),
@@ -1428,6 +1509,7 @@ impl<'p> Expanding<'p> {
                         environment,
                     }),
                     Space::command(),
+                    None,
                 )
             }
             Written::Arguments(arguments) => {
@@ -1445,6 +1527,7 @@ impl<'p> Expanding<'p> {
                         environment,
                     }),
                     Space::command(),
+                    None,
                 )
             }
             Written::Data(data) => {
@@ -1454,24 +1537,30 @@ impl<'p> Expanding<'p> {
                 (
                     Does::Work(Work::Data(data)),
                     Space::of(vec![Shape::Anything]),
+                    None,
                 )
             }
             Written::Wait { about, limit } => {
                 let about = self
                     .data(about, scope, place)
                     .unwrap_or(Data::Other(Value::Null));
+                let (limit, missing_limit) = match limit {
+                    Some(limit) => self.resolve_limit(limit, scope, module, place),
+                    None => (None, None),
+                };
                 (
                     Does::Wait(Asking {
                         about,
-                        limit: *limit,
+                        limit,
                         answers: Vec::new(),
                     }),
                     Space::wait(),
+                    missing_limit,
                 )
             }
             Written::Run(_) => {
                 self.refuse(module, place, format!("`{name}` runs no work"));
-                (empty(), Space::default())
+                (empty(), Space::default(), None)
             }
         }
     }
@@ -1485,6 +1574,7 @@ fn plain(does: Does) -> Step {
         renames: Vec::new(),
         arms: Vec::new(),
         visits: None,
+        limit: None,
         within: Vec::new(),
         missing,
         samples: Vec::new(),

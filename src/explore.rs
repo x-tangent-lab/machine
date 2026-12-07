@@ -242,11 +242,47 @@ fn enable_ancestors(
     true
 }
 
+/// One parallel-state join explored by `explore`: either a complete tuple of
+/// all branch outcomes, or a partial tuple firing an early (`!`) arm.
+#[derive(Clone)]
+enum JoinMove {
+    Complete(Val),
+    Early(Vec<Option<Val>>),
+}
+
+fn early_join_key(
+    arm_index: usize,
+    arm: &Rule,
+    bound: &crate::Bindings,
+) -> (usize, Option<String>) {
+    let forwarded = match &arm.to {
+        To::Feed {
+            outcome: expr @ Expr::Bound(_),
+            ..
+        }
+        | To::End {
+            outcome: expr @ Expr::Bound(_),
+            ..
+        } => {
+            let slots = BTreeMap::new();
+            Some(
+                expr.eval(&crate::Scope {
+                    slots: &slots,
+                    bound,
+                })
+                .to_string(),
+            )
+        }
+        _ => None,
+    };
+    (arm_index, forwarded)
+}
+
 /// The lists of outcomes a parallel state is tried with: cheap structural
 /// combinations first (all-first, single-branch deviations, and all-same-head
 /// tuples, all respecting DAG dependencies), then arm-guided witness synthesis
-/// for any arm still uncovered.
-fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Vec<Val> {
+/// for any arm still uncovered, plus early-exit partial tuples for `!` arms.
+fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Vec<JoinMove> {
     let Some(first) = ends
         .iter()
         .map(|outcomes| outcomes.first().cloned())
@@ -313,7 +349,7 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
         if let Some((arm_index, arm, renamed)) = flat.matched_arm(state, &list) {
             covered_arms.insert(arm_index);
             if taken.insert(join_key(arm_index, arm, &renamed)) {
-                joins.push(list);
+                joins.push(JoinMove::Complete(list));
             }
         }
     }
@@ -333,7 +369,50 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
             if let Some((matched, rule, renamed)) = flat.matched_arm(state, &list) {
                 covered_arms.insert(matched);
                 if taken.insert(join_key(matched, rule, &renamed)) {
-                    joins.push(list);
+                    joins.push(JoinMove::Complete(list));
+                }
+            }
+        }
+    }
+
+    // For early (`!`) arms, any reachable branch can finish first and fire an
+    // early arm regardless of what slower branches would have produced.
+    if step.arms.iter().any(|arm| arm.early) {
+        for (pivot, outcomes) in ends.iter().enumerate() {
+            if joins.len() >= JOINS {
+                break;
+            }
+            let mut ancestor_ok: Vec<Option<Val>> = vec![None; ends.len()];
+            let mut stack = branches[pivot].after.clone();
+            let mut visited = BTreeSet::new();
+            let mut reachable = true;
+            while let Some(dep) = stack.pop() {
+                if !visited.insert(dep) {
+                    continue;
+                }
+                let Some(ok) = ends[dep]
+                    .iter()
+                    .find(|outcome| matches!(outcome, Val::Outcome { head: Head::Ok, .. }))
+                else {
+                    reachable = false;
+                    break;
+                };
+                ancestor_ok[dep] = Some(ok.clone());
+                stack.extend(&branches[dep].after);
+            }
+            if !reachable {
+                continue;
+            }
+            for outcome in outcomes {
+                if joins.len() >= JOINS {
+                    break;
+                }
+                let mut partial = ancestor_ok.clone();
+                partial[pivot] = Some(outcome.clone());
+                if let Some((matched, rule, bound)) = flat.early_match_partial(state, &partial)
+                    && taken.insert(early_join_key(matched, rule, &bound))
+                {
+                    joins.push(JoinMove::Early(partial));
                 }
             }
         }
@@ -727,8 +806,9 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
 struct Exploring<'a> {
     flat: &'a Flat,
     found: Exploration,
-    /// The lists of outcomes that each parallel state is tried with.
-    joins: BTreeMap<&'a str, Vec<Val>>,
+    /// The lists of outcomes (complete or early) that each parallel state is
+    /// tried with.
+    joins: BTreeMap<&'a str, Vec<JoinMove>>,
     reached: BTreeSet<String>,
     taken: BTreeSet<(String, String)>,
     refused: BTreeSet<(String, String)>,
@@ -765,11 +845,54 @@ impl Exploring<'_> {
         }
         let state = position.state.clone();
         let step = &flat.states[&state];
-        let tries: Vec<Val> = match &step.does {
-            Does::Parallel(_) => self.joins.get(state.as_str()).cloned().unwrap_or_default(),
-            _ => step.samples.clone(),
-        };
-        for outcome in tries {
+        if matches!(step.does, Does::Parallel(_)) {
+            let tries = self.joins.get(state.as_str()).cloned().unwrap_or_default();
+            for item in tries {
+                self.moves += 1;
+                if self.moves > MOVES {
+                    self.found.cut_short = true;
+                    return;
+                }
+                let mut moves = 0;
+                let (arm_written, next) = match item {
+                    JoinMove::Complete(outcome) => {
+                        let Some(arm) = flat.arm_taken(&state, &outcome) else {
+                            self.refused.insert((state.clone(), outcome.to_string()));
+                            continue;
+                        };
+                        let mut pos = position.clone();
+                        pos.branches.clear();
+                        let next = flat.feed(pos, &state, outcome, &mut moves);
+                        (arm, next)
+                    }
+                    JoinMove::Early(partial) => {
+                        let Some((_, rule, bound)) = flat.early_match_partial(&state, &partial)
+                        else {
+                            continue;
+                        };
+                        let arm = rule.written.clone();
+                        let to = rule.to.clone();
+                        let mut pos = position.clone();
+                        pos.branches.clear();
+                        let next = flat.follow(pos, &to, &bound, &mut moves);
+                        (arm, next)
+                    }
+                };
+                self.taken.insert((state.clone(), arm_written.clone()));
+                match next {
+                    Ok(next) => {
+                        path.push(format!("{state}:{arm_written}"));
+                        self.walk(next, path);
+                        path.pop();
+                    }
+                    Err(refused) => {
+                        self.refused.insert((refused.state, refused.outcome));
+                    }
+                }
+            }
+            return;
+        }
+        for outcome in step.samples.clone() {
             self.moves += 1;
             if self.moves > MOVES {
                 self.found.cut_short = true;
@@ -781,15 +904,7 @@ impl Exploring<'_> {
             };
             self.taken.insert((state.clone(), arm.clone()));
             let mut moves = 0;
-            let next = match &step.does {
-                Does::Parallel(_) => {
-                    let mut position = position.clone();
-                    position.branches.clear();
-                    flat.feed(position, &state, outcome.clone(), &mut moves)
-                }
-                _ => flat.feed(position.clone(), &state, outcome.clone(), &mut moves),
-            };
-            match next {
+            match flat.feed(position.clone(), &state, outcome.clone(), &mut moves) {
                 Ok(next) => {
                     path.push(format!("{state}:{arm}"));
                     self.walk(next, path);

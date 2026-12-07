@@ -518,7 +518,7 @@ fn go(
                         machine::answer_with(command, state, doing, left(), Some(&ctx.cancel))
                     })
                 })
-                .or_else(|| (!saving).then(|| answers.wait(state, left())));
+                .or_else(|| (!saving).then(|| answers.wait(state, left(), &ctx.cancel)));
             if !ctx.cancel.is_cancelled()
                 && let Some(outcome) = &outcome
             {
@@ -667,10 +667,11 @@ impl Answers {
     }
 
     /// Waits for the answer to a state, for as long as the limit says:
-    /// `@timeout` once the limit has passed, or the input has ended.
-    fn wait(&self, state: &str, limit: Option<Duration>) -> Val {
+    /// `@timeout` once the limit has passed, the input has ended, or `cancel`
+    /// is triggered.
+    fn wait(&self, state: &str, limit: Option<Duration>, cancel: &Cancel) -> Val {
         let timeout = || Val::outcome(Head::Timeout, Vec::new());
-        if self.cancelled.load(Ordering::SeqCst) {
+        if self.cancelled.load(Ordering::SeqCst) || cancel.is_cancelled() {
             return timeout();
         }
         let (answer, answered) = mpsc::channel();
@@ -680,14 +681,31 @@ impl Answers {
             if let Some(answer) = early {
                 return answer;
             }
-            if self.over.load(Ordering::SeqCst) {
+            if self.over.load(Ordering::SeqCst) || cancel.is_cancelled() {
                 return timeout();
             }
             waiting.states.insert(state.to_owned(), answer);
         }
-        let mut answer = match limit {
-            Some(limit) => answered.recv_timeout(limit).ok(),
-            None => answered.recv().ok(),
+        let deadline = limit.map(|limit| std::time::Instant::now() + limit);
+        let mut answer = loop {
+            if cancel.is_cancelled() || self.cancelled.load(Ordering::SeqCst) {
+                break None;
+            }
+            let step = match deadline {
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break None;
+                    }
+                    (deadline - now).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            match answered.recv_timeout(step) {
+                Ok(value) => break Some(value),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
         };
         if answer.is_none() {
             let mut waiting = locked(&self.waiting);
