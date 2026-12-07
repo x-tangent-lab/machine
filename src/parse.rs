@@ -187,6 +187,13 @@ pub(crate) fn logical(text: &str) -> Result<Vec<Line>, Error> {
         at += 1;
         loop {
             let goes_on = if state.command {
+                let last = text.rsplit('\n').next().unwrap_or(&text);
+                if !last.ends_with('\\') && last.trim_end().ends_with('\\') {
+                    return Err(Error {
+                        line: at,
+                        message: "spaces after `\\` at the end of a command line: remove them to continue the line, or quote them".into(),
+                    });
+                }
                 text.ends_with('\\')
             } else if state.depth > 0 {
                 true
@@ -218,6 +225,13 @@ pub(crate) fn logical(text: &str) -> Result<Vec<Line>, Error> {
                 at += 1;
             }
             let Some(next) = physical.get(at) else {
+                if state.command {
+                    return Err(Error {
+                        line: at,
+                        message: "a command line that ends with `\\` has nothing on the next line"
+                            .into(),
+                    });
+                }
                 if state.depth > 0 {
                     return Err(Error {
                         line: at,
@@ -226,6 +240,13 @@ pub(crate) fn logical(text: &str) -> Result<Vec<Line>, Error> {
                 }
                 break;
             };
+            if state.command && next.trim().is_empty() {
+                return Err(Error {
+                    line: at,
+                    message: "a command line that ends with `\\` has nothing on the next line"
+                        .into(),
+                });
+            }
             text.push('\n');
             starts.push((text.len(), at + 1));
             let piece = if state.command {

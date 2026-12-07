@@ -393,4 +393,18 @@ fn what_cannot_be_read_is_said_with_its_line() {
     assert_eq!(wrong.message, "a bracket that is never closed");
     let wrong = refused("a = $ true\nuse lib\n");
     assert_eq!(wrong.message, "imports come first, before definitions");
+    // Trailing whitespace after `\` on a command line, or `\` with no next
+    // line, would corrupt the command on re-parse or format.
+    let wrong = refused("a = $ printf a\\ \nb = $ true\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("spaces after `\\`"));
+    let wrong = refused("a = $ echo hi \\\n  there\\ \n");
+    assert_eq!(wrong.line, 2);
+    assert!(wrong.message.contains("spaces after `\\`"));
+    let wrong = refused("a = $ echo hi \\\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("nothing on the next line"));
+    let wrong = refused("a = $ echo hi \\\n\nb = $ true\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("nothing on the next line"));
 }

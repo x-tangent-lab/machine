@@ -184,6 +184,24 @@ fn each_refusal_is_said_with_its_file_and_line() {
             "bot names two things: bots.bot and bots.other-bot",
         ),
         (
+            "two-modules",
+            vec![Replace(
+                "factory.machine",
+                "use lib.checks.docs as doc",
+                "use lib.checks.docs as rust",
+            )],
+            "rust names two things: rust and docs",
+        ),
+        (
+            "module-twice",
+            vec![Replace(
+                "factory.machine",
+                "use lib.checks.rust\n",
+                "use lib.checks.rust\nuse lib.checks.rust\n",
+            )],
+            "`rust` is imported twice",
+        ),
+        (
             "unused",
             vec![Replace(
                 "lib/task.machine",
@@ -1021,4 +1039,52 @@ title(TICKET) -> @ok(Text) | @fail
             &Val::outcome(Head::Ok, vec![Val::Text("Fix the build".into())])
         )
     );
+}
+
+/// A one-step machine that misses an argument is refused before running, and
+/// a command reading `$FOO_BAR` does not treat `$FOO` as missing.
+#[test]
+fn missing_values_check_one_step_machines_and_var_boundaries() {
+    let one_step = loaded("greet(NAME) = $ echo \"$NAME\"\n", "greet", &[]);
+    assert_eq!(
+        one_step
+            .run(one_step.start().unwrap(), |_| unreachable!(), |_| None)
+            .unwrap_err(),
+        machine::Stopped::Missing {
+            state: "greet".into(),
+            value: "NAME".into(),
+        }
+    );
+
+    let called = loaded(
+        "say(NAME) = [\"echo\", \"{{NAME}}\"]\ntop(NAME) -> @ok | @fail(...)\n  run: say(NAME)\n    @ok -> ^@ok\n    @fail as F -> ^F\n",
+        "top",
+        &[],
+    );
+    assert_eq!(
+        called
+            .run(called.start().unwrap(), |_| unreachable!(), |_| None)
+            .unwrap_err(),
+        machine::Stopped::Missing {
+            state: "run/say".into(),
+            value: "NAME".into(),
+        }
+    );
+
+    // `$FOO_BAR` uses `FOO_BAR`, not `FOO`; leaving `FOO` unset must not block
+    // a state that only reads `$FOO_BAR` (and uses `FOO` elsewhere).
+    let flat = loaded(
+        r#"
+top(FOO, FOO_BAR) -> @ok | @fail(...)
+  @fail as F                    -> ^F
+  first: $ echo "$FOO_BAR"
+    @ok                         -> ^@ok
+  unused-branch: $ echo "$FOO"
+    @ok                         -> ^@ok
+"#,
+        "top",
+        &[("FOO_BAR", Val::Text("ok".into()))],
+    );
+    assert!(flat.states()["first"].missing.is_empty());
+    assert!(flat.states()["unused-branch"].missing.contains("FOO"));
 }

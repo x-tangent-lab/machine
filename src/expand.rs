@@ -1171,17 +1171,9 @@ impl<'p> Expanding<'p> {
     /// Marks each value that the text of a command line reads from its
     /// environment as used.
     fn environment_used(&mut self, line: &str, scope: &Scope, place: Place) {
-        let read = |name: &str| {
-            let plain = format!("${name}");
-            let braced = format!("${{{name}}}");
-            line.match_indices(&plain).any(|(at, _)| {
-                let after = line[at + plain.len()..].chars().next();
-                !after.is_some_and(|one| one.is_ascii_alphanumeric() || one == '_')
-            }) || line.contains(&braced)
-        };
         let mut records = Vec::new();
         for (name, known) in &scope.values {
-            if !read(name) {
+            if !reads_env_var(line, name) {
                 continue;
             }
             if let Some(origin) = &known.origin {
@@ -2967,7 +2959,6 @@ impl<'p> Expanding<'p> {
         step.arms = arms;
         step.visits = visits;
         step.within = within.to_vec();
-        step.missing = missing(&step.does);
         self.keep(&name, step, module, state.place);
     }
 
@@ -3358,15 +3349,27 @@ enum Resolved<'p> {
 
 /// A step that does this, and nothing else yet.
 fn plain(does: Does) -> Step {
+    let missing = missing(&does);
     Step {
         does,
         renames: Vec::new(),
         arms: Vec::new(),
         visits: None,
         within: Vec::new(),
-        missing: BTreeSet::new(),
+        missing,
         samples: Vec::new(),
     }
+}
+
+/// Whether shell text reads a value from its environment, as `$NAME` or
+/// `${NAME}`.
+fn reads_env_var(text: &str, name: &str) -> bool {
+    let plain = format!("${name}");
+    let braced = format!("${{{name}}}");
+    text.match_indices(&plain).any(|(at, _)| {
+        let after = text[at + plain.len()..].chars().next();
+        !after.is_some_and(|one| one.is_ascii_alphanumeric() || one == '_')
+    }) || text.contains(&braced)
 }
 
 /// The names that a step's work uses and that no run is given.
@@ -3374,18 +3377,18 @@ fn missing(does: &Does) -> BTreeSet<String> {
     let mut missing = BTreeSet::new();
     match does {
         Does::Work(Work::Command { line, environment }) => {
-            let mut written = String::new();
             for piece in line {
-                match piece {
-                    Piece::Fill(expr) => expr.missing(&mut missing),
-                    Piece::Text(text) => written.push_str(text),
+                if let Piece::Fill(expr) = piece {
+                    expr.missing(&mut missing);
                 }
             }
             // A value that the line reads from its environment.
             for (name, expr) in environment {
-                if written.contains(&format!("${name}"))
-                    || written.contains(&format!("${{{name}}}"))
-                {
+                let used = line.iter().any(|piece| match piece {
+                    Piece::Text(text) => reads_env_var(text, name),
+                    Piece::Fill(_) => false,
+                });
+                if used {
                     expr.missing(&mut missing);
                 }
             }
