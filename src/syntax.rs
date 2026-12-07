@@ -241,6 +241,12 @@ pub enum Term {
         name: String,
         text: String,
     },
+    /// `first: all(a & b)`: a machine expression with an explicit label.
+    Labeled {
+        label: String,
+        term: Box<Term>,
+        place: Place,
+    },
     /// `PR`, `PR.number`: a value, or one of its fields.
     Value {
         name: String,
