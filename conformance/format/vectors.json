@@ -1,0 +1,27 @@
+[
+  {
+    "name": "align-arms-and-spacing",
+    "input": "check(MAX:Number=3)->@ok|@fail(...)\n    @fail as F -> ^F\n    run[MAX]:$ true\n        @ok -> ^@ok\n        @exhausted -> ^@fail(done)\n",
+    "expected": "check(MAX: Number = 3) -> @ok | @fail(...)\n  @fail as F                    -> ^F\n\n  run[MAX]: $ true\n    @ok                         -> ^@ok\n    @exhausted                  -> ^@fail(done)\n"
+  },
+  {
+    "name": "dag-labels-timeouts-and-early-arms",
+    "input": "use std: fail-fast\nflow(LIMIT=10m,WAIT=1h)->@ok|@fail(...)\n  work[2] LIMIT: $ echo hi\n    @ok -> ask\n    @timeout -> work\n    @exhausted -> ^@fail(done)\n    @fail as F -> ^F\n  ask: ? \"Ship?\" WAIT\n    @ok(yes)->par\n    @ok -> ^@fail(no)\n    @fail -> ^@fail(no)\n  par: a: step & b: step < a\n    ![..., @fail as F, ...]->^F\n    [...]->^@ok\n",
+    "expected": "use std: fail-fast\n\nflow(LIMIT = 10m, WAIT = 1h) -> @ok | @fail(...)\n  work[2] LIMIT: $ echo hi\n    @ok                         -> ask\n    @timeout                    -> work\n    @exhausted                  -> ^@fail(done)\n    @fail as F                  -> ^F\n  ask: ? \"Ship?\" WAIT\n    @ok(yes)                    -> par\n    @ok                         -> ^@fail(no)\n    @fail                       -> ^@fail(no)\n  par: a: step & b: step < a\n    ![..., @fail as F, ...]     -> ^F\n    [...]                       -> ^@ok\n"
+  },
+  {
+    "name": "negative-literals-and-comments",
+    "input": "# Keep comment.\noffset(\n  N:Number=-5  # negative default\n)->@ok(-1)|@fail(-2)\n  step: $ echo \"$N\"\n    @fail(-1,...)->^@fail(-2)\n    @ -> ^@ok(-1)\n",
+    "expected": "# Keep comment.\noffset(\n  N: Number = -5  # negative default\n) -> @ok(-1) | @fail(-2)\n  step: $ echo \"$N\"\n    @fail(-1, ...)              -> ^@fail(-2)\n    @                           -> ^@ok(-1)\n"
+  },
+  {
+    "name": "refuses-tab-indentation",
+    "input": "top -> @ok\n\trun: ()\n\t\t@ok -> ^@ok\n",
+    "error_line": 2
+  },
+  {
+    "name": "refuses-unclosed-bracket",
+    "input": "top = all(a & b\n",
+    "error_line": 1
+  }
+]

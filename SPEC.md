@@ -1201,6 +1201,7 @@ The command ends with one of four codes:
 - `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
 - `src/main.rs`: the `machine` command.
 - `src/std.machine`: the standard library, `all`, `any`, `fail-fast` and `race`.
+- `conformance/`: language-neutral golden conformance vectors (`format/`, `check/`, `step/`, `explore/`) against `SPEC.md` and `IR.md`, executed by `tests/conformance.rs` under both default features and `--no-default-features`.
 - `tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
 
 ## Tests
@@ -1218,6 +1219,7 @@ The command ends with one of four codes:
   - nominal record identity across modules and aliases, nested JSON readings, `|` alternative type checking, higher-order machine typing, missing values on one-step machines, and multi-branch parallel exploration.
 - The layout, in `tests/layout.rs`: the files of the example and the standard library are in their layout already, and come back to it from another indentation and from arrows out of their column; comments stay where they stand, in lines that break or join; laying out twice changes nothing; and `format_module` round-trips every file and programmatic tree while refusing invalid trees.
 - Running and the command, in `tests/run.rs`: `Running::shell` outcomes, signals, missing binaries, `prefix`, `before`/`after` hooks, numbered `logs`, and work step timeouts killing process groups; `answer` replies, empty answers, failures, and timeouts; `fail-fast`/`race` sibling cancellation and post-exit continuation; and `machine run`/`resume` with parallel waits, save/resume deadlines, consecutive stdin answers, and `race` against an unanswered wait.
+- Conformance, in `tests/conformance.rs`: executes all golden vectors under `conformance/` (`format`, `check`, `step` with `Flat` IR equality and per-step `Position` round-trips, and `explore`) using only the pure core.
 
 ## Decisions
 

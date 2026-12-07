@@ -1,0 +1,300 @@
+{
+  "name": "early-exit-race-immediate-unit",
+  "source": "use std: race\n\nslow -> @ok(slow) | @fail(slow)\n  work: {\"job\": \"slow\"}\n    @ok                         -> ^@ok(slow)\n    *                           -> ^@fail(slow)\n\ntop -> @ok(...)\n  run: race(slow & ())\n    @ok as W                    -> ^W\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 1,
+    "machine": "top",
+    "start": "run",
+    "states": {
+      "^W": {
+        "end": {}
+      },
+      "run": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/race"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "bind": "W"
+                }
+              }
+            ],
+            "written": "@ok as W",
+            "to": {
+              "end": {
+                "state": "^W",
+                "outcome": {
+                  "bound": "W"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/race": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/race/run"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "run",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/race/run": {
+        "parallel": [
+          {
+            "machine": "slow",
+            "start": "run/race/run/slow",
+            "states": {
+              "run/race/run/slow": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/race/run/slow/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/race/run/slow/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/race/run/slow/^": {
+                "end": {}
+              },
+              "run/race/run/slow/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "text": [
+                            {
+                              "text": "slow"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/race/run/slow",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": [
+                              "slow"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/race/run/slow",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "slow"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/race/run",
+                    "machine": "slow"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "1",
+            "start": "run/race/run/1",
+            "states": {
+              "run/race/run/1": {
+                "call": {
+                  "start": {
+                    "end": {
+                      "state": "run/race/run/1/^",
+                      "outcome": {
+                        "known": {
+                          "kind": "@ok",
+                          "values": []
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "run/race/run/1/^": {
+                "end": {}
+              }
+            }
+          }
+        ],
+        "arms": [
+          {
+            "early": true,
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok",
+                          "bind": "W"
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "![..., @ok as W, ...]",
+            "to": {
+              "feed": {
+                "state": "run/race",
+                "outcome": {
+                  "bound": "W"
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest"
+                  ],
+                  "bind": "FAILS"
+                }
+              }
+            ],
+            "written": "[...] as FAILS",
+            "to": {
+              "feed": {
+                "state": "run/race",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "FAILS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "run",
+            "machine": "race"
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "unit-branch-ends-immediately-on-start",
+      "initial_end": {
+        "state": "^W",
+        "outcome": {
+          "kind": "@ok",
+          "values": []
+        }
+      },
+      "steps": []
+    }
+  ]
+}

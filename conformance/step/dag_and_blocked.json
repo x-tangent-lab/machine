@@ -1,0 +1,822 @@
+{
+  "name": "dag-and-blocked",
+  "source": "use std: all\n\njob(NAME) -> @ok | @fail(Text)\n  work: {\"job\": \"{{NAME}}\"}\n    @ok                         -> ^@ok\n    *                           -> ^@fail(NAME)\n\ntop -> @ok | @fail(Text)\n  run: all(a: job(a) & b: job(b) & c: job(c) < a & d: job(d) < (a, b))\n    @ok                         -> ^@ok\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 1,
+    "machine": "top",
+    "start": "run",
+    "states": {
+      "^@fail(WHO)": {
+        "end": {}
+      },
+      "^@ok": {
+        "end": {}
+      },
+      "run": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/all"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "end": {
+                "state": "^@ok",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": []
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHO"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHO)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHO)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHO"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/all": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "run/all/run"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "run",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "run/all/run": {
+        "parallel": [
+          {
+            "machine": "a",
+            "start": "run/all/run/a",
+            "states": {
+              "run/all/run/a": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/all/run/a/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/all/run/a/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/all/run/a/^": {
+                "end": {}
+              },
+              "run/all/run/a/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "a"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/a",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/a",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "a"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/all/run",
+                    "machine": "a"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "b",
+            "start": "run/all/run/b",
+            "states": {
+              "run/all/run/b": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/all/run/b/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/all/run/b/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/all/run/b/^": {
+                "end": {}
+              },
+              "run/all/run/b/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "b"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/b",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/b",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "b"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/all/run",
+                    "machine": "b"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "c",
+            "start": "run/all/run/c",
+            "states": {
+              "run/all/run/c": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/all/run/c/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/all/run/c/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/all/run/c/^": {
+                "end": {}
+              },
+              "run/all/run/c/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "c"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/c",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/c",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "c"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/all/run",
+                    "machine": "c"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            },
+            "after": [
+              0
+            ]
+          },
+          {
+            "machine": "d",
+            "start": "run/all/run/d",
+            "states": {
+              "run/all/run/d": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/all/run/d/work"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/all/run/d/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/all/run/d/^": {
+                "end": {}
+              },
+              "run/all/run/d/work": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "job",
+                        {
+                          "value": {
+                            "known": "d"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/d",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/all/run/d",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "d"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run/all/run",
+                    "machine": "d"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            },
+            "after": [
+              0,
+              1
+            ]
+          }
+        ],
+        "arms": [
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@fail",
+                          "bind": "F"
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "[..., @fail as F, ...]",
+            "to": {
+              "feed": {
+                "state": "run/all",
+                "outcome": {
+                  "bound": "F"
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest"
+                  ],
+                  "bind": "OKS"
+                }
+              }
+            ],
+            "written": "[...] as OKS",
+            "to": {
+              "feed": {
+                "state": "run/all",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "OKS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "run",
+            "machine": "all"
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "diamond-unlocks-in-dependency-order",
+      "initial_pending": [
+        {
+          "state": "run/all/run/a/work",
+          "doing": {
+            "data": {
+              "job": "a"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/all/run/b/work",
+          "doing": {
+            "data": {
+              "job": "b"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/all/run/a/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/all/run/b/work",
+              "doing": {
+                "data": {
+                  "job": "b"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "run/all/run/c/work",
+              "doing": {
+                "data": {
+                  "job": "c"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/all/run/b/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/all/run/c/work",
+              "doing": {
+                "data": {
+                  "job": "c"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "run/all/run/d/work",
+              "doing": {
+                "data": {
+                  "job": "d"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/all/run/c/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/all/run/d/work",
+              "doing": {
+                "data": {
+                  "job": "d"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/all/run/d/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@ok",
+            "outcome": {
+              "kind": "@ok",
+              "values": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "upstream-failure-blocks-dependents-and-returns-root-failure",
+      "initial_pending": [
+        {
+          "state": "run/all/run/a/work",
+          "doing": {
+            "data": {
+              "job": "a"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/all/run/b/work",
+          "doing": {
+            "data": {
+              "job": "b"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/all/run/a/work",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/all/run/b/work",
+              "doing": {
+                "data": {
+                  "job": "b"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/all/run/b/work",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(WHO)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "a"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
