@@ -1069,20 +1069,20 @@ publish(
 
 ## The command
 
-`machine`, then a verb, then what the verb takes. `check`, `explore`, `flatten`, `graph` and `run` take a chain of TOML files and operations, which the `clic` crate reads. `fmt` and `resume` take files.
+`machine`, then a subcommand (`check`, `explore`, `flatten`, `graph`, `run`, `resume`, `fmt`), then its options and arguments, read by `clic` (`v1.1.0`). `check`, `explore`, `flatten`, `graph` and `run` accept TOML or JSON config files via `-c` / `--config` (repeatable, merged in order), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` to clear inherited keys. `fmt` and `resume` take positional file paths. Built-in flags include `--help`, `--version`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`. Automatic `MACHINE_*` CLI environment binding is disabled (`no_env`) so hook variables (`MACHINE_STATE`, `MACHINE_WORK`, …) and `MACHINE_PATH` never collide with CLI options.
 
 ```text
-machine check flow.toml
-machine explore flow.toml
-machine flatten flow.toml
-machine graph flow.toml
-machine run flow.toml arg.TICKET=LAN-42
-machine run flow.toml save=run.json
+machine check -c flow.toml
+machine explore -c flow.toml
+machine flatten -c flow.toml
+machine graph -c flow.toml
+machine run -c flow.toml --arg.TICKET=LAN-42
+machine run -c flow.toml save=run.json
 machine resume run.json
 machine fmt flow.machine lib/
 ```
 
-The keys of the chain:
+The configuration keys:
 
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
@@ -1092,32 +1092,31 @@ The keys of the chain:
 | `arg.<NAME>` | number, text, list, or table | the parameter takes its default, or misses its value | an argument of the machine that starts, by name |
 | `answer` | text | waits take their answers on the input | a command line that answers each wait |
 | `save` | a path | the run waits for its answers | a file where a run keeps itself |
-| `show` | `true` or `false` | `true` | whether what commands write goes to the standard error as it comes |
+| `show` | `true` or `false` | `true` | whether what commands write goes to the standard error as it comes (`--no-show` sets `false`) |
 | `logs` | a path | nothing is kept in files | a folder where each run of each state's command keeps what it writes |
 | `prefix` | a list of texts | commands run as they are | an argument list put before every command of a state |
 | `before` | text | nothing runs before | a command line run before the work or the wait of each state |
 | `after` | text | nothing runs after | a command line run once that work or wait has ended |
 | `dir` | a path | the working folder | working directory for commands and before/after hooks |
 | `env.<NAME>` | text | no extra environment | base environment variables applied before state values |
-| `concurrency` | a positive integer | unbounded | maximum number of concurrent work tasks (`Wait` tasks are never bounded) |
+| `concurrency` | a positive integer (`>= 1`) | unbounded | maximum number of concurrent work tasks (`Wait` tasks are never bounded) |
 
 - A key that is none of these is an error.
-- A path with no root starts at the folder of the file that names it, or at the working folder when an operation names it.
+- A path with no root starts at the folder of the config file that names it, or at the working folder when passed on the command line.
 - The variable `MACHINE_PATH` of the environment gives more roots, separated by `:`, after those of `library`.
 - An `arg` that is a whole number is given as a number, text as text, a list as a list (recursively), and a table as JSON text that typed record parameters read and validate field-by-field into records.
-- An operation replaces what a file says, as `arg.VERSION=1.3`, and `-arg.VERSION` takes it away.
-- The five verbs that take a chain read the same keys. `check`, `explore`, `flatten` and `graph` use `entry`, `start`, `library` and `arg` only.
+- CLI overrides (`--arg.VERSION=1.3` or `arg.VERSION=1.3`) replace what a config file says, and `--unset arg.VERSION` removes an inherited key.
+- The five machine subcommands share the same config keys so one config file works across all five. `check`, `explore`, `flatten` and `graph` use `entry`, `start`, `library` and `arg` only.
 - These five load the files of the machine and flatten it first. What is wrong is said on the standard error, one thing on each line, after `machine: `, and the command ends with 1.
-- An entry or a module that cannot be read is something wrong with the machine, and ends with 1. A file of the chain that cannot be read ends with 125.
 
-The command ends with one of four codes:
+The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 | Code | When |
 | --- | --- |
-| 0 | Nothing is wrong, the machine that ran ended with a success, or `fmt` changed nothing. |
-| 1 | Something is wrong with the machine, the run was refused or stopped, the machine that ran ended with anything but a success, or `fmt` changed a file. |
+| 0 | Nothing is wrong, the machine that ran ended with a success, `--help`/`--version`/meta-actions succeeded, or `fmt` changed nothing. |
+| 1 | Something is wrong with the machine, config syntax/I/O/validation failed, the run was refused or stopped, the machine that ran ended with anything but a success, a `save`/`resume` file error occurred, or `fmt` changed a file or could not read/lay out a file. |
+| 2 | CLI usage error: missing or unknown subcommand, unknown flag, missing required `entry`, or missing positional file arguments for `resume`/`fmt`. |
 | 75 | The run saved itself, to go on later. |
-| 125 | The command cannot read what it is given: no verb or another verb, a chain that cannot be read, no `entry`, a key that it does not have, a value of another type, a `save` file that is there already, a `resume` without its one file or with a file that cannot be read, or a `fmt` without files, with a folder that holds no machine file, or with a file that cannot be read or laid out. |
 
 ### `check`
 
@@ -1163,7 +1162,7 @@ The command ends with one of four codes:
 - It prints the name of each file that it changed.
 - Each file is laid out before any is written.
 - It does not load the program: a file that parses is laid out even when it would not load.
-- A file that cannot be read or laid out is left as it is, and a folder that holds no machine file is wrong. Each is said on the standard error, the other files are written, and the command ends with 125.
+- A file that cannot be read or laid out is left as it is, and a folder that holds no machine file is wrong. Each is said on the standard error, the other files are written, and the command ends with 1.
 - Otherwise it ends with 1 when it changed a file, so that a check can tell a file out of its layout, and with 0 when it changed none.
 
 ## Requirements and limits
@@ -1260,7 +1259,7 @@ The command ends with one of four codes:
 - An arm runs no work: a command between two states is a state of its own (28 November 2026).
 - Data is data: what it is for is not a question for the language (28 November 2026).
 - The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions (sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts with variable duration limits, and `!` early-exit arms with `std: fail-fast` and `std: race`) and Phase 3 standardization (pure `wasm32`-ready core behind `run`/`command` features, strict `SCHEMA_VERSION = 1` JSON IR specified in `IR.md`, golden conformance suite in `conformance/`, and MIT licensing).
-- The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)".
+- The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)". On 7 December 2026 the owner upgraded the CLI to `clic v1.1.0` with `overrides = "both"` (POSIX `--flag` and bare `key=value`, TOML and JSON config files via `-c`/`--config`, `--unset`), `no_env` (avoiding collisions with `MACHINE_PATH` and hook env vars), and standard `clic::exit` codes (`0`/`1`/`2`, plus `75` for saved runs).
 - The library keeps a model that a program can build in code (28 November 2026).
 - The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).
 - How commands run, `show`, `logs`, `prefix`, `before` and `after`, is the owner's request. The owner said "ok" to their form, with a prefix that is an argument list and two commands that watch and change nothing (28 November 2026).

@@ -71,17 +71,17 @@ The kinds sit in one hierarchy: `*` takes anything, `@` any success or failure, 
 ## The command
 
 ```text
-machine check flow.toml
-machine explore flow.toml
-machine flatten flow.toml
-machine graph flow.toml
-machine run flow.toml arg.TICKET=LAN-42
-machine run flow.toml save=run.json
+machine check -c flow.toml
+machine explore -c flow.toml
+machine flatten -c flow.toml
+machine graph -c flow.toml
+machine run -c flow.toml --arg.TICKET=LAN-42
+machine run -c flow.toml save=run.json
 machine resume run.json
 machine fmt flow.machine lib/
 ```
 
-All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. A chain of TOML files and operations, which the `clic` crate reads, says:
+All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. `clic` reads TOML or JSON config files (`-c` / `--config`, repeatable), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` (plus built-in `--help`, `--version`, `--print-config`, `--print-default-config`, and `--completions <bash|zsh|fish>`):
 
 - `entry`: the file of the machine to start, from the folder of the file that names it;
 - `start`: the machine of the entry to start, or the entry's only one (`check` checks every top-level machine and type in the entry file when `start` is omitted);
@@ -111,7 +111,7 @@ What each verb does:
 - `fmt` takes machine files and folders in place of a chain, writes each file in its layout, and prints the name of each one it changed. A folder gives the files whose name ends with `.machine` in it and in its folders, in the order of their names, and one that holds none is wrong. Each file is laid out before any is written, and one that cannot be read or laid out is left as it is, with what is wrong said.
 - `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `@timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
-The command ends with 0 when it found nothing wrong, or when the machine it ran ended with a success, with 1 otherwise or when `fmt` changed a file, so that a check can tell a file out of its layout, with 75 when the run saved itself to go on later, and with 125 when it cannot read what it is given.
+The command ends with 0 when nothing is wrong (or `--help`/`--version` ran, or the machine ended with a success, or `fmt` changed nothing), with 1 on machine/config/I/O/runtime errors or when `fmt` changed a file, with 2 on CLI usage errors (unknown flag, missing subcommand, missing `entry`), and with 75 when the run saved itself to go on later.
 
 ## Requirements
 
@@ -171,8 +171,8 @@ start = "change"
 It passes the checks, and exploring it tells every way it can end. The calls are copied in where they are made, as `verify/todo/look`:
 
 ```console
-$ machine check flow.toml
-$ machine explore flow.toml
+$ machine check -c flow.toml
+$ machine explore -c flow.toml
 {"end":"^@fail(given-up)","paths":1,"shortest":["write:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","^@fail(given-up)"],"longest":["write:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","^@fail(given-up)"]}
 {"end":"^@ok","paths":3,"shortest":["write:@ok","verify/empty:@ok","verify/todo/look:@fail(1, ...)","publish:@ok","^@ok"],"longest":["write:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@fail(1, ...)","publish:@ok","^@ok"]}
 {"end":"^F","paths":13,"shortest":["write:@fail as F","^F"],"longest":["write:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@ok","verify/empty:@ok","verify/todo/look:@ok(LINES, *)","fix:@fail as F","^F"]}
@@ -181,7 +181,7 @@ $ machine explore flow.toml
 Running it does the work. The check finds the line once, its output comes back as `LINES`, the fix removes the line, and the checks pass the second time:
 
 ```console
-$ machine run flow.toml
+$ machine run -c flow.toml
 {"start":"write"}
 {"state":"write","outcome":"@ok(\"\", \"\")"}
 {"start":"verify/empty"}
@@ -205,7 +205,7 @@ hello
 The same run can keep what each command writes in files, show none of it, put a prefix before every command, and tell another command what each state ended with:
 
 ```console
-$ machine run flow.toml show=false logs=logs 'prefix=["env", "LC_ALL=C"]' 'after=echo "$MACHINE_STATE $MACHINE_OUTCOME" >> outcomes.txt' | tail -n 1
+$ machine run -c flow.toml --no-show --logs logs 'prefix=["env", "LC_ALL=C"]' 'after=echo "$MACHINE_STATE $MACHINE_OUTCOME" >> outcomes.txt' | tail -n 1
 {"ended":"@ok"}
 $ cat logs/verify/todo/look/1.out
 TODO: say goodbye
@@ -383,16 +383,16 @@ arg.VERSION = "1.2"
 Both checks start before either ends, in an order that varies, sorted here. The answer, typed here too, is read once the release waits for it:
 
 ```console
-$ echo 'approve yes' | machine run release.toml | sed -n 1,2p | sort
+$ echo 'approve yes' | machine run -c release.toml | sed -n 1,2p | sort
 {"start":"checks/all/run/check/build/run"}
 {"start":"checks/all/run/check/style/run"}
-$ echo 'approve yes' | machine run release.toml | tail -n 3
+$ echo 'approve yes' | machine run -c release.toml | tail -n 3
 {"wait":"approve","about":"Release 1.2?"}
 {"state":"approve","outcome":"@ok(yes)"}
 {"ended":"@ok"}
-$ echo 'approve no' | machine run release.toml | tail -n 1
+$ echo 'approve no' | machine run -c release.toml | tail -n 1
 {"ended":"@fail(stopped)"}
-$ printf 'approve maybe\napprove yes\n' | machine run release.toml | tail -n 5
+$ printf 'approve maybe\napprove yes\n' | machine run -c release.toml | tail -n 5
 {"wait":"approve","about":"Release 1.2?"}
 {"state":"approve","outcome":"@ok(maybe)"}
 {"wait":"approve","about":"Release 1.2?"}
@@ -403,12 +403,12 @@ $ printf 'approve maybe\napprove yes\n' | machine run release.toml | tail -n 5
 An argument on the command line replaces the one of the file. A machine that misses an argument still passes its checks, and no run does it. Once the input ends, a wait ends with `@timeout`:
 
 ```console
-$ echo 'approve yes' | machine run release.toml arg.VERSION=1.3 | grep wait
+$ echo 'approve yes' | machine run -c release.toml --arg.VERSION=1.3 | grep wait
 {"wait":"approve","about":"Release 1.3?"}
-$ machine check release.toml -arg.VERSION
-$ machine run release.toml -arg.VERSION
+$ machine check -c release.toml --unset arg.VERSION
+$ machine run -c release.toml --unset arg.VERSION
 machine: the state `approve` uses `VERSION`, which the run does not give
-$ machine run release.toml | tail -n 2
+$ machine run -c release.toml | tail -n 2
 {"state":"approve","outcome":"@timeout"}
 {"ended":"@fail(stopped)"}
 ```
@@ -416,7 +416,7 @@ $ machine run release.toml | tail -n 2
 The same release can ask elsewhere, and go on later. The command that answers writes the question down, as a page would show it, with the answers its arms name, and writes no answer: the run saves itself instead of waiting, and the answer, once it comes, resumes it:
 
 ```console
-$ machine run release.toml save=run.json 'answer=echo "$MACHINE_STATE: $MACHINE_ABOUT ($MACHINE_ANSWERS)" >> asked.txt' | tail -n 1
+$ machine run -c release.toml --save run.json 'answer=echo "$MACHINE_STATE: $MACHINE_ABOUT ($MACHINE_ANSWERS)" >> asked.txt' | tail -n 1
 {"wait":"approve","about":"Release 1.2?"}
 $ cat asked.txt
 approve: Release 1.2? (yes no)
