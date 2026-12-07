@@ -1264,4 +1264,4 @@ The owner left no comment on these on 28 November 2026, so they stand unless the
 ## Open
 
 - A machine inside a machine. The owner's words were "only allowed if in same file". They were read as nesting that is written in the file, a machine inside the text of another, which is what is built. The owner was asked whether something else was meant, as a machine that is called from another file of its own, and did not answer. The pick is the reading that is built.
-- Six changes to the crate are proposed in `PROPOSAL.md`. The file is a draft, and says that nothing in the crate changes until it is approved.
+- Extensions for Phases 2 and 3 are drafted in `PROPOSAL.md`. The file is a draft, and says that nothing in the crate changes until it is approved.
