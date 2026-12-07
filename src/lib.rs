@@ -7,6 +7,7 @@ mod graph;
 mod layout;
 mod load;
 mod parse;
+mod print;
 mod run;
 pub mod syntax;
 mod types;
@@ -23,6 +24,7 @@ pub use crate::explore::{Ending, Exploration};
 pub use crate::layout::format;
 pub use crate::load::{Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
+pub use crate::print::format_module;
 pub use crate::run::{Ran, Running, Stopped, answer};
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
