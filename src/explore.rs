@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::Head;
@@ -22,7 +22,7 @@ const LONGEST: usize = 2_000;
 const JOINS: usize = 256;
 
 /// What exploring found.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Exploration {
     /// The paths to each end of the machine, by its state.
     pub ends: BTreeMap<String, Ending>,
@@ -40,7 +40,7 @@ pub struct Exploration {
 
 /// The paths to one end. A path is its moves: each state, then the arm that
 /// its outcome took, as in `look:@ok(pending, *)`, and the end last.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Ending {
     pub paths: u64,
     pub shortest: Vec<String>,
