@@ -1,0 +1,324 @@
+# machine JSON IR (`schema_version = 1`)
+
+This document specifies the versioned JSON wire formats produced and consumed by `machine`: compiled flat machines (`Flat`), execution positions (`Position`), pending tasks (`Task` / `Doing`), values (`Val`), exploration reports (`Exploration`), saved CLI runs (`Saved`), and CLI NDJSON event lines. It also specifies the deterministic stepping semantics so any runtime in any language can execute a verified `Flat` JSON document.
+
+## Versioning
+
+- Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 1` (exposed as `machine::SCHEMA_VERSION`).
+- Deserialization strictly requires `"schema_version": 1`. Missing or unsupported versions are rejected with an error.
+- Nested sub-machines (`Branch` inside `parallel`) and nested branch positions (`active` inside `branches`) inherit the enclosing document's version and omit `schema_version`.
+- Durations (`limit`) are serialized as human-readable duration strings via `humantime` (e.g. `"500ms"`, `"10m"`, `"1h30m"`). Timestamps (`since`, `until`) are RFC 3339 strings.
+- Unless noted otherwise, enums use Serde's default externally tagged representation with `kebab-case` variant names, and empty collections or `None` fields are omitted on serialization and default to empty/`None` on deserialization.
+
+---
+
+## Values (`Val`)
+
+Every runtime value serializes as JSON:
+
+| Variant | JSON form | Example |
+| --- | --- | --- |
+| `Text` | JSON string | `"hello"` |
+| `Number` | signed 64-bit JSON integer | `-3`, `42` |
+| `List` | JSON array of `Val` | `["ci", "release"]` |
+| `Record` | `{"record": "<Type>", "fields": { "<name>": <Val>, … }}` | `{"record":"Pr","fields":{"number":42,"url":"https://..."}}` |
+| `Outcome` | `{"kind": "<Head>", "values": [ <Val>, … ]}` | `{"kind":"@fail","values":[1,"",""]}` |
+
+`<Head>` is a JSON string: one of the five standard kinds (`"@ok"`, `"@fail"`, `"@exhausted"`, `"@timeout"`, `"@blocked"`) or a non-empty machine-defined name not starting with `"@"` (e.g. `"handed-over"`).
+
+In `Work::Data` and `Wait.about` native JSON slots (`Data::Value`), records render as plain JSON objects of their fields (`{"number": 42, "url": "..."}`) rather than `{"record": …, "fields": …}` wrappers, matching `Reading::Record`.
+
+---
+
+## Flat Machine (`Flat`)
+
+```json
+{
+  "schema_version": 1,
+  "machine": "flow",
+  "item": "optional-item",
+  "start": "write",
+  "states": {
+    "<state-name>": { /* Step */ }
+  }
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `schema_version` | integer | Required on root `Flat`; must equal `1`. |
+| `machine` | string | Source machine or branch label name. |
+| `item` | string | Optional; present on item-expanded branch machines. |
+| `start` | string | Entry state key in `states`. |
+| `states` | object | Map from state name to `Step`. |
+
+### `Step`
+
+Each `Step` flattens its `Does` variant directly into the object alongside optional metadata:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| *(flattened `Does`)* | object entry | Exactly one of `work`, `wait`, `parallel`, `call`, `end`, `open`. |
+| `renames` | array of `Rule` | Optional; applied before `arms`. |
+| `arms` | array of `Rule` | Optional; tried in order. |
+| `visits` | u32 | Optional; maximum entries per call before `@exhausted`. |
+| `limit` | duration string | Optional; maximum duration for one run of `work` before `@timeout`. |
+| `within` | array of `Call` | Optional; enclosing calls, outermost first. |
+| `missing` | array of string | Optional; runtime values required by this state that were not provided at flatten time. |
+| `samples` | array of `Val` | Optional; representative outcomes used by `explore`. |
+
+### `Does`
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `"work"` | `Work` | Command line, argument list, or caller-interpreted JSON data. |
+| `"wait"` | `Asking` | External wait with `about: Data`, optional `limit` duration string, and optional `answers: [string]`. |
+| `"parallel"` | array of `Branch` | Sub-machines running side by side with optional static DAG edges (`after: [usize]`). |
+| `"call"` | `{"start": To}` | Enters a copied-in call, resetting visit counts for states under `<state>/`. |
+| `"end"` | `{}` | Terminal state of the machine. |
+| `"open"` | `{}` | Unbound machine parameter; checkable and explorable, never runnable. |
+
+### `Branch`
+
+Each element of `"parallel"` holds the body of a `Flat` (without `schema_version`) plus optional dependency indices:
+
+```json
+{
+  "machine": "api-tests",
+  "start": "run/api-tests",
+  "states": { ... },
+  "after": [0]
+}
+```
+
+Indices in `after` always satisfy `dep < branch_index` (topological source order).
+
+### `Work`
+
+| Variant | JSON form |
+| --- | --- |
+| `Command` | `{"command": {"line": [Piece, …], "environment": [[name, Expr], …]}}` |
+| `Arguments` | `{"arguments": {"arguments": [[Piece, …], …], "environment": [[name, Expr], …]}}` |
+| `Data` | `{"data": Data}` |
+
+Empty `environment` arrays are omitted.
+
+### `Call`
+
+`{"state": "<call-state>", "machine": "<callee-name>", "item": "<optional-item>"}`
+
+### `Rule` and `To`
+
+```json
+{
+  "early": true,
+  "patterns": [ /* Pat */ ],
+  "written": "![..., @fail as F, ...]",
+  "to": { /* To */ }
+}
+```
+
+`early` is omitted when `false`.
+
+| `To` variant | JSON form |
+| --- | --- |
+| `Enter` | `{"enter": {"state": "<name>", "binds": [[slot_key, Expr], …]}}` (`binds` omitted when empty) |
+| `Feed` | `{"feed": {"state": "<name>", "outcome": Expr}}` |
+| `End` | `{"end": {"state": "<name>", "outcome": Expr}}` |
+| `Rename` | `{"rename": Expr}` |
+
+### `Pat`, `PatField`, and `Reading`
+
+| `Pat` variant | JSON form |
+| --- | --- |
+| `Outcome` | `{"outcome": {"head": "<Head>", "fields": [PatField, …], "bind": "<NAME>"}}` (`fields`, `bind` optional) |
+| `Kind` | `{"kind": {"bind": "<NAME>"}}` (`bind` optional) |
+| `Anything` | `{"anything": {"bind": "<NAME>"}}` (`bind` optional) |
+| `List` | `{"list": {"fields": [PatField, …], "bind": "<NAME>"}}` (`bind` optional) |
+
+| `PatField` variant | JSON form |
+| --- | --- |
+| `Literal` | `{"literal": Val}` |
+| `Bind` | `{"bind": {"name": "<NAME>", "reading": Reading}}` (`reading` optional) |
+| `Any` | `"any"` |
+| `Rest` | `"rest"` |
+| `Pattern` | `{"pattern": Pat}` |
+
+| `Reading` variant | JSON form |
+| --- | --- |
+| `Text` / `Number` / `Any` | `"text"` / `"number"` / `"any"` |
+| `List` | `{"list": Reading}` |
+| `Record` | `{"record": {"ty": "<Type>", "fields": [[name, Reading], …]}}` |
+
+### `Expr`, `Piece`, and `Data`
+
+| `Expr` variant | JSON form |
+| --- | --- |
+| `Known` | `{"known": Val}` |
+| `Slot` | `{"slot": "<state:NAME>"}` |
+| `Bound` | `{"bound": "<NAME>"}` (special `"_"` refers to the whole matched outcome) |
+| `Missing` | `{"missing": "<NAME>"}` |
+| `Field` | `{"field": [Expr, "<field>"]}` |
+| `Text` | `{"text": [Piece, …]}` |
+| `Record` | `{"record": {"ty": "<Type>", "fields": [[name, Expr], …]}}` |
+| `Outcome` | `{"outcome": {"head": "<Head>", "values": [Expr, …]}}` |
+
+| `Piece` variant | JSON form |
+| --- | --- |
+| `Text` | `{"text": "<literal>"}` |
+| `Fill` | `{"fill": Expr}` |
+
+| `Data` variant | JSON form |
+| --- | --- |
+| `Text` | `{"text": [Piece, …]}` |
+| `Value` | `{"value": Expr}` |
+| `Other` | `{"other": <JSON value>}` |
+| `List` | `{"list": [Data, …]}` |
+| `Object` | `{"object": [[key, Data], …]}` |
+
+---
+
+## Position (`Position`)
+
+```json
+{
+  "schema_version": 1,
+  "state": "run",
+  "visits": { "run": 1 },
+  "branches": [
+    { "active": { "state": "run/a", "visits": { "run/a": 1 } } },
+    "pending",
+    "blocked"
+  ],
+  "slots": { "fix:LINES": "TODO: fix me" },
+  "ended": { "kind": "@ok", "values": [] }
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `schema_version` | integer | Required on root `Position`; must equal `1`. Omitted inside `branches[*].active`. |
+| `state` | string | Current state name in the enclosing `Flat`. |
+| `visits` | object | Optional; map from state name to visit count (`u32`). |
+| `branches` | array of `BranchState` | Optional; `"pending"`, `"blocked"`, or `{"active": <PositionBody>}`. |
+| `slots` | object | Optional; map from `<state:NAME>` to `Val`. |
+| `ended` | `Val` | Optional; present once this machine has ended. |
+
+---
+
+## Pending Tasks (`Task` and `Doing`)
+
+Each task returned by `Flat::at(&position)` serializes as:
+
+```json
+{
+  "state": "verify/todo/look",
+  "doing": { "command": { "line": "grep TODO note.txt" } },
+  "entry": 1,
+  "limit": "30s"
+}
+```
+
+| `Doing` variant | JSON form |
+| --- | --- |
+| `Command` | `{"command": {"line": "<shell>", "environment": [[k, v], …]}}` |
+| `Arguments` | `{"arguments": {"arguments": ["prog", …], "environment": [[k, v], …]}}` |
+| `Data` | `{"data": <JSON value>}` |
+| `Wait` | `{"wait": {"about": <JSON value>, "limit": "<dur>", "answers": ["yes", …]}}` |
+
+Empty `environment`, empty `answers`, and `None` `limit` are omitted.
+
+---
+
+## Exploration (`Exploration` and `Ending`)
+
+```json
+{
+  "ends": {
+    "^@ok": { "paths": 1, "shortest": ["run:@ok", "^@ok"], "longest": ["run:@ok", "^@ok"] }
+  },
+  "unreached": [],
+  "untaken": [],
+  "refused": [],
+  "cut_short": false
+}
+```
+
+`untaken` and `refused` hold `[state, arm_or_outcome]` string pairs.
+
+---
+
+## CLI Wire Formats
+
+### NDJSON Event Lines (`machine run` / `machine resume`)
+
+Printed one JSON object per line on stdout:
+
+| Event | JSON line |
+| --- | --- |
+| Work started | `{"start": "<state>"}` |
+| Wait started | `{"wait": "<state>", "about": <JSON value>}` |
+| State finished | `{"state": "<state>", "outcome": "<printed Val>"}` |
+| Run finished | `{"ended": "<printed Val>"}` |
+
+### `machine explore` NDJSON Lines
+
+One line per end: `{"end": "<state>", "paths": <u64>, "shortest": […], "longest": […]}`; followed by non-empty diagnostic lines `{"unreached": […]}`, `{"untaken": ["<state>:<arm>", …]}`, `{"refused": ["<state>:<outcome>", …]}`, and `"cut-short"` if truncated.
+
+### Saved Run File (`Saved`, `save=<path>`)
+
+```json
+{
+  "schema_version": 1,
+  "machine": { /* Flat (with schema_version: 1) */ },
+  "answer": null,
+  "running": {
+    "show": true,
+    "logs": null,
+    "prefix": [],
+    "before": null,
+    "after": null,
+    "dir": null,
+    "env": {}
+  },
+  "concurrency": 4,
+  "run": {
+    "waiting": {
+      "position": { /* Position (with schema_version: 1) */ },
+      "waits": {
+        "<state>": { "since": "2026-12-06T22:00:00Z", "until": "2026-12-06T23:00:00Z" }
+      }
+    }
+  }
+}
+```
+
+When finished, `"run"` is `{"ended": {"state": "<end-state>", "outcome": <Val>}}`. Optional `concurrency` is omitted when unbounded; optional `until` is omitted for waits without a limit.
+
+---
+
+## Deterministic Stepping Semantics
+
+Any conformant runtime executing a `Flat` IR implements three pure operations:
+
+1. **`start(flat) -> Position`:** Initialize `state = flat.start`, empty `visits`/`branches`/`slots`, `ended = None`, then `enter(pos, flat.start)`.
+2. **`enter(pos, state)`:**
+   - If `step.visits` is `Some(cap)` and `pos.visits[state] >= cap`: do not increment visits or run renames; dispatch `@exhausted` directly against `step.arms`.
+   - Otherwise, if `step.does` is not `End`: increment `pos.visits[state]` by 1.
+   - `Call { start }`: delete every key in `pos.visits` starting with `"{state}/"`, then `follow(pos, start, {})`.
+   - `Parallel(branches)`: set `pos.branches = [Pending; branches.len()]`, run `settle_branches`, then:
+     - if every branch has an outcome (`Active` with `ended != None`, or `Blocked` → `@blocked`), `feed(pos, state, Val::List(outcomes))`;
+     - else test leading `early: true` arms in order against the partial tuple `Vec<Option<Val>>` (`None` for `Pending` or active-not-ended); if one matches, clear `pos.branches` and `follow(pos, arm.to, bound)`;
+     - else pause at `pos`.
+   - `Work` / `Wait` / `Open` / `End`: pause at `pos`.
+3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch:
+   - If any `dep` in `branch.after` has a non-`@ok` outcome (including `@blocked`), set `pos.branches[i] = Blocked`.
+   - Else if every `dep` in `branch.after` has outcome `@ok(...)`, start `branch.flat` with a clone of `pos.slots` and set `pos.branches[i] = Active(started)`.
+4. **`at(flat, pos)`:** If `pos.ended` is `Some(v)`, return `End(pos.state, v)`. Otherwise return `Pending(tasks)` collecting `Work`/`Wait` tasks (recursing into `Active` branches of `Parallel`), filling `Piece`/`Data`/`environment` from `pos.slots` (in `Work::Arguments`, a single-piece `Piece::Fill` evaluating to `Val::List` expands into one argument per element).
+5. **`next(flat, pos, state, outcome)`:**
+   - If `pos.ended` is `Some(_)`, refuse.
+   - If `pos.state` is `Work`/`Wait` and `pos.state == state`, run `feed(pos, state, outcome)`.
+   - If `pos.state` is `Parallel(branches)`, find the `Active` branch containing `state`, advance it recursively, run `settle_branches`, then either `feed` if all branches have outcomes or check leading `early: true` arms against the partial tuple; if an early arm matches, clear `pos.branches` and `follow`.
+   - **`feed(pos, state, outcome)`:** Apply the first matching rule in `step.renames` (if any), then the first matching rule in `step.arms` (binding `"_"` to `outcome`), and `follow` its `To` target (`Enter` evaluates `binds` into `pos.slots` then calls `enter`; `Feed` evaluates `outcome` then calls `feed`; `End` evaluates `outcome` and sets `pos.state` and `pos.ended`). Refuse if no arm matches or if a single step exceeds 100,000 internal moves.
+   - **Kind hierarchy in `Pat::Outcome`:** `@fail` matches `@fail`, `@exhausted`, `@timeout`, and `@blocked`; all other heads match exact equality. `Pat::Kind` (`@`) matches any non-`Named` head.
+   - **Partial matching for `early: true` arms:** Only `Pat::List` with `bind: None` matches partial tuples. `[Rest, found, Rest]` scans left-to-right skipping `None` slots and returns the first matching finished slot. Positional patterns align fields against `branches.len()`, skipping `Rest` and requiring `Some(val)` at every non-`Rest` slot.
