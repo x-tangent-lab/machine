@@ -108,7 +108,7 @@ The command ends with 0 when it found nothing wrong, or when the machine it ran 
 
 ## Examples
 
-`cargo test` runs these examples, and the same in code below the first.
+`cargo test` runs the code that is folded below an example, and not the files and commands of the examples.
 
 ### Write, check, fix, and publish
 
