@@ -7,9 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
+use serde_json::Value;
 
-use crate::value::{Expr, Pat, PatField};
-use crate::{Does, Flat, Position, Rule, To, Val};
+use crate::syntax::Head;
+use crate::types::{FieldTy, Fields, Shape, Space, Ty};
+use crate::value::{Expr, Pat, PatField, Reading};
+use crate::{Does, Flat, Position, Rule, To, Val, WHOLE};
 
 /// How many moves an exploration makes at most, over all its paths.
 const MOVES: u64 = 1_000_000;
@@ -424,6 +427,199 @@ fn field_matches(field: &PatField, value: &Val) -> bool {
             ..
         } => reading.read(value).is_some(),
         PatField::Pattern(pattern) => pattern.matches(value).is_some(),
+    }
+}
+
+/// Outcomes of a space, one for each way the arms can go: values made of
+/// the literals the arms name, and of others, which the arms are tried
+/// with as a run tries them.
+pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val> {
+    let mut texts = vec![String::from("x")];
+    let mut numbers = vec![1i64];
+    for rule in renames.iter().chain(arms) {
+        for pattern in &rule.patterns {
+            literals(pattern, &mut texts, &mut numbers);
+        }
+    }
+    // And a number and a text that no arm names.
+    let fresh = numbers.iter().max().map_or(1, |most| most + 1);
+    numbers.push(fresh);
+    let mut other = String::from("other");
+    while texts.contains(&other) {
+        other.push('-');
+    }
+    texts.push(other);
+    let mut candidates = Vec::new();
+    for shape in &space.0 {
+        candidates.extend(shape_samples(shape, &texts, &numbers));
+    }
+    // One for each arm, and each head that reaches it, so that what a caller
+    // matches on the outcome passed on is there too.
+    let mut taken: BTreeSet<(usize, Head)> = BTreeSet::new();
+    let mut samples = Vec::new();
+    for candidate in candidates {
+        let mut renamed = candidate.clone();
+        for rule in renames {
+            if let Some(mut bound) = rule
+                .patterns
+                .iter()
+                .find_map(|pattern| pattern.matches(&candidate))
+            {
+                if let To::Rename(expr) = &rule.to {
+                    bound.insert(WHOLE.into(), candidate.clone());
+                    let slots = BTreeMap::new();
+                    renamed = expr.eval(&crate::value::Scope {
+                        slots: &slots,
+                        bound: &bound,
+                    });
+                }
+                break;
+            }
+        }
+        let arm = arms.iter().position(|rule| {
+            rule.patterns
+                .iter()
+                .any(|pattern| pattern.matches(&renamed).is_some())
+        });
+        let head = match &renamed {
+            Val::Outcome { head, .. } => head.clone(),
+            _ => Head::Named(String::new()),
+        };
+        if let Some(arm) = arm
+            && taken.insert((arm, head))
+        {
+            samples.push((arm, candidate));
+        }
+    }
+    // In the order of the arms, the first first.
+    samples.sort_by_key(|(arm, _)| *arm);
+    samples.into_iter().map(|(_, sample)| sample).collect()
+}
+
+fn literals(pattern: &Pat, texts: &mut Vec<String>, numbers: &mut Vec<i64>) {
+    let fields = match pattern {
+        Pat::Outcome { fields, .. } => fields.as_deref().unwrap_or_default(),
+        Pat::List { fields, .. } => fields.as_slice(),
+        _ => &[],
+    };
+    for field in fields {
+        match field {
+            PatField::Literal(Val::Text(text)) if !texts.contains(text) => texts.push(text.clone()),
+            PatField::Literal(Val::Number(number)) if !numbers.contains(number) => {
+                numbers.push(*number)
+            }
+            PatField::Bind {
+                reading: Some(reading),
+                ..
+            } => {
+                let sample = reading_sample(reading);
+                if !texts.contains(&sample) {
+                    texts.push(sample);
+                }
+            }
+            PatField::Pattern(pattern) => literals(pattern, texts, numbers),
+            _ => {}
+        }
+    }
+}
+
+/// Text that a reading reads: JSON of its type.
+fn reading_sample(reading: &Reading) -> String {
+    fn json(reading: &Reading) -> Value {
+        match reading {
+            Reading::Text => Value::String("x".into()),
+            Reading::Number => Value::Number(1.into()),
+            Reading::List(each) => Value::Array(vec![json(each)]),
+            Reading::Record { fields, .. } => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, reading)| (name.clone(), json(reading)))
+                    .collect(),
+            ),
+            Reading::Any => Value::String("x".into()),
+        }
+    }
+    json(reading).to_string()
+}
+
+/// Values of a shape, made of these texts and numbers.
+fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
+    match shape {
+        Shape::Outcome { head, fields } => {
+            let types = match fields {
+                Fields::Exact(types) => types.clone(),
+                Fields::Any => vec![FieldTy::Ty(Ty::Text)],
+            };
+            let mut values: Vec<Vec<Val>> = vec![Vec::new()];
+            for ty in &types {
+                let each: Vec<Val> = match ty {
+                    FieldTy::Literal(value) => vec![value.clone()],
+                    FieldTy::Ty(Ty::Number) => {
+                        numbers.iter().map(|number| Val::Number(*number)).collect()
+                    }
+                    FieldTy::Ty(Ty::Out(space)) => space
+                        .0
+                        .iter()
+                        .flat_map(|shape| shape_samples(shape, texts, numbers))
+                        .take(4)
+                        .collect(),
+                    FieldTy::Ty(_) => texts.iter().map(|text| Val::Text(text.clone())).collect(),
+                };
+                let mut more = Vec::new();
+                for value in &values {
+                    for one in &each {
+                        let mut value = value.clone();
+                        value.push(one.clone());
+                        more.push(value);
+                        if more.len() > 256 {
+                            break;
+                        }
+                    }
+                }
+                values = more;
+            }
+            let mut samples: Vec<Val> = values
+                .into_iter()
+                .map(|values| Val::Outcome {
+                    head: head.clone(),
+                    values,
+                })
+                .collect();
+            if matches!(fields, Fields::Any) {
+                samples.push(Val::Outcome {
+                    head: head.clone(),
+                    values: Vec::new(),
+                });
+            }
+            samples
+        }
+        Shape::Anything => {
+            let mut samples = Vec::new();
+            for head in [Head::Ok, Head::Fail] {
+                samples.push(Val::Outcome {
+                    head: head.clone(),
+                    values: Vec::new(),
+                });
+                for text in texts {
+                    samples.push(Val::Outcome {
+                        head: head.clone(),
+                        values: vec![Val::Text(text.clone())],
+                    });
+                    for other in texts {
+                        samples.push(Val::Outcome {
+                            head: head.clone(),
+                            values: vec![Val::Text(text.clone()), Val::Text(other.clone())],
+                        });
+                    }
+                }
+            }
+            samples.push(Val::Outcome {
+                head: Head::Named("other".into()),
+                values: Vec::new(),
+            });
+            samples
+        }
+        Shape::List(_) | Shape::ListOf(_) => Vec::new(),
     }
 }
 

@@ -1,0 +1,1217 @@
+//! Call planning: resolving machine names, binding Python-style arguments
+//! and items, checking that machine arguments fit their parameters, and
+//! deriving declared and specialized outcome spaces.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use crate::load::Name;
+use crate::print::shown_term;
+use crate::syntax::{
+    Argument, Body, Definition, Head, MachineDefinition, Parameter, Place, Rename, Step as Written,
+    Target, Term,
+};
+use crate::types::{Shape, Space, Ty, TypedPat, ty_fits, unify_ty};
+use crate::value::{Expr, Pat, Val};
+
+use super::{
+    Callee, Expanding, Given, Inner, Known, Level, Plan, Run, Scope, Taken, Then, a_ty,
+    has_machine_params, parameter_name,
+};
+
+impl<'p> Expanding<'p> {
+    /// Resolves the machine a name calls, where a scope is.
+    fn resolve(
+        &mut self,
+        scope: &Scope<'p>,
+        module_name: Option<&str>,
+        name: &str,
+        place: Place,
+    ) -> Option<Resolved<'p>> {
+        let module = scope.module;
+        if let Some(module_name) = module_name {
+            let Some(Name::Module(theirs)) =
+                self.program.modules[module].names.get(module_name).copied()
+            else {
+                self.refuse(
+                    module,
+                    place,
+                    format!("{module_name} is no module that this file imports"),
+                );
+                return None;
+            };
+            return match self.definition(theirs, name) {
+                Some(machine) => Some(Resolved::Machine(theirs, machine)),
+                None => {
+                    let file = self.file(theirs).to_owned();
+                    self.refuse(module, place, format!("{file} has no machine `{name}`"));
+                    None
+                }
+            };
+        }
+        if let Some(taken) = scope.machines.get(name) {
+            let taken = taken.clone();
+            if let Some(origin) = &taken.origin {
+                self.used.insert(origin.clone());
+            }
+            return Some(Resolved::Parameter(taken));
+        }
+        if let Some(inner) = scope.inner.get(name) {
+            return Some(Resolved::Inner(inner.clone()));
+        }
+        match self.program.modules[module].names.get(name).copied() {
+            Some(Name::Definition(theirs, at)) => {
+                match &self.program.modules[theirs].syntax.definitions[at] {
+                    Definition::Machine(machine) => Some(Resolved::Machine(theirs, machine)),
+                    Definition::Type(_) => {
+                        self.refuse(module, place, format!("`{name}` is a type, not a machine"));
+                        None
+                    }
+                }
+            }
+            Some(Name::Module(_)) => {
+                self.refuse(
+                    module,
+                    place,
+                    format!("`{name}` is a module: name one of its machines, as {name}.…"),
+                );
+                None
+            }
+            None => {
+                self.refuse(module, place, format!("no machine `{name}`"));
+                None
+            }
+        }
+    }
+
+    fn definition(&self, module: usize, name: &str) -> Option<&'p MachineDefinition> {
+        self.program.modules[module]
+            .syntax
+            .definitions
+            .iter()
+            .find_map(|definition| match definition {
+                Definition::Machine(machine) if machine.name == name => Some(machine),
+                _ => None,
+            })
+    }
+
+    /// Plans what a term runs, where a scope is, with its names under a
+    /// prefix.
+    pub(super) fn plan(
+        &mut self,
+        term: &'p Term,
+        scope: &Scope<'p>,
+        prefix: &str,
+        module: usize,
+        place: Place,
+    ) -> Plan<'p> {
+        match term {
+            Term::Unit => Plan::Unit,
+            Term::Side(each) => {
+                let mut plans = Vec::new();
+                for term in each {
+                    match self.plan(term, scope, prefix, module, place) {
+                        Plan::Side(inner) => plans.extend(inner),
+                        plan => plans.push(plan),
+                    }
+                }
+                Plan::Side(plans)
+            }
+            Term::Sequence(each) => {
+                let mut plans = Vec::new();
+                for term in each {
+                    match self.plan(term, scope, prefix, module, place) {
+                        Plan::Sequence(inner) => plans.extend(inner),
+                        plan => plans.push(plan),
+                    }
+                }
+                Plan::Sequence(plans)
+            }
+            Term::Name {
+                module: module_name,
+                name,
+                arguments,
+                place,
+            } => {
+                let arguments: &'p [Argument] = arguments.as_deref().unwrap_or(&[]);
+                self.plan_call(
+                    scope,
+                    module_name.as_deref(),
+                    name,
+                    arguments,
+                    prefix,
+                    *place,
+                )
+            }
+            other => {
+                let shown = match other {
+                    Term::Text(_) => "text",
+                    Term::Number(_) => "a number",
+                    Term::Value { .. } => "a value",
+                    Term::Item { .. } => "an item",
+                    _ => "a record",
+                };
+                self.refuse(
+                    module,
+                    place,
+                    format!("{shown} stands where a machine is expected"),
+                );
+                Plan::Unit
+            }
+        }
+    }
+
+    /// Plans a call, by the name of what it calls.
+    fn plan_call(
+        &mut self,
+        scope: &Scope<'p>,
+        module_name: Option<&str>,
+        name: &str,
+        arguments: &'p [Argument],
+        prefix: &str,
+        place: Place,
+    ) -> Plan<'p> {
+        let module = scope.module;
+        let Some(resolved) = self.resolve(scope, module_name, name, place) else {
+            return Plan::Unit;
+        };
+        match resolved {
+            Resolved::Parameter(taken) => {
+                match &taken.given {
+                    Given::Open { ends } => {
+                        let callee_scope = Scope {
+                            module,
+                            owner: name.to_owned(),
+                            values: BTreeMap::new(),
+                            machines: BTreeMap::new(),
+                            inner: BTreeMap::new(),
+                        };
+                        let renames = arguments
+                            .iter()
+                            .filter_map(|argument| match argument {
+                                Argument::Rename(rename) => Some(rename),
+                                _ => None,
+                            })
+                            .collect();
+                        Plan::One(Box::new(Run {
+                            callee: Callee::Open { ends: ends.clone() },
+                            scope: callee_scope,
+                            renames,
+                            prefix: prefix.to_owned(),
+                            name: name.to_owned(),
+                            item: None,
+                            module,
+                            place,
+                        }))
+                    }
+                    Given::Term {
+                        term,
+                        scope: theirs,
+                    } => {
+                        let values =
+                            self.positional_values(arguments, scope, &taken.takes, name, place);
+                        match term {
+                            Term::Name {
+                                module: their_module,
+                                name: their_name,
+                                arguments: their_arguments,
+                                place: their_place,
+                            } if their_arguments.is_none() && !values.is_empty() => {
+                                // A machine given by its name takes the values
+                                // the parameter is given.
+                                let theirs = (**theirs).clone();
+                                self.plan_given(
+                                    &theirs,
+                                    their_module.as_deref(),
+                                    their_name,
+                                    values,
+                                    prefix,
+                                    *their_place,
+                                )
+                            }
+                            term => {
+                                if !values.is_empty() {
+                                    self.refuse(module, place, format!("{name} is given values, and what it stands for takes none"));
+                                }
+                                let theirs = (**theirs).clone();
+                                self.plan(term, &theirs, prefix, theirs.module, place)
+                            }
+                        }
+                    }
+                    Given::Written {
+                        parameters,
+                        body,
+                        scope: theirs,
+                    } => {
+                        let values =
+                            self.positional_values(arguments, scope, &taken.takes, name, place);
+                        let mut inside = (**theirs).clone();
+                        if parameters.len() != values.len() {
+                            self.refuse(
+                                module,
+                                place,
+                                format!(
+                                    "{name} takes {} values: this machine takes {}",
+                                    values.len(),
+                                    parameters.len()
+                                ),
+                            );
+                        }
+                        for (parameter, known) in parameters.iter().zip(values) {
+                            if inside.values.contains_key(parameter) {
+                                self.refuse(
+                                    module,
+                                    place,
+                                    format!(
+                                        "{parameter} is already a value that this machine sees"
+                                    ),
+                                );
+                            }
+                            inside.values.insert(
+                                parameter.clone(),
+                                Known {
+                                    origin: None,
+                                    ..known
+                                },
+                            );
+                        }
+                        self.plan(body, &inside, prefix, inside.module, place)
+                    }
+                }
+            }
+            Resolved::Inner(inner) => {
+                let around = Some((inner.thens.clone(), inner.headers.clone()));
+                self.plan_machine(
+                    scope,
+                    module,
+                    inner.machine,
+                    name,
+                    Some(inner.around),
+                    around,
+                    arguments,
+                    prefix,
+                    place,
+                )
+            }
+            Resolved::Machine(theirs, machine) => self.plan_machine(
+                scope, theirs, machine, name, None, None, arguments, prefix, place,
+            ),
+        }
+    }
+
+    /// The values a machine parameter is given by position, checked against
+    /// the types the parameter names.
+    fn positional_values(
+        &mut self,
+        arguments: &'p [Argument],
+        scope: &Scope<'p>,
+        takes: &[Ty],
+        name: &str,
+        place: Place,
+    ) -> Vec<Known> {
+        let module = scope.module;
+        let mut values = Vec::new();
+        for argument in arguments {
+            match argument {
+                Argument::Given(term) => {
+                    if let Some(known) = self.value(term, scope, place) {
+                        values.push(known);
+                    }
+                }
+                _ => self.refuse(
+                    module,
+                    place,
+                    format!("{name} takes values by position only"),
+                ),
+            }
+        }
+        if values.len() != takes.len() {
+            self.refuse(
+                module,
+                place,
+                format!(
+                    "{name} takes {} values, and is given {}",
+                    takes.len(),
+                    values.len()
+                ),
+            );
+        }
+        for (known, ty) in values.iter().zip(takes) {
+            if !ty_fits(&known.ty, ty) {
+                self.refuse(
+                    module,
+                    place,
+                    format!("{name} takes a {ty}, and is given {}", a_ty(&known.ty)),
+                );
+            }
+        }
+        values
+    }
+
+    /// Plans a machine given by its name, with the values it is given.
+    fn plan_given(
+        &mut self,
+        scope: &Scope<'p>,
+        module_name: Option<&str>,
+        name: &str,
+        values: Vec<Known>,
+        prefix: &str,
+        place: Place,
+    ) -> Plan<'p> {
+        let module = scope.module;
+        let Some(resolved) = self.resolve(scope, module_name, name, place) else {
+            return Plan::Unit;
+        };
+        let (theirs, machine, around) = match resolved {
+            Resolved::Machine(theirs, machine) => (theirs, machine, None),
+            Resolved::Inner(inner) => (module, inner.machine, Some(inner.around)),
+            Resolved::Parameter(_) => {
+                self.refuse(
+                    module,
+                    place,
+                    format!("{name} is a parameter, given to a parameter"),
+                );
+                return Plan::Unit;
+            }
+        };
+        let mut callee = self.callee_scope(theirs, machine, around);
+        let mut values = values.into_iter();
+        for parameter in &machine.parameters {
+            match parameter {
+                Parameter::Value {
+                    name: parameter,
+                    ty,
+                    default,
+                    place,
+                } => {
+                    let ty = match ty {
+                        Some(ty) => self.value_type(ty, theirs),
+                        None => Ty::Text,
+                    };
+                    let known = match values.next() {
+                        Some(known) => {
+                            if !ty_fits(&known.ty, &ty) {
+                                self.refuse(
+                                    module,
+                                    *place,
+                                    format!(
+                                        "{parameter} of {} is a {ty}, and is given {}",
+                                        machine.name,
+                                        a_ty(&known.ty)
+                                    ),
+                                );
+                            }
+                            known.expr
+                        }
+                        None => match default {
+                            Some(default) => {
+                                let empty = callee.clone();
+                                self.value(default, &empty, *place)
+                                    .map_or(Expr::Missing(parameter.clone()), |known| known.expr)
+                            }
+                            None => {
+                                self.refuse(
+                                    module,
+                                    *place,
+                                    format!("{} needs {parameter}", machine.name),
+                                );
+                                Expr::Missing(parameter.clone())
+                            }
+                        },
+                    };
+                    let origin = (theirs, machine.name.clone(), parameter.clone());
+                    self.origins.insert(origin.clone(), *place);
+                    callee.values.insert(
+                        parameter.clone(),
+                        Known {
+                            expr: known,
+                            ty,
+                            origin: Some(origin),
+                        },
+                    );
+                }
+                Parameter::Machine {
+                    name: parameter,
+                    takes,
+                    ends,
+                    default: Some(default),
+                    place,
+                } => {
+                    self.here = *place;
+                    let takes: Vec<Ty> =
+                        takes.iter().map(|ty| self.value_type(ty, theirs)).collect();
+                    let ends = self.space(ends, theirs);
+                    let origin = (theirs, machine.name.clone(), parameter.clone());
+                    self.origins.insert(origin.clone(), *place);
+                    let taken = Given::Term {
+                        term: default,
+                        scope: Rc::new(callee.clone()),
+                    };
+                    self.fits(&taken, &takes, &ends, parameter, theirs, *place);
+                    callee.machines.insert(
+                        parameter.clone(),
+                        Taken {
+                            given: taken,
+                            takes,
+                            ends,
+                            origin: Some(origin),
+                        },
+                    );
+                }
+                Parameter::Machine {
+                    name: parameter,
+                    place,
+                    ..
+                } => {
+                    self.refuse(
+                        theirs,
+                        *place,
+                        format!(
+                            "{parameter} of {} is a machine, which a parameter does not give",
+                            machine.name
+                        ),
+                    );
+                }
+            }
+        }
+        self.plan_body(
+            callee,
+            theirs,
+            machine,
+            name,
+            None,
+            Vec::new(),
+            prefix,
+            None,
+            module,
+            place,
+        )
+    }
+
+    /// The scope of a machine called: its file, and what the machine around
+    /// it sees for one written inside another.
+    fn callee_scope(
+        &self,
+        module: usize,
+        machine: &'p MachineDefinition,
+        around: Option<Rc<Scope<'p>>>,
+    ) -> Scope<'p> {
+        match around {
+            Some(around) => Scope {
+                owner: machine.name.clone(),
+                ..(*around).clone()
+            },
+            None => Scope {
+                module,
+                owner: machine.name.clone(),
+                values: BTreeMap::new(),
+                machines: BTreeMap::new(),
+                inner: BTreeMap::new(),
+            },
+        }
+    }
+
+    /// Plans a call of a machine of a file, with its arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_machine(
+        &mut self,
+        caller: &Scope<'p>,
+        module: usize,
+        machine: &'p MachineDefinition,
+        called: &str,
+        around_scope: Option<Rc<Scope<'p>>>,
+        around: Option<(Vec<Then>, Vec<Level>)>,
+        arguments: &'p [Argument],
+        prefix: &str,
+        place: Place,
+    ) -> Plan<'p> {
+        let mut callee = self.callee_scope(module, machine, around_scope);
+        let Some((items, renames)) =
+            self.arguments(caller, &mut callee, module, machine, arguments, place)
+        else {
+            return Plan::Unit;
+        };
+        if items.is_empty() {
+            return self.plan_body(
+                callee,
+                module,
+                machine,
+                called,
+                around,
+                renames,
+                prefix,
+                None,
+                caller.module,
+                place,
+            );
+        }
+        // One run for each combination of items, the first argument
+        // changing slowest.
+        let side = items.iter().all(|(_, _, side)| *side);
+        let sequence = items.iter().all(|(_, _, side)| !*side);
+        if !side && !sequence {
+            self.refuse(
+                caller.module,
+                place,
+                "items side by side and items one after the other, in one call",
+            );
+        }
+        let mut combinations: Vec<Vec<(String, String, Val)>> = vec![Vec::new()];
+        for (parameter, each, _) in &items {
+            let mut more = Vec::new();
+            for combination in &combinations {
+                for (item, value) in each {
+                    let mut combination = combination.clone();
+                    combination.push((parameter.clone(), item.clone(), value.clone()));
+                    more.push(combination);
+                }
+            }
+            combinations = more;
+        }
+        let mut plans = Vec::new();
+        for combination in combinations {
+            let mut scope = callee.clone();
+            let mut item = Vec::new();
+            for (parameter, name, value) in combination {
+                item.push(name);
+                if let Some(known) = scope.values.get_mut(&parameter) {
+                    known.expr = Expr::Known(value);
+                }
+            }
+            plans.push(self.plan_body(
+                scope,
+                module,
+                machine,
+                called,
+                around.clone(),
+                renames.clone(),
+                prefix,
+                Some(item.join("/")),
+                caller.module,
+                place,
+            ));
+        }
+        if side {
+            Plan::Side(plans)
+        } else {
+            Plan::Sequence(plans)
+        }
+    }
+
+    /// Plans the body of a machine called, whose parameters are given.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_body(
+        &mut self,
+        callee: Scope<'p>,
+        module: usize,
+        machine: &'p MachineDefinition,
+        called: &str,
+        around: Option<(Vec<Then>, Vec<Level>)>,
+        renames: Vec<&'p Rename>,
+        prefix: &str,
+        item: Option<String>,
+        caller: usize,
+        place: Place,
+    ) -> Plan<'p> {
+        if let Body::Step(Written::Run(term)) = &machine.body {
+            // A machine of one step that runs machines adds its name.
+            let named = match &item {
+                Some(item) => format!("{prefix}{called}/{item}/"),
+                None => format!("{prefix}{called}/"),
+            };
+            let plan = self.plan(term, &callee, &named, module, machine.place);
+            if !renames.is_empty() {
+                self.refuse(caller, place, format!("new names for {}, a machine of one step that runs machines: give them where it calls", machine.name));
+            }
+            return plan;
+        }
+        Plan::One(Box::new(Run {
+            callee: Callee::Machine {
+                module,
+                machine,
+                around,
+            },
+            scope: callee,
+            renames,
+            prefix: prefix.to_owned(),
+            name: called.to_owned(),
+            item,
+            module: caller,
+            place,
+        }))
+    }
+
+    /// Gives a machine called its arguments, with Python's rules: by
+    /// position, then by name, defaults for the rest. Returns its items and
+    /// its new names.
+    #[allow(clippy::type_complexity)]
+    fn arguments(
+        &mut self,
+        caller: &Scope<'p>,
+        callee: &mut Scope<'p>,
+        module: usize,
+        machine: &'p MachineDefinition,
+        arguments: &'p [Argument],
+        place: Place,
+    ) -> Option<(Vec<(String, Vec<(String, Val)>, bool)>, Vec<&'p Rename>)> {
+        let here = caller.module;
+        let mut given: BTreeMap<String, &'p Argument> = BTreeMap::new();
+        let mut renames = Vec::new();
+        let mut position = 0;
+        let mut named = false;
+        for argument in arguments {
+            match argument {
+                Argument::Given(_) => {
+                    if named {
+                        self.refuse(here, place, "a positional argument after a named one");
+                        return None;
+                    }
+                    let Some(parameter) = machine.parameters.get(position) else {
+                        self.refuse(
+                            here,
+                            place,
+                            format!(
+                                "{} takes {} arguments",
+                                machine.name,
+                                machine.parameters.len()
+                            ),
+                        );
+                        return None;
+                    };
+                    position += 1;
+                    given.insert(parameter_name(parameter).to_owned(), argument);
+                }
+                Argument::Named { name, .. } | Argument::Written { name, .. } => {
+                    named = true;
+                    if !machine
+                        .parameters
+                        .iter()
+                        .any(|parameter| parameter_name(parameter) == name)
+                    {
+                        self.refuse(
+                            here,
+                            place,
+                            format!("{} has no parameter {name}", machine.name),
+                        );
+                        return None;
+                    }
+                    if given.insert(name.clone(), argument).is_some() {
+                        self.refuse(
+                            here,
+                            place,
+                            format!("{name} of {} is given twice", machine.name),
+                        );
+                        return None;
+                    }
+                }
+                Argument::Rename(rename) => renames.push(rename),
+            }
+        }
+        let mut items = Vec::new();
+        for parameter in &machine.parameters {
+            match parameter {
+                Parameter::Value {
+                    name,
+                    ty,
+                    default,
+                    place: defined,
+                } => {
+                    self.here = *defined;
+                    self.value_name(module, *defined, name);
+                    let ty = match ty {
+                        Some(ty) => self.value_type(ty, module),
+                        None => Ty::Text,
+                    };
+                    let origin = (module, machine.name.clone(), name.clone());
+                    self.origins.insert(origin.clone(), *defined);
+                    let expr = match given.get(name) {
+                        Some(Argument::Given(term) | Argument::Named { given: term, .. }) => {
+                            if let Some(each) = items_of(term) {
+                                let side = matches!(term, Term::Side(_));
+                                let mut names = BTreeSet::new();
+                                for (item, _) in &each {
+                                    if !names.insert(item.clone()) {
+                                        self.refuse(
+                                            here,
+                                            place,
+                                            format!("two items {item} in {name}"),
+                                        );
+                                    }
+                                }
+                                let values = each
+                                    .into_iter()
+                                    .map(|(item, text)| (item, Val::Text(text)))
+                                    .collect();
+                                items.push((name.clone(), values, side));
+                                Expr::Missing(name.clone())
+                            } else {
+                                let known = self.value(term, caller, place)?;
+                                if !ty_fits(&known.ty, &ty) {
+                                    let shown = shown_term(term);
+                                    self.refuse(
+                                        here,
+                                        place,
+                                        format!(
+                                            "{name} of {} is {}, and {shown} is {}",
+                                            machine.name,
+                                            a_ty(&ty),
+                                            a_ty(&known.ty)
+                                        ),
+                                    );
+                                }
+                                known.expr
+                            }
+                        }
+                        Some(_) => {
+                            self.refuse(
+                                here,
+                                place,
+                                format!(
+                                    "{name} of {} is a value, and is given a machine",
+                                    machine.name
+                                ),
+                            );
+                            return None;
+                        }
+                        None => match default {
+                            Some(default) => {
+                                let scope = callee.clone();
+                                self.value(default, &scope, *defined)?.expr
+                            }
+                            None => {
+                                self.refuse(
+                                    here,
+                                    place,
+                                    format!(
+                                        "{} needs {name}, which this call does not give",
+                                        machine.name
+                                    ),
+                                );
+                                return None;
+                            }
+                        },
+                    };
+                    if callee.values.contains_key(name) {
+                        self.refuse(
+                            module,
+                            *defined,
+                            format!("{name} is already a value that {} sees", machine.name),
+                        );
+                    }
+                    callee.values.insert(
+                        name.clone(),
+                        Known {
+                            expr,
+                            ty,
+                            origin: Some(origin),
+                        },
+                    );
+                }
+                Parameter::Machine {
+                    name,
+                    takes,
+                    ends,
+                    default,
+                    place: defined,
+                } => {
+                    self.here = *defined;
+                    let takes: Vec<Ty> =
+                        takes.iter().map(|ty| self.value_type(ty, module)).collect();
+                    let ends = self.space(ends, module);
+                    let origin = (module, machine.name.clone(), name.clone());
+                    self.origins.insert(origin.clone(), *defined);
+                    let taken = match given.get(name) {
+                        Some(Argument::Given(term) | Argument::Named { given: term, .. }) => {
+                            Given::Term {
+                                term,
+                                scope: Rc::new(caller.clone()),
+                            }
+                        }
+                        Some(Argument::Written {
+                            parameters, body, ..
+                        }) => Given::Written {
+                            parameters,
+                            body,
+                            scope: Rc::new(caller.clone()),
+                        },
+                        Some(Argument::Rename(_)) => unreachable!("a new name is no argument"),
+                        None => match default {
+                            Some(default) => Given::Term {
+                                term: default,
+                                scope: Rc::new(callee.clone()),
+                            },
+                            None => {
+                                self.refuse(
+                                    here,
+                                    place,
+                                    format!(
+                                        "{} needs {name}, which this call does not give",
+                                        machine.name
+                                    ),
+                                );
+                                return None;
+                            }
+                        },
+                    };
+                    self.fits(&taken, &takes, &ends, name, here, place);
+                    callee.machines.insert(
+                        name.clone(),
+                        Taken {
+                            given: taken,
+                            takes,
+                            ends,
+                            origin: Some(origin),
+                        },
+                    );
+                }
+            }
+        }
+        Some((items, renames))
+    }
+
+    /// Checks that a machine given fits the parameter it is given for.
+    fn fits(
+        &mut self,
+        given: &Given<'p>,
+        takes: &[Ty],
+        ends: &Space,
+        name: &str,
+        module: usize,
+        place: Place,
+    ) {
+        let (space, shown) = match given {
+            Given::Term { term, scope } => {
+                let scope = (**scope).clone();
+                let values: Vec<Known> = takes
+                    .iter()
+                    .map(|ty| Known {
+                        expr: Expr::Missing("?".into()),
+                        ty: ty.clone(),
+                        origin: None,
+                    })
+                    .collect();
+                let plan = match term {
+                    Term::Name {
+                        module: their_module,
+                        name: their_name,
+                        arguments: None,
+                        place,
+                    } if !values.is_empty() => self.plan_given(
+                        &scope,
+                        their_module.as_deref(),
+                        their_name,
+                        values,
+                        "?/",
+                        *place,
+                    ),
+                    term => self.plan(term, &scope, "?/", scope.module, place),
+                };
+                (self.plan_space(&plan), shown_term(term))
+            }
+            Given::Written {
+                parameters,
+                body,
+                scope,
+            } => {
+                if parameters.len() != takes.len() {
+                    let types: Vec<String> = takes.iter().map(Ty::to_string).collect();
+                    self.refuse(
+                        module,
+                        place,
+                        format!(
+                            "{name} takes ({}): this machine takes {} values",
+                            types.join(", "),
+                            parameters.len()
+                        ),
+                    );
+                }
+                let mut inside = (**scope).clone();
+                for (parameter, ty) in parameters.iter().zip(takes) {
+                    inside.values.insert(
+                        parameter.clone(),
+                        Known {
+                            expr: Expr::Missing(parameter.clone()),
+                            ty: ty.clone(),
+                            origin: None,
+                        },
+                    );
+                }
+                let plan = self.plan(body, &inside, "?/", inside.module, place);
+                (self.plan_space(&plan), name.to_owned())
+            }
+            Given::Open { .. } => return,
+        };
+        if let Some(outside) = space.outside(ends).first() {
+            self.refuse(
+                module,
+                place,
+                format!("{shown} can end with {outside}, which {name} does not take"),
+            );
+        }
+    }
+
+    /// The outcomes that a plan can end with.
+    fn plan_space(&mut self, plan: &Plan<'p>) -> Space {
+        match plan {
+            Plan::Unit => Space::ok(),
+            Plan::One(run) => {
+                let space = match &run.callee {
+                    Callee::Machine {
+                        module, machine, ..
+                    } if has_machine_params(machine)
+                        && matches!(&machine.body, Body::States(body) if body.inner.is_empty()) =>
+                    {
+                        self.specialize_space(*module, machine, &run.scope)
+                            .unwrap_or_else(|| self.callee_space(run))
+                    }
+                    _ => self.callee_space(run),
+                };
+                self.renames(&run.renames, &space, run.module, run.place, &run.name)
+                    .1
+            }
+            Plan::Side(plans) => Space::of(vec![Shape::List(
+                plans.iter().map(|plan| self.plan_space(plan)).collect(),
+            )]),
+            Plan::Sequence(plans) => {
+                let mut space = Space::default();
+                for (index, plan) in plans.iter().enumerate() {
+                    let each = self.plan_space(plan);
+                    if index + 1 == plans.len() {
+                        space.extend(each);
+                    } else {
+                        let ok = Pat::Outcome {
+                            head: Head::Ok,
+                            fields: None,
+                            bind: None,
+                        };
+                        space.extend(each.minus(&ok));
+                    }
+                }
+                space
+            }
+        }
+    }
+
+    /// Computes the specialized outcome space of a higher-order machine with
+    /// states for a specific call's scope, without emitting states or altering
+    /// usage tracking.
+    fn specialize_space(
+        &mut self,
+        module: usize,
+        machine: &'p MachineDefinition,
+        scope: &Scope<'p>,
+    ) -> Option<Space> {
+        let Body::States(body) = &machine.body else {
+            return None;
+        };
+        let saved_used = self.used.clone();
+        let saved_origins = self.origins.clone();
+        let saved_wrong = self.wrong.clone();
+        let mut produced = Space::default();
+        for state in &body.states {
+            let mut seen = scope.clone();
+            seen.owner = state.name.clone();
+            for parameter in &state.parameters {
+                if let Parameter::Value { name, ty, .. } = parameter {
+                    let ty = match ty {
+                        Some(ty) => self.value_type(ty, module),
+                        None => Ty::Text,
+                    };
+                    seen.values.insert(
+                        name.clone(),
+                        Known {
+                            expr: Expr::Missing(name.clone()),
+                            ty,
+                            origin: None,
+                        },
+                    );
+                }
+            }
+            let mut left = match &state.step {
+                Written::Run(term) => {
+                    let plan = self.plan(term, &seen, "?/", module, state.place);
+                    self.plan_space(&plan)
+                }
+                Written::Command(_) | Written::Arguments(_) => Space::command(),
+                Written::Wait { .. } => Space::wait(),
+                Written::Data(_) => Space::of(vec![Shape::Anything]),
+            };
+            if state.cap.is_some() {
+                left.add(Space::outcome(Head::Exhausted, Vec::new()));
+            }
+            for arm in state.arms.iter().chain(&body.shared) {
+                self.here = arm.place;
+                let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = arm
+                    .patterns
+                    .iter()
+                    .map(|pattern| {
+                        let mut names = BTreeSet::new();
+                        let mut typed = BTreeMap::new();
+                        let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                        (pat, typed)
+                    })
+                    .collect();
+                let reachable = compiled
+                    .iter()
+                    .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }));
+                if !reachable {
+                    continue;
+                }
+                let mut matched = Space::default();
+                let mut bound: BTreeMap<String, Ty> = BTreeMap::new();
+                for (pat, typed) in &compiled {
+                    let tp = TypedPat { pat, types: typed };
+                    let meeting = left.meet_typed(&tp);
+                    if meeting.is_empty() {
+                        continue;
+                    }
+                    let taken = meeting.bindings_typed(&tp);
+                    matched.extend(meeting);
+                    for (name, ty) in taken {
+                        match bound.get(&name) {
+                            None => {
+                                bound.insert(name, ty);
+                            }
+                            Some(existing) => {
+                                if let Some(joined) = unify_ty(existing, &ty) {
+                                    bound.insert(name, joined);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Target::End { levels, ending } = &arm.target
+                    && (*levels).max(1) == 1
+                {
+                    let mut arm_scope = seen.clone();
+                    for (name, ty) in bound {
+                        arm_scope.values.insert(
+                            name.clone(),
+                            Known {
+                                expr: Expr::Bound(name),
+                                ty,
+                                origin: None,
+                            },
+                        );
+                    }
+                    let ty = match ending {
+                        None => Ty::Out(matched.clone()),
+                        Some(ending) => self.ending(ending, &arm_scope, arm.place, &matched).1,
+                    };
+                    match ty {
+                        Ty::Out(space) => produced.extend(space),
+                        _ => produced.add(Shape::Anything),
+                    }
+                }
+                for (pat, typed) in &compiled {
+                    left = left.minus_typed(&TypedPat { pat, types: typed });
+                }
+            }
+        }
+        self.used = saved_used;
+        self.origins = saved_origins;
+        self.wrong = saved_wrong;
+        (!produced.is_empty()).then_some(produced)
+    }
+
+    /// What a machine called ends with, by its header, or by its step.
+    pub(super) fn callee_space(&mut self, run: &Run<'p>) -> Space {
+        match &run.callee {
+            Callee::Open { ends } => ends.clone(),
+            Callee::Machine {
+                module, machine, ..
+            } => match (&machine.ends, &machine.body) {
+                (Some(ends), _) => self.space(ends, *module),
+                (None, Body::Step(Written::Command(_) | Written::Arguments(_))) => Space::command(),
+                (None, Body::Step(Written::Wait { .. })) => Space::wait(),
+                (None, Body::Step(Written::Data(_))) => Space::of(vec![Shape::Anything]),
+                (None, _) => Space::default(),
+            },
+        }
+    }
+
+    /// The declared outcome space of a step term when it depends on any
+    /// machine parameter in `scope`, or `None` otherwise.
+    pub(super) fn declared_term_space(
+        &mut self,
+        term: &'p Term,
+        scope: &Scope<'p>,
+        module: usize,
+        place: Place,
+    ) -> Option<Space> {
+        if !term_uses_machine_param(term, &scope.machines) {
+            return None;
+        }
+        let mut declared = scope.clone();
+        for taken in declared.machines.values_mut() {
+            taken.given = Given::Open {
+                ends: taken.ends.clone(),
+            };
+        }
+        let saved_used = self.used.clone();
+        let saved_origins = self.origins.clone();
+        let saved_wrong = self.wrong.clone();
+        let plan = self.plan(term, &declared, "?/", module, place);
+        let space = self.plan_space(&plan);
+        self.used = saved_used;
+        self.origins = saved_origins;
+        self.wrong = saved_wrong;
+        Some(space)
+    }
+}
+
+/// What a name resolves to.
+enum Resolved<'p> {
+    Machine(usize, &'p MachineDefinition),
+    Parameter(Taken<'p>),
+    Inner(Inner<'p>),
+}
+
+/// The items of a term given to a value: `a & b`, `(a, b)`, with named
+/// items for other text. `None` for one value.
+fn items_of(term: &Term) -> Option<Vec<(String, String)>> {
+    let each = match term {
+        Term::Side(each) | Term::Sequence(each) => each,
+        Term::Item { name, text } => return Some(vec![(name.clone(), text.clone())]),
+        _ => return None,
+    };
+    each.iter()
+        .map(|term| match term {
+            Term::Name {
+                module: None,
+                name,
+                arguments: None,
+                ..
+            } => Some((name.clone(), name.clone())),
+            Term::Item { name, text } => Some((name.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) -> bool {
+    if machines.is_empty() {
+        return false;
+    }
+    match term {
+        Term::Side(each) | Term::Sequence(each) => each
+            .iter()
+            .any(|term| term_uses_machine_param(term, machines)),
+        Term::Name {
+            module,
+            name,
+            arguments,
+            ..
+        } => {
+            (module.is_none() && machines.contains_key(name))
+                || arguments.iter().flatten().any(|argument| match argument {
+                    Argument::Given(term) | Argument::Named { given: term, .. } => {
+                        term_uses_machine_param(term, machines)
+                    }
+                    Argument::Written { body, .. } => term_uses_machine_param(body, machines),
+                    Argument::Rename(_) => false,
+                })
+        }
+        _ => false,
+    }
+}

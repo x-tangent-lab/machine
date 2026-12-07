@@ -1011,7 +1011,7 @@ publish(
 - `shell_check` gives what keeps a flat machine from running with commands as its work: the states whose work is data.
 - `Running` says how work is done as commands: `show`, `logs`, `prefix`, `before` and `after`. Its `shell` does the work of a task as a command, between the commands before and after. Its `before` and `after` run those two around a wait. It is data too.
 - `answer` asks a shell command for the answer to a state that waits, for as long as a limit allows.
-- `format` gives the text of a machine file in its layout, or a `ParseError`.
+- `format` gives the text of a machine file in its layout, or a `ParseError`. `format_module` lays out a `syntax::Module` directly by the same rules, verifying that re-parsing yields an equal tree.
 - `Val` is a value: text, a number, a list, a record or an outcome. `Val::outcome`, `Val::ok` and `Val::fail` make outcomes. `to_json` and `from_json` write and read a value as JSON, where an outcome is `{"kind": "@fail", "values": […]}` and a record `{"record": "Pr", "fields": {…}}`. `text` gives a value as the text that a command finds.
 - The flat machine is made of public parts that a program can read: `Pat` and `PatField` for patterns, `Reading` for a type that a pattern reads, `Bindings` for what a pattern took, `Expr`, `Piece` and `Scope` for the values that are worked out during a run, and `Data` for data with values to fill in.
 - The crate has one feature, `command`, which is on by default. It builds the `machine` command, and brings in the `clic` crate. Without it, the crate is the library alone.
@@ -1133,13 +1133,16 @@ The command ends with one of four codes:
 - `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
 - `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.
 - `src/load.rs`: loading: the entry file, every module it imports, found under the roots, and the standard library, each read once; and the names that each file sees, with what is wrong in them.
-- `src/expand.rs`: expanding: from the start machine of a program, the one flat machine that it is once every call is copied in where it is made, with its names resolved and its types known, and what is wrong said with its file and line.
+- `src/expand/mod.rs`: expanding: entry expansion, call-cycle detection, type and value resolution, templating, and shared expansion state.
+- `src/expand/plan.rs`: call planning: resolving machine names, binding arguments and items, checking machine-parameter fit, and deriving declared and specialized outcome spaces.
+- `src/expand/compile.rs`: compiling: turning planned calls, sequences, parallel lists, states, patterns, arms, renames and targets into states of a flat machine.
 - `src/types.rs`: types: of values and of outcomes, what fits what, and what a pattern can match, takes surely, and leaves to the arms after it.
 - `src/value.rs`: values during a run: what outcomes carry and states are given, the patterns that arms match them against, and the expressions that make new values.
 - `src/check.rs`: what a flat machine must be before it runs: every state can reach an end, and no loop is left once every cap that bounds it is used up.
-- `src/explore.rs`: exploring a flat machine without running anything.
+- `src/explore.rs`: exploring a flat machine without running anything, and generating sample outcomes for its states.
 - `src/graph.rs`: drawing: the graph of a flat machine in DOT.
 - `src/layout.rs`: formatting: the text of a machine file in its one layout, with its comments where they stand, and what it means unchanged.
+- `src/print.rs`: printing: syntax trees as machine text, for canonical formatting of programmatic modules (`format_module`) and for diagnostics, graphs and exploration.
 - `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
 - `src/main.rs`: the `machine` command.
 - `src/std.machine`: the standard library, `all` and `any`.
