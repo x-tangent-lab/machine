@@ -1259,7 +1259,7 @@ The command ends with one of four codes:
 - `^` alone is kept, next to `as` (28 November 2026).
 - An arm runs no work: a command between two states is a state of its own (28 November 2026).
 - Data is data: what it is for is not a question for the language (28 November 2026).
-- The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions: sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts (`state(PARAMS)[CAP] LIMIT:`) with variable duration limits, and `!` early-exit arms on parallel states with `std: fail-fast` and `std: race`.
+- The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions (sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts with variable duration limits, and `!` early-exit arms with `std: fail-fast` and `std: race`) and Phase 3 standardization (pure `wasm32`-ready core behind `run`/`command` features, strict `SCHEMA_VERSION = 1` JSON IR specified in `IR.md`, golden conformance suite in `conformance/`, and MIT licensing).
 - The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)".
 - The library keeps a model that a program can build in code (28 November 2026).
 - The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).
@@ -1310,15 +1310,13 @@ The owner left no comment on these on 28 November 2026, so they stand unless the
 ## Not built
 
 - One machine run for each element of a list that a run finds, as one state. The owner answered that it is not for now (28 November 2026).
-- More of the standard library, such as machines that try again or that try another machine. The owner said only `all` and `any` for now (28 November 2026). They would need types of outcomes that pass on whatever else a machine ends with.
+- More of the standard library, such as machines that try again or that try another machine, beyond `all`, `any`, `fail-fast` and `race`. They would need polymorphic outcome types that pass on whatever else a machine ends with.
 - Roots on the command line as one text, separated by `:`, as `MACHINE_PATH` has them. It was in the draft of the language of 28 November 2026, and the owner chose that roots can be given on the command line (28 November 2026). An operation gives `library` as a list.
 - Log files numbered by the entries of their state in its call. It was in the draft of the language of 28 November 2026, and the owner said "ok" to the form of the logs that the draft gave. The number is the first that is free in the folder of the state.
 - A word or a number that takes the type that its place expects, so that `108` given to a `Text` parameter is text. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
 - `()` given to a parameter that is called with values. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
 - A check of a machine whose cap names an argument that the run does not give. It was in the draft of the language of 28 November 2026. The owner approved caps given as arguments (28 November 2026), and was not asked about this part.
-- A check of each definition alone, before the machine that starts is known. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
 
 ## Open
 
 - A machine inside a machine. The owner's words were "only allowed if in same file". They were read as nesting that is written in the file, a machine inside the text of another, which is what is built. The owner was asked whether something else was meant, as a machine that is called from another file of its own, and did not answer. The pick is the reading that is built.
-- Extensions for Phases 2 and 3 are drafted in `PROPOSAL.md`. The file is a draft, and says that nothing in the crate changes until it is approved.

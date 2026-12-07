@@ -2,6 +2,11 @@
 name = "machine"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/gleize-genesis-ai/machine"
+keywords = ["state-machine", "workflow", "dag", "dsl", "fsm"]
+categories = ["development-tools", "compilers"]
 publish = false
 description = "Describe state machines, combine them, check them, explore every path they can take, and run them."
 

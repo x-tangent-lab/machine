@@ -6,12 +6,12 @@ Describe state machines in a language of their own, load them into one flat mach
 
 - Write machines in files of the machine language. A file is a module and a folder a namespace: a file imports machines and types by name, renamed or not, or a module whole. Modules are found from the folder of the entry, then under roots, and the standard library ships with the command.
 - A machine is a function: its header names its parameters, values or machines with their types, and every outcome it ends with. Then comes one step, or states. A state is a function too: it sees its machine's parameters and its own, and an arm that leads to it gives it its own. A machine can be written inside another, and `^^` ends both.
-- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with a limit, a call of a machine, machines side by side, machines one after the other, items that run a machine once for each, or `()`.
-- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted` or `@timeout`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side end with the list of their outcomes, which `all` and `any` of the standard library join.
-- Arms match outcomes against patterns, and the first that matches wins: literals, names that take values, `*` for any one value, `...` for any number, names with a type that read JSON, `as` for a whole outcome, lists, and alternatives.
-- Types: text, numbers, lists, records, named outcome types, and the types of machines. A call takes its arguments as Python does: by position, then by name, with defaults.
-- Give values to work: a command finds them in its environment, `{{!NAME}}` pastes one into a command line on purpose, and `{{NAME}}` fills text, argument lists, data and what a wait is about.
-- Cap how many times one call of a machine may enter a state. Once it has, entering it again ends it with `@exhausted`.
+- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with an optional limit, a call of a machine, machines side by side (optionally with `<` static DAG dependencies and explicit `label: expr` names), machines one after the other, items that run a machine once for each, or `()`.
+- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side end with the list of their outcomes, which `all`, `any`, `fail-fast` and `race` of the standard library join.
+- Arms match outcomes against patterns, and the first that matches wins: literals, names that take values, `*` for any one value, `...` for any number, names with a type that read JSON, `as` for a whole outcome, lists, `!` early-exit arms on parallel states, and alternatives.
+- Types: text, signed 64-bit numbers, lists, records, named outcome types, and the types of machines. A call takes its arguments as Python does: by position, then by name, with defaults.
+- Give values to work: a command finds them in its environment, `{{!NAME}}` pastes one into a command line on purpose, and `{{NAME}}` fills text, argument lists, data (emitting native JSON types for standalone `"{{NAME}}"` slots) and what a wait is about.
+- Cap how many times one call of a machine may enter a state (`state[CAP]:`), and limit how long a work state or wait may take (`state[CAP] LIMIT:` / `? "…" LIMIT`, as a literal duration or a machine parameter). Exceeding a cap ends with `@exhausted`; exceeding a time limit ends with `@timeout` and terminates the command's process group.
 - Load files into one flat machine, every call copied in where it is made, and refuse what is wrong with its file and line:
   - names, imports and modules that are not there, or that say two things;
   - a machine that runs itself;
@@ -24,8 +24,8 @@ Describe state machines in a language of their own, load them into one flat mach
 - Draw the flat machine as a graph in DOT, the language of Graphviz: each state with what it does and its cap, each arm with its pattern, and a box for each call and each machine side by side.
 - Run the flat machine, once nothing in it misses a value or a machine:
   - step by step: from a position, what it waits for, filled in, and the next position once one of them has ended with an outcome, which changes nothing;
-  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time, to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are data that can be kept.
-- Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes, kept in files for each run of each state, both, or neither. A prefix, as `time` or `nice`, goes before every command, and command lines run before and after each state's work or wait, which watch and change nothing.
+  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time (with optional work-only `concurrency` limit and `Cancel` handle), to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are versioned JSON (`schema_version = 1`) that can be kept or executed by any conformant runtime.
+- Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes (automatically prefixed with `[<state>] ` when multiple work tasks run concurrently, or routed through a line-buffered `on_output` hook), kept in files for each run of each state, both, or neither. Working directory (`dir`), base environment (`env`), a prefix such as `time` or `nice`, and `before`/`after` hooks configure how commands run, and Unix process groups ensure timeouts, cancellation, and `!` early-exit arms terminate entire process trees.
 - Write a machine file in one layout, which changes nothing it means:
   - two spaces for each level, and the `->` of all the arms of a machine in one column: 32 columns in, or one space after its longest pattern;
   - one space around `->`, `|`, `=` and `&`, and after `,` and `:`;
@@ -33,13 +33,18 @@ Describe state machines in a language of their own, load them into one flat mach
   - a blank line after the imports, around a machine with states, after the shared arms, and before a machine inside a machine; elsewhere where the file has one, but at the start of a level;
   - comments where they stand: one in a header or a call keeps it broken, one parameter or argument a line;
   - commands, texts and numbers as written, and data on the lines it is written on, each indented by how deep in the data it is.
-- Build machines in code: the syntax tree of a file is public, and a program loads modules it built.
+- Build machines in code: the syntax tree of a file is public, a program loads modules it built (`Program::of`), and `format_module` formats syntax trees canonically.
+- Portable three-tier Cargo features:
+  - `--no-default-features`: pure, platform-independent core (`parse`, `syntax`, `Program::of`, `flatten`, `check_all`, `Flat`, `check`, `check_runnable`, `explore`, `graph`, `start`/`at`/`next`, `format`, `format_module`, `Val`) with zero OS/filesystem/thread/shell dependencies — compiles cleanly on `wasm32-unknown-unknown`.
+  - `run`: adds filesystem loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`), and shell command work/wait runners (`Running`, `answer`).
+  - `command` (default, implies `run`): adds the `machine` CLI binary.
+
+See [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 1`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
 
 ## What it does not do
 
 - Know what data means, or what a wait is for. Both are for the caller.
 - Build a machine during a run. Every state and arm is known when the files load: a list that a run finds never becomes items.
-- Limit how long a command takes. A wait has a limit, and a command takes one from `timeout`.
 - Let machines side by side tell each other anything.
 
 ## The language
@@ -53,12 +58,15 @@ A file holds imports, then types and machines:
 | `build = $ cargo build --quiet`, `quick = all(build & clippy)` | a machine of one step |
 | `review(PR: Pr, bots: (Pr) -> Review, METHOD = squash) -> @ok \| @fail(...)` | a header, then states, indented |
 | `ask(TITLE)[5]: ? "Create {{TICKET}}?" 7d` | a state with a parameter and a cap: a wait of seven days at most |
+| `run[3] TIMEOUT: $ cargo test` | a work state with a visit cap and a time limit (literal `10m` or parameter `TIMEOUT`) |
+| `a & b & c < a & e2e: run < (a, b)` | a static DAG in a parallel list (`c` waits for `a`, `e2e` waits for `a` and `b`) |
+| `![..., @fail as F, ...] -> ^F` | an early-exit arm on a parallel state: exits as soon as any branch fails and cancels the rest |
 | `@fail(3, NOTES, *) -> address(NOTES)` | an arm: what a failure with exit status 3 printed, given to a state |
 | `@ok(PR: Pr, *) -> ^@ok(exists, PR)` | an arm that reads JSON into a record, and ends the machine with it |
 | `@fail as F -> ^F`, before the first state | a shared arm, which every state tries after its own |
 | `bot(PR.number, BOT = claude & codex, @fail(broken, ...) -> @ok)` | a call: by position, by name, with items side by side, and a new name for an outcome |
 
-The kinds sit in one hierarchy: `*` takes anything, `@` any success or failure, `@fail` every failure, `@exhausted` and `@timeout` included. A name of a machine's own, as `handed-over`, is neither a success nor a failure.
+The kinds sit in one hierarchy: `*` takes anything, `@` any success or failure, `@fail` every failure, `@exhausted`, `@timeout` and `@blocked` included. A name of a machine's own, as `handed-over`, is neither a success nor a failure.
 
 ## The command
 
@@ -76,15 +84,18 @@ machine fmt flow.machine lib/
 All but `fmt` and `resume` load the files of the machine first, flatten it, and say what is wrong. A chain of TOML files and operations, which the `clic` crate reads, says:
 
 - `entry`: the file of the machine to start, from the folder of the file that names it;
-- `start`: the machine of the entry to start, or the entry's only one;
+- `start`: the machine of the entry to start, or the entry's only one (`check` checks every top-level machine and type in the entry file when `start` is omitted);
 - `library`: roots of module paths, after the entry's folder, and before those of `MACHINE_PATH`, separated by `:`;
-- `arg.<NAME>`: an argument of the start, by name. One that the run does not give leaves the machine checkable, and no run does it;
+- `arg.<NAME>`: an argument of the start (number, text, list, or table for a record), by name. One that the run does not give leaves the machine checkable, and no run does it;
 - `answer`: a command line that answers each wait, in place of the input;
 - `save`: a file where a run keeps itself, in place of waiting for an answer;
-- `show`: whether what commands write goes to the standard error as it comes, `true` unless it says `false`;
+- `show`: whether what commands write goes to the standard error as it comes, `true` unless it says `false` (lines are prefixed with `[<state>] ` when multiple work tasks run concurrently);
 - `logs`: a folder where each run of each state's command writes what it writes, as `logs/verify/todo/look/1.out` and `.err`, numbered from 1;
 - `prefix`: an argument list put before every command, as `["time", "-p"]`: a command line runs as `time -p /bin/sh -c '…'`. Nothing is pasted into shell code;
-- `before` and `after`: command lines run before each state's work or wait, and once it has ended. They find the state in `MACHINE_STATE`, its work in `MACHINE_WORK`, and, after, its outcome in `MACHINE_OUTCOME`, as JSON. What they write goes where a command's goes, and one that fails is said while the run goes on.
+- `before` and `after`: command lines run before each state's work or wait, and once it has ended. They find the state in `MACHINE_STATE`, its work in `MACHINE_WORK`, and, after, its outcome in `MACHINE_OUTCOME`, as JSON. What they write goes where a command's goes, and one that fails is said while the run goes on;
+- `dir`: working directory for commands and `before`/`after` hooks;
+- `env.<NAME>`: base environment variables applied before state values;
+- `concurrency`: maximum number of concurrent work tasks (waits are never queued behind it).
 
 What each verb does:
 
@@ -104,7 +115,7 @@ The command ends with 0 when it found nothing wrong, or when the machine it ran 
 
 ## Requirements
 
-`/bin/sh`, for work that is a command line.
+Pure core (`--no-default-features`): none beyond standard Rust (`wasm32`-ready). Command execution (`run` / `command`): `/bin/sh` for `$` command lines and `answer` / `before` / `after` hooks.
 
 ## Examples
 
@@ -497,6 +508,107 @@ assert_eq!(machine::parse(&laid), machine::parse(written));
 assert_eq!(machine::format(&laid).unwrap(), laid);
 // A file that does not parse is refused, with its line.
 assert_eq!(machine::format("use checks: todo\nx = (\n").unwrap_err().line, 2);
+```
+
+</details>
+
+### Build a DAG, fail fast, and time out
+
+A static dependency graph runs two builds side by side, starts each test suite only after its own build passes, and starts end-to-end tests only after both builds pass. Each step carries a parameterized time limit, and `std: fail-fast` cancels slower branches immediately when any branch fails or times out.
+
+```machine
+# pipeline.machine
+use std: fail-fast
+
+# A timed work step: its time limit comes from a machine parameter.
+step(CMD, LIMIT = 5m) -> @ok | @fail(Text)
+  run LIMIT: $ {{!CMD}}
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(timed-out)
+    @fail                       -> ^@fail(failed)
+
+# Static DAG in topological order: dependents wait for `@ok` predecessors.
+ci(LIMIT = 5m) -> @ok | @fail(Text)
+  run: fail-fast(
+    api-build: step("echo building api", LIMIT)
+    & web-build: step("echo building web", LIMIT)
+    & api-tests: step("echo testing api", LIMIT) < api-build
+    & web-tests: step("echo testing web", LIMIT) < web-build
+    & e2e: step("echo running e2e", LIMIT) < (api-build, web-build)
+  )
+    @ok                         -> ^@ok
+    @fail(WHY)                  -> ^@fail(WHY)
+```
+
+```console
+$ machine check entry=pipeline.machine
+$ machine run entry=pipeline.machine start=ci arg.LIMIT=30s concurrency=2 | tail -n 1
+{"ended":"@ok"}
+```
+
+<details>
+<summary>The same in code</summary>
+
+```rust
+use std::collections::BTreeMap;
+
+use machine::syntax::Head;
+use machine::{At, Flat, Program, SCHEMA_VERSION, Val};
+
+let src = r#"
+use std: fail-fast
+
+step(CMD, LIMIT = 5m) -> @ok | @fail(Text)
+  run LIMIT: $ {{!CMD}}
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(timed-out)
+    @fail                       -> ^@fail(failed)
+
+ci(LIMIT = 5m) -> @ok | @fail(Text)
+  run: fail-fast(
+    api-build: step("echo building api", LIMIT)
+    & web-build: step("echo building web", LIMIT)
+    & api-tests: step("echo testing api", LIMIT) < api-build
+    & web-tests: step("echo testing web", LIMIT) < web-build
+    & e2e: step("echo running e2e", LIMIT) < (api-build, web-build)
+  )
+    @ok                         -> ^@ok
+    @fail(WHY)                  -> ^@fail(WHY)
+"#;
+let module = machine::parse(src).unwrap();
+let program = Program::of(module, &BTreeMap::new()).unwrap();
+assert!(program.check_all(&BTreeMap::new()).is_empty());
+
+// Flatten with an overridden duration limit and round-trip the versioned IR.
+let args = BTreeMap::from([("LIMIT".into(), Val::Text("30s".into()))]);
+let flat = program.flatten(Some("ci"), &args).unwrap();
+let json = serde_json::to_value(&flat).unwrap();
+assert_eq!(json["schema_version"], SCHEMA_VERSION);
+let flat: Flat = serde_json::from_value(json).unwrap();
+
+// Only the two root builds are ready at start; a timeout in `api-build` blocks
+// its dependents and short-circuits `fail-fast` without waiting on `web-build`.
+let start = flat.start().unwrap();
+let At::Pending(tasks) = flat.at(&start) else { panic!("pending") };
+let ready: Vec<&str> = tasks.iter().map(|t| t.state.as_str()).collect();
+assert_eq!(
+    ready,
+    ["run/fail-fast/run/api-build/run", "run/fail-fast/run/web-build/run"]
+);
+let ended = flat
+    .next(
+        &start,
+        "run/fail-fast/run/api-build/run",
+        &Val::outcome(Head::Timeout, Vec::new()),
+    )
+    .unwrap();
+assert_eq!(
+    flat.at(&ended),
+    At::End(
+        "^@fail(WHY)",
+        &Val::outcome(Head::Fail, vec![Val::Text("timed-out".into())])
+    )
+);
 ```
 
 </details>
