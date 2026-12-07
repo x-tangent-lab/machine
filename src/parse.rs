@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use humantime_serde::re::humantime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::{
@@ -24,7 +25,7 @@ use crate::syntax::{
 };
 
 /// What is wrong in a file: the first thing found, and its line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
     pub line: usize,
     pub message: String,

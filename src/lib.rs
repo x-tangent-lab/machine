@@ -28,7 +28,7 @@ use serde_json::Value;
 
 pub use crate::explore::{Ending, Exploration};
 pub use crate::layout::format;
-pub use crate::load::{Program, Refusals};
+pub use crate::load::{Diagnostic, Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
 pub use crate::print::format_module;
 #[cfg(feature = "run")]

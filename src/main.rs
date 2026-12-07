@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -287,7 +288,7 @@ fn run(flat: &Flat, described: &Described) -> Result<u8, Box<dyn Error>> {
     if described.concurrency == Some(0) {
         return Err("concurrency must be at least 1".into());
     }
-    let mut wrong = flat.check();
+    let mut wrong: Vec<String> = flat.check().into_iter().map(|d| d.to_string()).collect();
     wrong.extend(flat.shell_check());
     if !wrong.is_empty() {
         return Ok(said(&wrong));
@@ -759,7 +760,7 @@ fn print(line: &impl Serialize) -> io::Result<()> {
 
 /// Says each thing that is wrong, and returns the status to end with: 1
 /// when there is any.
-fn said(wrong: &[String]) -> u8 {
+fn said<T: fmt::Display>(wrong: &[T]) -> u8 {
     for wrong in wrong {
         eprintln!("machine: {wrong}");
     }

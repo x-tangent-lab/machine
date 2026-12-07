@@ -8,6 +8,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::parse::{self, Error as ParseError};
 use crate::syntax::{
     Argument, Body, Definition, Ending, MachineDefinition, Module, ModulePath, Parameter, Pattern,
@@ -17,13 +19,103 @@ use crate::syntax::{
 /// The standard library, which ships with the command.
 const STD: &str = include_str!("std.machine");
 
-/// What is wrong, each said with its file and line.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Refusals(pub Vec<String>);
+/// One problem found while loading, flattening, or checking a machine.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// Source file path when known (loading and flattening).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 1-indexed source line number when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// Flat machine state name when known (`Flat::check`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Human-readable description of the problem.
+    pub message: String,
+}
+
+impl Diagnostic {
+    pub(crate) fn at(file: impl Into<String>, line: usize, message: impl Into<String>) -> Self {
+        Diagnostic {
+            file: Some(file.into()),
+            line: Some(line),
+            state: None,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn in_file(file: impl Into<String>, message: impl Into<String>) -> Self {
+        Diagnostic {
+            file: Some(file.into()),
+            line: None,
+            state: None,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn at_state(state: impl Into<String>, message: impl Into<String>) -> Self {
+        Diagnostic {
+            file: None,
+            line: None,
+            state: Some(state.into()),
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Diagnostic {
+            file: None,
+            line: None,
+            state: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match (&self.file, self.line) {
+            (Some(file), Some(line)) => write!(formatter, "{file}:{line}: {}", self.message),
+            (Some(file), None) => write!(formatter, "{file}: {}", self.message),
+            (None, _) => write!(formatter, "{}", self.message),
+        }
+    }
+}
+
+/// What is wrong, each as a structured [`Diagnostic`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Refusals(pub Vec<Diagnostic>);
+
+impl Refusals {
+    /// The structured diagnostics in this refusal set.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.0
+    }
+}
 
 impl fmt::Display for Refusals {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        write!(formatter, "{}", self.0.join("\n"))
+        let lines: Vec<String> = self.0.iter().map(Diagnostic::to_string).collect();
+        write!(formatter, "{}", lines.join("\n"))
+    }
+}
+
+impl IntoIterator for Refusals {
+    type Item = Diagnostic;
+    type IntoIter = std::vec::IntoIter<Diagnostic>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Refusals {
+    type Item = &'a Diagnostic;
+    type IntoIter = std::slice::Iter<'a, Diagnostic>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }
 
@@ -81,13 +173,15 @@ impl Source<'_> {
         }
     }
 
-    fn read(&self, path: &Path) -> Result<Module, String> {
+    fn read(&self, path: &Path) -> Result<Module, Diagnostic> {
         match self {
             #[cfg(feature = "run")]
             Source::Disk => {
-                let text = fs::read_to_string(path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                parse::parse(&text).map_err(|wrong| said(&shown(path), &wrong))
+                let text = fs::read_to_string(path).map_err(|error| {
+                    Diagnostic::in_file(path.display().to_string(), error.to_string())
+                })?;
+                parse::parse(&text)
+                    .map_err(|wrong| Diagnostic::at(shown(path), wrong.line, wrong.message))
             }
             Source::Memory(modules) => Ok(modules[path].clone()),
         }
@@ -146,7 +240,7 @@ struct Loading<'a> {
     modules: Vec<Loaded>,
     /// The modules loaded already, by their path.
     loaded: BTreeMap<PathBuf, usize>,
-    wrong: Vec<String>,
+    wrong: Vec<Diagnostic>,
 }
 
 impl<'a> Loading<'a> {
@@ -181,7 +275,7 @@ impl<'a> Loading<'a> {
     }
 
     /// Loads the module of a file, once, and the modules it imports.
-    fn module(&mut self, path: &Path) -> Result<usize, String> {
+    fn module(&mut self, path: &Path) -> Result<usize, Diagnostic> {
         let key = match &self.source {
             #[cfg(feature = "run")]
             Source::Disk => fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
@@ -201,7 +295,7 @@ impl<'a> Loading<'a> {
         file: String,
         syntax: Module,
         path: Option<&Path>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, Diagnostic> {
         let index = self.modules.len();
         self.loaded.insert(key, index);
         self.modules.push(Loaded {
@@ -221,9 +315,10 @@ impl<'a> Loading<'a> {
                 .insert(name.clone(), Name::Definition(index, at))
                 .is_some()
             {
-                self.wrong.push(format!(
-                    "{file}:{}: two definitions are named `{name}`",
-                    place.line
+                self.wrong.push(Diagnostic::at(
+                    &file,
+                    place.line,
+                    format!("two definitions are named `{name}`"),
                 ));
             }
         }
@@ -233,7 +328,7 @@ impl<'a> Loading<'a> {
             let found = match self.find(&import.path, path) {
                 Ok(found) => found,
                 Err(wrong) => {
-                    self.wrong.push(format!("{file}:{line}: {wrong}"));
+                    self.wrong.push(Diagnostic::at(&file, line, wrong));
                     continue;
                 }
             };
@@ -248,8 +343,10 @@ impl<'a> Loading<'a> {
                 });
                 match names.get(&alias) {
                     Some(Name::Definition(..)) => {
-                        self.wrong.push(format!(
-                            "{file}:{line}: `{alias}` names a module and a definition"
+                        self.wrong.push(Diagnostic::at(
+                            &file,
+                            line,
+                            format!("`{alias}` names a module and a definition"),
                         ));
                         continue;
                     }
@@ -261,7 +358,7 @@ impl<'a> Loading<'a> {
                             let second = self.module_name(found);
                             format!("{alias} names two things: {first} and {second}")
                         };
-                        self.wrong.push(format!("{file}:{line}: {message}"));
+                        self.wrong.push(Diagnostic::at(&file, line, message));
                         continue;
                     }
                     None => {}
@@ -308,7 +405,7 @@ impl<'a> Loading<'a> {
                         None => format!("{} has no `{}`", theirs.file, imported.name),
                     };
                     self.wrong
-                        .push(format!("{file}:{}: {message}", imported.place.line));
+                        .push(Diagnostic::at(&file, imported.place.line, message));
                     continue;
                 };
                 let alias = imported
@@ -326,9 +423,10 @@ impl<'a> Loading<'a> {
                         Name::Module(module) => self.module_name(*module),
                     };
                     let second = format!("{}.{}", self.module_name(found), imported.name);
-                    self.wrong.push(format!(
-                        "{file}:{}: {alias} names two things: {first} and {second}",
-                        imported.place.line
+                    self.wrong.push(Diagnostic::at(
+                        &file,
+                        imported.place.line,
+                        format!("{alias} names two things: {first} and {second}"),
                     ));
                     continue;
                 }
@@ -367,7 +465,9 @@ impl<'a> Loading<'a> {
                 return Ok(*index);
             }
             let syntax = parse::parse(STD).map_err(|wrong| said("std.machine", &wrong))?;
-            return self.add(key, "std.machine".into(), syntax, None);
+            return self
+                .add(key, "std.machine".into(), syntax, None)
+                .map_err(|diag| diag.to_string());
         }
         let relative: PathBuf = path.parts.iter().collect();
         let bases: Vec<PathBuf> = if path.dots == 0 {
@@ -420,7 +520,7 @@ impl<'a> Loading<'a> {
                     }
                 }
                 let file = file.clone();
-                self.module(&file)
+                self.module(&file).map_err(|diag| diag.to_string())
             }
             [first, second, ..] => Err(format!(
                 "module `{dotted}` is under two roots: {} and {}",
@@ -450,7 +550,7 @@ pub(crate) fn definition_name(definition: &Definition) -> &str {
 }
 
 /// Says each import that the file never uses.
-fn unused(module: &Loaded, wrong: &mut Vec<String>) {
+fn unused(module: &Loaded, wrong: &mut Vec<Diagnostic>) {
     let mut used = BTreeSet::new();
     for definition in &module.syntax.definitions {
         match definition {
@@ -471,9 +571,10 @@ fn unused(module: &Loaded, wrong: &mut Vec<String>) {
                 .clone()
                 .unwrap_or_else(|| import.path.parts.last().cloned().unwrap_or_default());
             if !used.contains(&alias) {
-                wrong.push(format!(
-                    "{}:{line}: {alias} is imported and never used",
-                    module.file
+                wrong.push(Diagnostic::at(
+                    &module.file,
+                    line,
+                    format!("{alias} is imported and never used"),
                 ));
             }
             continue;
@@ -481,9 +582,10 @@ fn unused(module: &Loaded, wrong: &mut Vec<String>) {
         for imported in &import.names {
             let alias = imported.alias.as_ref().unwrap_or(&imported.name);
             if !used.contains(alias) {
-                wrong.push(format!(
-                    "{}:{}: {alias} is imported and never used",
-                    module.file, imported.place.line
+                wrong.push(Diagnostic::at(
+                    &module.file,
+                    imported.place.line,
+                    format!("{alias} is imported and never used"),
                 ));
             }
         }
