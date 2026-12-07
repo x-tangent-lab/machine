@@ -1150,7 +1150,7 @@ The command ends with one of four codes:
 
 ## Tests
 
-- The examples in code of the README run as the documentation of the library. Nothing runs the files and the commands that the README shows, so no test runs the command. One test did until 6 December 2026: the decisions say why it is gone.
+- The examples in code of the README run as the documentation of the library. Nothing runs the files and the commands that the README shows.
 - Parsing, in `tests/parse.rs`: every file of the complete example and the standard library is read; the tree holds the states, the caps, the arms and the machines inside a machine; patterns are read with every kind of place; headers, types and parameters are read with their types and defaults; calls are read with their arguments, items, machines written in place and new names, on lines that go on; and what cannot be read is said with its line.
 - The language, in `tests/language.rs`, where the work is done by the test and no command runs:
   - the complete example loads, passes `check`, names its states by their place, and has the values that are known filled in;
@@ -1159,8 +1159,10 @@ The command ends with one of four codes:
   - a cap counts for each call, and the cap of the machine that keeps running bounds a loop;
   - machines side by side give a list that `all` and `any` join, and items run once each;
   - a wait ends with the answer that its arms read, new names turn outcomes into others, and a machine inside a machine ends its parent with `^^`;
-  - a run stops at waits without an answer, at a position that is data, and goes on later from it with the values it was given.
-- The layout, in `tests/layout.rs`: the files of the example and the standard library are in their layout already, and come back to it from another indentation and from arrows out of their column; comments stay where they stand, in lines that break or join; and laying out twice changes nothing.
+  - a run stops at waits without an answer, at a position that is data, and goes on later from it with the values it was given;
+  - nominal record identity across modules and aliases, nested JSON readings, `|` alternative type checking, higher-order machine typing, missing values on one-step machines, and multi-branch parallel exploration.
+- The layout, in `tests/layout.rs`: the files of the example and the standard library are in their layout already, and come back to it from another indentation and from arrows out of their column; comments stay where they stand, in lines that break or join; laying out twice changes nothing; and `format_module` round-trips every file and programmatic tree while refusing invalid trees.
+- Running and the command, in `tests/run.rs`: `Running::shell` outcomes, signals, missing binaries, `prefix`, `before`/`after` hooks, and numbered `logs`; `answer` replies, empty answers, failures, and timeouts; and `machine run`/`resume` with parallel waits, save/resume deadlines, and consecutive stdin answers.
 
 ## Decisions
 
