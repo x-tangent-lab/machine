@@ -855,21 +855,22 @@ Where arms lead:
 ### A whole run
 
 - A whole run goes from a position, such as the start, to the end of the machine. The caller does the work of each state and gives the outcome it ended with, and the caller answers each wait.
-- Machines side by side have their work and their waits done at the same time.
-- Before anything runs, a run is refused when a state is a machine that the run was not given, or uses a value that the run does not give.
+- Machines side by side have their work and their waits done at the same time. `run_with` accepts `RunOptions` with an optional work-only `concurrency` bound (`Wait` tasks are never queued behind it) and a `Cancel` handle.
+- Before anything runs, a run is refused when a state is a machine that the run was not given, or uses a value that the run does not give (`Flat::check_runnable` exposes the same check to step-by-step callers).
+- When cancelled via `Cancel`, no new tasks start, tracked child process groups are terminated (`SIGTERM`, brief grace, then `SIGKILL`), and `run_with` returns `Stopped::Cancelled(position)` at the last consistent position.
 - A wait may have no answer yet. The run goes on with what else there is to do. Once nothing is left but waits without an answer, it stops, at a position from which a run goes on later.
 - An outcome that no arm takes stops the run, and is said.
 - Only a wait pauses a run.
 
 ### Work as commands
 
-- A command line runs as `/bin/sh -c` and the line. An argument list runs its program with its arguments, and no shell.
-- A command has the environment of the run, and the values that its state sees.
+- A command line runs as `/bin/sh -c` and the line. An argument list runs its program with its arguments, and no shell. On Unix, each command and answer command runs in its own process group (`process_group(0)`) so timeouts and cancellation terminate the entire process tree.
+- A command has the environment of the run, any base `env` on `Running`, and the values that its state sees (taking precedence), and runs in `dir` when set.
 - A command reads nothing: its input is empty.
 - What a command writes is always kept, as the values of its outcome: `@ok(output, errors)` for exit status 0, and `@fail(status, output, errors)` otherwise. Bytes that are not text are replaced.
 - A program that a signal ended has the status that a shell gives it: 128 and the number of the signal.
 - A program that cannot start fails with 127, an empty output, and why as its errors.
-- Showing: unless it is turned off, what commands write, output and errors, goes to the standard error as it comes.
+- Showing: unless it is turned off, what commands write, output and errors, goes to the standard error as it comes. Single-task steps stay byte-transparent; when more than one work task runs concurrently, lines are automatically prefixed with `[<state>] `. `Running::shell_with` also supports a line-buffered `on_output` hook receiving `(state, Stream, line)` (flushing partial trailing lines on EOF).
 - Logs: with a folder of logs, each run of each state's command writes its output and its errors in `<logs>/<state>/<number>.out` and `.err`, as `logs/verify/todo/look/1.out`. The number is the first one that is free in the folder of the state, from 1.
 - Logs that cannot be written are said, and the command runs.
 - A prefix is an argument list put before every command of a state. With `["time", "-p"]`, a command line runs as `time -p /bin/sh -c '…'`, and an argument list as `time -p` and its arguments. Nothing is pasted into shell code.
@@ -1021,11 +1022,11 @@ publish(
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
 - A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
-- `run` does a whole run from a position. The caller gives it what does the work of a task, and what answers a wait or says that it has no answer yet. It tells how the run stopped, as `Ran`: ended, at a state and with an outcome, or waiting, at a position. It says why the run was `Stopped` otherwise.
+- `run` does a whole run from a position, and `run_with` adds `RunOptions` (work-only `concurrency` and `Cancel`) while passing a `Context` (`cancel`, `concurrent`) to each task. `check_runnable` runs the same pre-run open/missing validation for custom step-by-step callers.
 - `run` does the tasks of machines side by side at the same time, each on a thread of its own. A task that panics makes the run panic.
 - `shell_check` gives what keeps a flat machine from running with commands as its work: the states whose work is data.
-- `Running` says how work is done as commands: `show`, `logs`, `prefix`, `before` and `after`. Its `shell` does the work of a task as a command, between the commands before and after. Its `before` and `after` run those two around a wait. It is data too.
-- `answer` asks a shell command for the answer to a state that waits, for as long as a limit allows.
+- `Running` says how work is done as commands: `show`, `logs`, `prefix`, `before`, `after`, `dir`, and `env`. Its `shell` and `shell_with` (taking `ShellOptions` with `cancel`, `tag`, and line-buffered `on_output` receiving `Stream`) do the work of a task as a command, between the commands before and after. Its `before` and `after` run those two around a wait. `Running` is data too.
+- `answer` and `answer_with` ask a shell command for the answer to a state that waits, for as long as a limit allows, terminating the command's process group on timeout or cancellation.
 - `format` gives the text of a machine file in its layout, or a `ParseError`. `format_module` lays out a `syntax::Module` directly by the same rules, verifying that re-parsing yields an equal tree.
 - `Val` is a value: text, a number, a list, a record or an outcome. `Val::outcome`, `Val::ok` and `Val::fail` make outcomes. `to_json` and `from_json` write and read a value as JSON, where an outcome is `{"kind": "@fail", "values": […]}` and a record `{"record": "Pr", "fields": {…}}`. `text` gives a value as the text that a command finds.
 - The flat machine is made of public parts that a program can read: `Pat` and `PatField` for patterns, `Reading` for a type that a pattern reads, `Bindings` for what a pattern took, `Expr`, `Piece` and `Scope` for the values that are worked out during a run, and `Data` for data with values to fill in.
@@ -1061,6 +1062,9 @@ The keys of the chain:
 | `prefix` | a list of texts | commands run as they are | an argument list put before every command of a state |
 | `before` | text | nothing runs before | a command line run before the work or the wait of each state |
 | `after` | text | nothing runs after | a command line run once that work or wait has ended |
+| `dir` | a path | the working folder | working directory for commands and before/after hooks |
+| `env.<NAME>` | text | no extra environment | base environment variables applied before state values |
+| `concurrency` | a positive integer | unbounded | maximum number of concurrent work tasks (`Wait` tasks are never bounded) |
 
 - A key that is none of these is an error.
 - A path with no root starts at the folder of the file that names it, or at the working folder when an operation names it.
