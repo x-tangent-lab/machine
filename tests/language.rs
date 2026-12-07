@@ -65,11 +65,11 @@ fn refused_with(name: &str, changes: &[Change], start: Option<&str>) -> Vec<Stri
     let arguments = BTreeMap::from([("TICKET".to_owned(), Val::Text("LAN-41".into()))]);
     let program = match Program::load(&entry, &roots) {
         Ok(program) => program,
-        Err(wrong) => return wrong.0,
+        Err(wrong) => return wrong.0.into_iter().map(|d| d.to_string()).collect(),
     };
     match program.flatten(Some(start.unwrap_or("factory")), &arguments) {
-        Ok(flat) => flat.check(),
-        Err(wrong) => wrong.0,
+        Ok(flat) => flat.check().into_iter().map(|d| d.to_string()).collect(),
+        Err(wrong) => wrong.0.into_iter().map(|d| d.to_string()).collect(),
     }
 }
 
@@ -98,7 +98,7 @@ fn names(flat: &Flat, into: &mut Vec<String>) {
 #[test]
 fn the_complete_example_loads_checks_and_names_its_states() {
     let flat = factory();
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
     assert_eq!(flat.start_state(), "drafting");
     let mut all = Vec::new();
     names(&flat, &mut all);
@@ -705,7 +705,7 @@ fn loaded(text: &str, start: &str, arguments: &[(&str, Val)]) -> Flat {
         .map(|(name, value)| ((*name).to_owned(), value.clone()))
         .collect();
     let flat = program.flatten(Some(start), &arguments).unwrap();
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
     flat
 }
 
@@ -1149,7 +1149,7 @@ top -> @ok(Number)
         wrong
             .0
             .iter()
-            .any(|msg| msg.contains("X of consume is a Item")),
+            .any(|d| d.message.contains("X of consume is a Item")),
         "{wrong}"
     );
 
@@ -1171,7 +1171,10 @@ top -> @ok
         .flatten(Some("top"), &BTreeMap::new())
         .unwrap_err();
     assert!(
-        wrong.0.iter().any(|msg| msg.contains("can never match")),
+        wrong
+            .0
+            .iter()
+            .any(|d| d.message.contains("can never match")),
         "{wrong}"
     );
 
@@ -1279,7 +1282,10 @@ top -> @ok([Commit]) | @fail(bad)
             .flatten(Some("top"), &BTreeMap::new())
             .unwrap_err();
         assert!(
-            wrong.0.iter().any(|msg| msg.contains("refers to itself")),
+            wrong
+                .0
+                .iter()
+                .any(|d| d.message.contains("refers to itself")),
             "{cyclic} -> {wrong}"
         );
     }
@@ -1326,7 +1332,7 @@ top -> @ok | @fail(...)
         wrong
             .0
             .iter()
-            .any(|msg| msg.contains("both sides of | give X the same type")),
+            .any(|d| d.message.contains("both sides of | give X the same type")),
         "{wrong}"
     );
 }
@@ -1474,7 +1480,10 @@ top = bad(ok-only)
         .flatten(Some("top"), &BTreeMap::new())
         .unwrap_err();
     assert!(
-        wrong.0.iter().any(|msg| msg.contains("can never match")),
+        wrong
+            .0
+            .iter()
+            .any(|d| d.message.contains("can never match")),
         "{wrong}"
     );
 }
@@ -1635,7 +1644,7 @@ pipeline -> @ok | @fail(...)
         "pipeline",
         &[],
     );
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
 
     // Unnamed sequences disambiguate to `all-1` and `all-2`.
     assert!(flat.states().contains_key("seq/all-1"));
@@ -1750,7 +1759,7 @@ pipeline -> @ok | @fail(...)
         wrong
             .0
             .iter()
-            .any(|m| m.contains("two steps are labeled `one`")),
+            .any(|d| d.message.contains("two steps are labeled `one`")),
         "{:?}",
         wrong.0
     );
@@ -1766,10 +1775,9 @@ pipeline -> @ok | @fail(...)
         .flatten(Some("p"), &BTreeMap::new())
         .unwrap_err();
     assert!(
-        wrong
-            .0
-            .iter()
-            .any(|m| m.contains("a label cannot be placed on a list side by side")),
+        wrong.0.iter().any(|d| d
+            .message
+            .contains("a label cannot be placed on a list side by side")),
         "{:?}",
         wrong.0
     );
@@ -1815,7 +1823,7 @@ top -> @ok | @fail(a-err) | @fail(b-err) | @fail(c-err) | @fail(d-err)
         "top",
         &[],
     );
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
 
     // Step through the N-graph happy path where `b` finishes before `a`:
     // `d` must become active immediately in parallel with `a` while `c` waits.
@@ -1903,7 +1911,7 @@ top -> @ok | @fail(a-failed) | @fail(b-failed)
         "top",
         &[],
     );
-    assert_eq!(positional.check(), Vec::<String>::new());
+    assert!(positional.check().is_empty());
     let found = positional.explore();
     assert!(found.ends.contains_key("^@ok"), "{found:?}");
     assert!(found.ends.contains_key("^@fail(a-failed)"), "{found:?}");
@@ -1968,7 +1976,7 @@ top -> @ok | @fail(a-failed) | @fail(b-failed)
             .flatten(Some("top"), &BTreeMap::new())
             .unwrap_err();
         assert!(
-            wrong.0.iter().any(|m| m.contains(expected)),
+            wrong.0.iter().any(|d| d.message.contains(expected)),
             "{file}: expected `{expected}`, got {:?}",
             wrong.0
         );
@@ -1982,11 +1990,11 @@ fn library_check_all_typed_data_json_negative_numbers_and_record_args() {
     // and type-only files with cyclic types).
     let std_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/std.machine");
     let std_prog = Program::load(&std_path, &[]).unwrap();
-    assert_eq!(std_prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+    assert!(std_prog.check_all(&BTreeMap::new()).is_empty());
 
     let lib_path = fixture().join("factory/lib/github.machine");
     let lib_prog = Program::load(&lib_path, &[]).unwrap();
-    assert_eq!(lib_prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+    assert!(lib_prog.check_all(&BTreeMap::new()).is_empty());
 
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("language")
@@ -2012,7 +2020,8 @@ bad -> @ok
         .unwrap()
         .check_all(&BTreeMap::new());
     assert!(
-        errs.iter().any(|m| m.contains("can go round for ever")),
+        errs.iter()
+            .any(|d| d.message.contains("can go round for ever")),
         "{errs:?}"
     );
 
@@ -2023,7 +2032,7 @@ bad -> @ok
         .unwrap()
         .check_all(&BTreeMap::new());
     assert!(
-        errs.iter().any(|m| m.contains("refers to itself")),
+        errs.iter().any(|d| d.message.contains("refers to itself")),
         "{errs:?}"
     );
 
@@ -2064,7 +2073,7 @@ send(PR: Pr, TAGS: [Text], DELTA: Number = -3) -> @ok
         ),
     ]);
     let flat = prog.flatten(Some("send"), &args).unwrap();
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
     let mut pos = flat.start().unwrap();
     let At::Pending(tasks) = flat.at(&pos) else {
         panic!("pending")
@@ -2131,7 +2140,7 @@ flow(LIMIT = 2m, WAIT_LIMIT = "45s") -> @ok | @fail(timed-out) | @fail(...)
         "flow",
         &[],
     );
-    assert_eq!(flat.check(), Vec::<String>::new());
+    assert!(flat.check().is_empty());
     assert_eq!(flat.states()["first"].limit, Some(Duration::from_secs(120)));
     assert_eq!(
         flat.states()["second"].limit,
@@ -2198,9 +2207,9 @@ work(TIMEOUT) -> @ok | @fail(slow) | @fail(...)
     )
     .unwrap();
     let prog = Program::of(module, &BTreeMap::new()).unwrap();
-    assert_eq!(prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
     let flat_missing = prog.flatten(Some("work"), &BTreeMap::new()).unwrap();
-    assert_eq!(flat_missing.check(), Vec::<String>::new());
+    assert!(flat_missing.check().is_empty());
     assert_eq!(
         flat_missing.check_runnable(),
         Err(Stopped::Missing {
@@ -2217,7 +2226,7 @@ work(TIMEOUT) -> @ok | @fail(slow) | @fail(...)
             .flatten(Some("m"), &BTreeMap::new())
             .unwrap_err();
         assert!(
-            err.0.iter().any(|msg| msg.contains(needle)),
+            err.0.iter().any(|d| d.message.contains(needle)),
             "expected `{needle}` in {err}"
         );
     };
@@ -2342,7 +2351,7 @@ top -> @ok | @fail(a) | @fail(b)
         "top",
         &[],
     );
-    assert_eq!(ff.check(), Vec::<String>::new());
+    assert!(ff.check().is_empty());
     let start = ff.start().unwrap();
     let At::Pending(tasks) = ff.at(&start) else {
         panic!("pending")
@@ -2391,7 +2400,7 @@ top -> @ok(...)
         "top",
         &[],
     );
-    assert_eq!(race_unit.check(), Vec::<String>::new());
+    assert!(race_unit.check().is_empty());
     let pos = race_unit.start().unwrap();
     assert_eq!(race_unit.at(&pos), At::End("^W", &Val::ok()));
 
@@ -2467,7 +2476,7 @@ top -> @ok | @fail(a) | @fail(b) | @fail(c)
         "top",
         &[],
     );
-    assert_eq!(dag_ff.check(), Vec::<String>::new());
+    assert!(dag_ff.check().is_empty());
     let start = dag_ff.start().unwrap();
     // `a` fails while `c` is still running: `b` becomes `@blocked`, and
     // topological left-to-right scanning returns `a`'s root failure `@fail(a)`.
@@ -2504,7 +2513,7 @@ top -> @fail(a) | @fail(b)
         "top",
         &[],
     );
-    assert_eq!(multi_early.check(), Vec::<String>::new());
+    assert!(multi_early.check().is_empty());
     let start = multi_early.start().unwrap();
     let pos = multi_early
         .next(&start, "run/maybe-b/step", &command("", 1, ""))
@@ -2525,7 +2534,7 @@ top -> @fail(a) | @fail(b)
             .flatten(Some("top"), &BTreeMap::new())
             .unwrap_err();
         assert!(
-            err.0.iter().any(|msg| msg.contains(needle)),
+            err.0.iter().any(|d| d.message.contains(needle)),
             "expected `{needle}` in {err}"
         );
     };

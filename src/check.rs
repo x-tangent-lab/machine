@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::load::Diagnostic;
 use crate::syntax::Head;
 use crate::{Does, Flat, To, Val};
 
@@ -16,9 +17,9 @@ use crate::{Does, Flat, To, Val};
 type Node<'a> = (&'a str, bool);
 
 impl Flat {
-    /// What is wrong with the machine, each with the names involved: none
+    /// What is wrong with the machine, each with the state involved: none
     /// for a machine whose every run ends.
-    pub fn check(&self) -> Vec<String> {
+    pub fn check(&self) -> Vec<Diagnostic> {
         let mut wrong = Vec::new();
         for (name, step) in &self.states {
             let reachable = self.reach((name, false));
@@ -26,14 +27,20 @@ impl Flat {
                 .iter()
                 .any(|(state, _)| matches!(self.states[*state].does, Does::End {}));
             if !ends {
-                wrong.push(format!("no run ends from the state `{name}`"));
+                wrong.push(Diagnostic::at_state(
+                    name,
+                    format!("no run ends from the state `{name}`"),
+                ));
             }
             if let Does::Parallel(branches) = &step.does {
                 for (index, branch) in branches.iter().enumerate() {
                     for &dep in &branch.after {
                         if dep >= index {
-                            wrong.push(format!(
-                                "branch {index} of `{name}` has an invalid dependency on branch {dep}"
+                            wrong.push(Diagnostic::at_state(
+                                name,
+                                format!(
+                                    "branch {index} of `{name}` has an invalid dependency on branch {dep}"
+                                ),
                             ));
                         }
                     }
@@ -73,8 +80,11 @@ impl Flat {
                         .is_some_and(|call| circle.contains(&(call, false)));
                     if !enters_again {
                         if self.past((name, false), &cut).is_err() {
-                            wrong.push(format!(
-                                "the cap of `{name}` leads round to capped states only, through their `@exhausted` arms"
+                            wrong.push(Diagnostic::at_state(
+                                *name,
+                                format!(
+                                    "the cap of `{name}` leads round to capped states only, through their `@exhausted` arms"
+                                ),
                             ));
                         }
                         cut.insert(name);
@@ -84,8 +94,11 @@ impl Flat {
             }
             if !more {
                 let state = circles[0].iter().next().map_or("", |(state, _)| state);
-                wrong.push(format!(
-                    "a loop through `{state}` can go round for ever: it passes no cap of a machine that keeps running all along it"
+                wrong.push(Diagnostic::at_state(
+                    state,
+                    format!(
+                        "a loop through `{state}` can go round for ever: it passes no cap of a machine that keeps running all along it"
+                    ),
                 ));
                 break;
             }

@@ -118,12 +118,20 @@ fn conformance_check() {
                     vec![err]
                 } else {
                     match Program::of(entry, &parsed_modules) {
-                        Err(refusals) => refusals.0,
+                        Err(refusals) => refusals.0.into_iter().map(|d| d.to_string()).collect(),
                         Ok(program) => match v.start.as_deref() {
-                            None => program.check_all(&v.args),
+                            None => program
+                                .check_all(&v.args)
+                                .into_iter()
+                                .map(|d| d.to_string())
+                                .collect(),
                             Some(start) => match program.flatten(Some(start), &v.args) {
-                                Err(refusals) => refusals.0,
-                                Ok(flat) => flat.check(),
+                                Err(refusals) => {
+                                    refusals.0.into_iter().map(|d| d.to_string()).collect()
+                                }
+                                Ok(flat) => {
+                                    flat.check().into_iter().map(|d| d.to_string()).collect()
+                                }
                             },
                         },
                     }
@@ -220,7 +228,7 @@ fn conformance_step() {
         let compiled = program
             .flatten(Some(&vector.start), &vector.args)
             .unwrap_or_else(|e| panic!("[{}] flatten failed: {e}", vector.name));
-        assert_eq!(compiled.check(), Vec::<String>::new(), "[{}]", vector.name);
+        assert!(compiled.check().is_empty(), "[{}]", vector.name);
         assert_eq!(
             serde_json::to_value(&compiled).unwrap(),
             vector.flat,
@@ -231,7 +239,7 @@ fn conformance_step() {
         // 2. Standalone IR runtime check: deserialize golden Flat JSON directly
         // and execute every trace against it.
         let flat: Flat = serde_json::from_value(vector.flat).unwrap();
-        assert_eq!(flat.check(), Vec::<String>::new());
+        assert!(flat.check().is_empty());
         assert_eq!(flat.check_runnable(), Ok(()));
 
         for trace in &vector.traces {
@@ -307,7 +315,7 @@ fn conformance_explore() {
         let flat = program
             .flatten(Some(&v.start), &v.args)
             .unwrap_or_else(|e| panic!("[{}] flatten failed: {e}", v.name));
-        assert_eq!(flat.check(), Vec::<String>::new(), "[{}]", v.name);
+        assert!(flat.check().is_empty(), "[{}]", v.name);
         let found = flat.explore();
         assert_eq!(found, v.expected, "[{}] exploration", v.name);
     }

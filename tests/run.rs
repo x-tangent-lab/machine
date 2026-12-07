@@ -515,7 +515,7 @@ retry-ff -> @ok(exhausted) | @fail(...)
     };
     let run_flat = |start: &str| {
         let flat = prog.flatten(Some(start), &BTreeMap::new()).unwrap();
-        assert_eq!(flat.check(), Vec::<String>::new());
+        assert!(flat.check().is_empty());
         flat.run_with(
             flat.start().unwrap(),
             &RunOptions::default(),

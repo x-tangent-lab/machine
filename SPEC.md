@@ -1047,10 +1047,10 @@ publish(
 - `Program::load` loads an entry file and the modules that it imports, from the folder of the entry, then from each root that it is given, in their order.
 - `Program::of` loads a program that is built in code: its entry, and the modules that it may import, under the paths that their files would have from the folder of the entry, as `checks.machine`.
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
-- `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all refusals and `Flat::check` errors so standalone `.machine` library files can be validated without a dummy entry wrapper.
-- Loading and flattening give `Refusals` when anything is wrong: the list of what is wrong, each with its file and line.
+- `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all `Diagnostic`s from loading/flattening and `Flat::check` so standalone `.machine` library files can be validated without a dummy entry wrapper.
+- Loading and flattening give `Refusals` when anything is wrong: a list of structured `Diagnostic` values (`file`, `line`, `state`, `message`), each formatting as `file:line: message` (or `message`) and serializing cleanly to JSON.
 - `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
-- `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
+- `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is.
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
 - A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, its entry count, and its optional `limit`, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.

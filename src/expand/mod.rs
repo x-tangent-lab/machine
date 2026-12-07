@@ -19,7 +19,7 @@ use humantime_serde::re::humantime;
 use serde_json::Value;
 
 use crate::explore::samples;
-use crate::load::{Name, Program, Refusals};
+use crate::load::{Diagnostic, Name, Program, Refusals};
 use crate::syntax::{
     Argument, Body, Definition, Head, Limit, Literal, MachineDefinition, Parameter, Place, Rename,
     Step as Written, Term, TypeBody, TypeDefinition, TypeExpression, TypeField,
@@ -51,7 +51,7 @@ impl Program {
         }
         let flat = expanding.entry(start, arguments);
         expanding.unused();
-        let wrong: Vec<String> = expanding.wrong.into_iter().collect();
+        let wrong: Vec<Diagnostic> = expanding.wrong.into_iter().collect();
         match flat {
             Some(flat) if wrong.is_empty() => Ok(flat),
             _ => Err(Refusals(wrong)),
@@ -61,8 +61,8 @@ impl Program {
     /// Flattens and checks every top-level machine (and every top-level type)
     /// defined in the entry file, returning all refusals and `Flat::check`
     /// errors. Useful for validating standalone `.machine` library files.
-    pub fn check_all(&self, arguments: &BTreeMap<String, Val>) -> Vec<String> {
-        let mut wrong: BTreeSet<String> = BTreeSet::new();
+    pub fn check_all(&self, arguments: &BTreeMap<String, Val>) -> Vec<Diagnostic> {
+        let mut wrong: BTreeSet<Diagnostic> = BTreeSet::new();
         let entry = &self.modules[self.entry];
         let mut machines = Vec::new();
         let mut types = Vec::new();
@@ -290,7 +290,7 @@ enum Callee<'p> {
 /// An expansion under way.
 struct Expanding<'p> {
     program: &'p Program,
-    wrong: BTreeSet<String>,
+    wrong: BTreeSet<Diagnostic>,
     /// The states of each flat machine under way: the innermost last.
     flats: Vec<BTreeMap<String, Step>>,
     /// Where types are being read, for messages.
@@ -329,8 +329,7 @@ impl<'p> Expanding<'p> {
 
     fn refuse(&mut self, module: usize, place: Place, message: impl Into<String>) {
         let file = self.file(module).to_owned();
-        self.wrong
-            .insert(format!("{file}:{}: {}", place.line, message.into()));
+        self.wrong.insert(Diagnostic::at(file, place.line, message));
     }
 
     fn states(&mut self) -> &mut BTreeMap<String, Step> {
@@ -575,17 +574,18 @@ impl<'p> Expanding<'p> {
                 .find(|machine| machine.name == name),
             None if machines.len() == 1 => Some(machines[0]),
             None => {
-                self.wrong.insert(format!(
-                    "{file}: holds several machines, and nothing says which to start"
+                self.wrong.insert(Diagnostic::in_file(
+                    file,
+                    "holds several machines, and nothing says which to start",
                 ));
                 return None;
             }
         };
         let Some(machine) = machine else {
-            self.wrong.insert(format!(
+            self.wrong.insert(Diagnostic::plain(format!(
                 "no machine {} in {file}",
                 start.unwrap_or_default()
-            ));
+            )));
             return None;
         };
         let mut scope = Scope {
