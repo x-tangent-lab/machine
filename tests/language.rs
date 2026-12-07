@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use machine::syntax::Head;
-use machine::{At, Doing, Flat, Program, Ran, Val};
+use machine::{At, Does, Doing, Flat, Program, Ran, Val};
 
 /// The folder of the fixture: `factory/` and `shared/`.
 fn fixture() -> PathBuf {
@@ -624,9 +624,9 @@ fn each_refusal_is_said_with_its_file_and_line() {
             vec![Replace(
                 "lib/checks/rust.machine",
                 "quick = all(build & clippy)",
-                "quick = all(build & build)",
+                "quick = all(one: build & one: clippy)",
             )],
-            "two states would be named",
+            "two steps are labeled `one`",
         ),
         (
             "list-in-sequence",
@@ -1589,4 +1589,184 @@ top -> @ok(...) | @fail(none)
     assert!(many_found.untaken.is_empty(), "{many_found:?}");
     assert!(many_found.refused.is_empty(), "{many_found:?}");
     assert!(!many_found.cut_short, "{many_found:?}");
+}
+
+#[test]
+fn sibling_disambiguation_and_explicit_labels_avoid_collisions() {
+    // Colliding unnamed siblings in sequences and parallel lists get
+    // deterministic `-1`, `-2` suffixes (skipping taken names), anonymous
+    // parallel branches get `1`, `2`, and cap resets stay scoped per call.
+    let flat = loaded(
+        r#"
+use std: all
+
+step(NAME) = $ echo "$NAME"
+a = $ echo a
+b = $ echo b
+c = $ echo c
+d = $ echo d
+step-1 = $ echo literal-one
+
+retry -> @ok | @fail(gave-up)
+  try[2]: $ flaky
+    @ok                         -> ^@ok
+    @exhausted                  -> ^@fail(gave-up)
+    @fail                       -> try
+
+pipeline -> @ok | @fail(...)
+  @fail as F                    -> ^F
+
+  seq: all(a & b), all(c & d)
+    @ok                         -> par-anon
+  par-anon: all((a, b) & (c, d) & () & ())
+    @ok                         -> par-dup
+  par-dup: all(step(x) & step(y) & step-1)
+    @ok                         -> labeled
+  labeled: first: all(a & b), second: all(c & d)
+    @ok                         -> labeled-par
+  labeled-par: all(frontend: (a, b) & backend: (a, b))
+    @ok                         -> retries
+  retries[2]: retry, retry
+    @ok                         -> ^@ok
+    @exhausted                  -> ^@fail(all-failed)
+    @fail                       -> retries
+"#,
+        "pipeline",
+        &[],
+    );
+    assert_eq!(flat.check(), Vec::<String>::new());
+
+    // Unnamed sequences disambiguate to `all-1` and `all-2`.
+    assert!(flat.states().contains_key("seq/all-1"));
+    assert!(flat.states().contains_key("seq/all-2"));
+    // Explicit labels name their states directly.
+    assert!(flat.states().contains_key("labeled/first"));
+    assert!(flat.states().contains_key("labeled/second"));
+    // Anonymous parallel branches get `1`, `2`, `3`, `4`.
+    let Does::Parallel(anon_branches) = &flat.states()["par-anon/all/run"].does else {
+        panic!("parallel")
+    };
+    let anon_names: Vec<&str> = anon_branches.iter().map(|b| b.start_state()).collect();
+    assert_eq!(
+        anon_names,
+        [
+            "par-anon/all/run/1/a",
+            "par-anon/all/run/2/c",
+            "par-anon/all/run/3",
+            "par-anon/all/run/4",
+        ]
+    );
+    // Colliding unnamed `step` skips already-taken `step-1` -> `step-2`, `step-3`.
+    let Does::Parallel(dup_branches) = &flat.states()["par-dup/all/run"].does else {
+        panic!("parallel")
+    };
+    let dup_names: Vec<&str> = dup_branches.iter().map(|b| b.start_state()).collect();
+    assert_eq!(
+        dup_names,
+        [
+            "par-dup/all/run/step-2",
+            "par-dup/all/run/step-3",
+            "par-dup/all/run/step-1",
+        ]
+    );
+    // Explicit labels inside parallel branches keep exact names.
+    let Does::Parallel(labeled_branches) = &flat.states()["labeled-par/all/run"].does else {
+        panic!("parallel")
+    };
+    let labeled_starts: Vec<&str> = labeled_branches.iter().map(|b| b.start_state()).collect();
+    assert_eq!(
+        labeled_starts,
+        [
+            "labeled-par/all/run/frontend/a",
+            "labeled-par/all/run/backend/a",
+        ]
+    );
+
+    // Stepping `retries` verifies independent per-call visit counters and
+    // cap resets on `retries/retry-1` and `retries/retry-2`.
+    let mut pos = flat.start().unwrap();
+    // Skip straight through seq..labeled-par by stepping every pending task with @ok.
+    loop {
+        match flat.at(&pos) {
+            At::End(_, _) => panic!("ended before retries"),
+            At::Pending(tasks) => {
+                if tasks[0].state.starts_with("retries/") {
+                    break;
+                }
+                for task in tasks {
+                    pos = flat.next(&pos, &task.state, &Val::ok()).unwrap();
+                }
+            }
+        }
+    }
+    // First retry fails once, succeeds on 2nd try; second retry fails twice -> @exhausted -> loops `retries`.
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending")
+    };
+    assert_eq!(tasks[0].state, "retries/retry-1/try");
+    pos = flat
+        .next(&pos, "retries/retry-1/try", &Val::fail())
+        .unwrap();
+    pos = flat.next(&pos, "retries/retry-1/try", &Val::ok()).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending")
+    };
+    assert_eq!(tasks[0].state, "retries/retry-2/try");
+    pos = flat
+        .next(&pos, "retries/retry-2/try", &Val::fail())
+        .unwrap();
+    pos = flat
+        .next(&pos, "retries/retry-2/try", &Val::fail())
+        .unwrap();
+    // Second retry exhausted -> retries loops back to retries/retry-1/try with fresh visits (entry == 1).
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending")
+    };
+    assert_eq!(tasks[0].state, "retries/retry-1/try");
+    assert_eq!(tasks[0].entry, 1);
+
+    // Duplicate explicit labels in a sequence or parallel list are refused,
+    // and labeling a bare `&` list is refused.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("language")
+        .join("label-refusals");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dup_seq = dir.join("dup-seq.machine");
+    fs::write(
+        &dup_seq,
+        "a = $ true\nb = $ true\nc = $ true\nd = $ true\np = one: (a, b), one: (c, d)\n",
+    )
+    .unwrap();
+    let wrong = Program::load(&dup_seq, &[])
+        .unwrap()
+        .flatten(Some("p"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong
+            .0
+            .iter()
+            .any(|m| m.contains("two steps are labeled `one`")),
+        "{:?}",
+        wrong.0
+    );
+
+    let side_lbl = dir.join("side-label.machine");
+    fs::write(
+        &side_lbl,
+        "use std: all\na = $ true\nb = $ true\np = all(both: (a & b))\n",
+    )
+    .unwrap();
+    let wrong = Program::load(&side_lbl, &[])
+        .unwrap()
+        .flatten(Some("p"), &BTreeMap::new())
+        .unwrap_err();
+    assert!(
+        wrong
+            .0
+            .iter()
+            .any(|m| m.contains("a label cannot be placed on a list side by side")),
+        "{:?}",
+        wrong.0
+    );
 }

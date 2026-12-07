@@ -605,9 +605,11 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - A call with items adds each item after the name of the machine: `checks/all/run/check/build/run`.
 - A machine parameter adds nothing: the machine that it was given is named. A machine written in place adds nothing either.
 - A state that calls stays a state of the flat machine: it starts what it calls, and takes the outcome that the end of what it called gives. A machine with states that is copied in has such a state too, under the name of the call, as `checks/all`.
+- An expression in a sequence or a parallel list may take an explicit lowercase label, as `first: all(a & b)` or `frontend: (build, test)`, naming its states under that label (`first/run`, `frontend/build`). Items (`unit: "--lib"`) remain distinct because their right-hand side is quoted text.
+- Unnamed siblings that would share a name in a sequence or a parallel list are disambiguated in source order with `-1`, `-2`, … (skipping any name already taken by another sibling); anonymous sequences or `()` in a parallel list take `1`, `2`, …. Non-colliding sibling names are unchanged.
 - An end of the machine that starts is named `^` and what its arm writes after it: `^@ok`, `^@fail(given-up)`, `^F`.
 - Each machine that runs side by side is a flat machine of its own, held by the state that runs them. Its end is named after it, with `/^`.
-- Two states that would have one name are refused.
+- Duplicate explicit labels in one sequence or parallel list, or two states that would still come to one name, are refused.
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
 - A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
 - With what it does, a state holds the new names of its outcomes, its arms as they are written, its cap, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
@@ -767,7 +769,10 @@ Lists:
 | --- | --- |
 | "in a sequence, a list side by side is not a success: join it with all or any" | machines side by side stand in a sequence |
 | "a list side by side stands where one machine is expected: join it with all or any" | machines side by side stand where one machine is expected |
-| "two states would be named `verify/todo`" | two machines of a list, or two states, come to one name |
+| "a label cannot be placed on another label" | a label wraps another label directly |
+| "a label cannot be placed on a list side by side: label each machine or join them with all or any" | a label wraps a `&` list directly |
+| "two steps are labeled `first`" | two siblings in one sequence or parallel list share an explicit label |
+| "two states would be named `verify/todo`" | two states come to one name |
 
 States and caps:
 

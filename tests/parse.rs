@@ -407,4 +407,37 @@ fn what_cannot_be_read_is_said_with_its_line() {
     let wrong = refused("a = $ echo hi \\\n\nb = $ true\n");
     assert_eq!(wrong.line, 1);
     assert!(wrong.message.contains("nothing on the next line"));
+    // Nested labels are refused while `name: "text"` stays an item and
+    // `name: expr` parses as a labeled machine expression.
+    let wrong = refused("a = one: two: build\n");
+    assert_eq!(wrong.line, 1);
+    assert!(
+        wrong
+            .message
+            .contains("label cannot be placed on another label")
+    );
+    let parsed_labels = parse(
+        "pipeline = first: all(a & b), second: all(c & d)\nboth = all(frontend: (build, test) & backend: (build, test))\nitems = run(FLAG = unit: \"--lib\")\n",
+    )
+    .unwrap();
+    let Body::Step(Step::Run(Term::Sequence(seq))) = &machine(&parsed_labels, "pipeline").body
+    else {
+        panic!("sequence")
+    };
+    assert!(matches!(&seq[0], Term::Labeled { label, .. } if label == "first"));
+    assert!(matches!(&seq[1], Term::Labeled { label, .. } if label == "second"));
+    let Body::Step(Step::Run(Term::Name {
+        arguments: Some(args),
+        ..
+    })) = &machine(&parsed_labels, "items").body
+    else {
+        panic!("items call")
+    };
+    assert!(matches!(
+        &args[0],
+        Argument::Named {
+            given: Term::Item { name, text },
+            ..
+        } if name == "unit" && text == "--lib"
+    ));
 }
