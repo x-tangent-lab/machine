@@ -272,4 +272,14 @@ check = all(
 ";
     assert_eq!(format(dag).unwrap(), dag);
     assert_eq!(format_module(&parse(dag).unwrap()).unwrap(), dag);
+
+    // Negative integer literals round-trip through format and format_module.
+    let neg = "\
+offset(N: Number = -5) -> @ok(-1) | @fail(-2)
+  step: $ echo \"$N\"
+    @fail(-1, ...)              -> ^@fail(-2)
+    @                           -> ^@ok(-1)
+";
+    assert_eq!(format(neg).unwrap(), neg);
+    assert_eq!(format_module(&parse(neg).unwrap()).unwrap(), neg);
 }

@@ -684,4 +684,67 @@ par = all(a & b)
             );
         }
     }
+
+    /// `machine check` checks every top-level machine in a multi-machine
+    /// library when `start` is omitted, and CLI `arg.*` passes TOML arrays and
+    /// tables into `[T]` and record parameters.
+    #[test]
+    fn cli_check_all_libraries_and_toml_list_record_args() {
+        let dir = scratch("cli-check-all-and-args");
+        let lib = dir.join("lib.machine");
+        fs::write(
+            &lib,
+            r#"
+good-one = $ true
+good-two -> @ok | @fail
+  run: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+"#,
+        )
+        .unwrap();
+        let entry = format!("entry={}", lib.display());
+        let ok = machine_bin(&["check", &entry], None);
+        assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+
+        // `flatten` without `start` on a multi-machine file still requires `start`.
+        let needs_start = machine_bin(&["flatten", &entry], None);
+        assert_eq!(needs_start.status.code(), Some(1), "{needs_start:?}");
+
+        // TOML file supplying a list and a record table via `arg.*`.
+        let flow = dir.join("flow.machine");
+        fs::write(
+            &flow,
+            r#"
+type Pr = (number: Number, url: Text)
+
+show(PR: Pr, TAGS: [Text]) -> @ok
+  run: ["printf", "%s:%s", "{{PR.number}}", "{{TAGS}}"]
+    @ok                         -> ^@ok
+    @fail                       -> ^@ok
+"#,
+        )
+        .unwrap();
+        let toml = dir.join("flow.toml");
+        fs::write(
+            &toml,
+            r#"
+entry = "flow.machine"
+start = "show"
+
+[arg]
+TAGS = ["ci", "release"]
+
+[arg.PR]
+number = 7
+url = "https://example.test/7"
+"#,
+        )
+        .unwrap();
+        let out = machine_bin(&["run", toml.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // `{{TAGS}}` splats in `Work::Arguments` -> printf "%s:%s" 7 ci release -> "7:cirelease:"
+        assert!(stdout.contains("7:ci"), "{stdout}");
+    }
 }

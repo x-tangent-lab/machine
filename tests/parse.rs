@@ -471,4 +471,25 @@ fn what_cannot_be_read_is_said_with_its_line() {
     assert!(wrong.message.contains("predecessor"));
     let wrong = refused("a = c < b < a\n");
     assert_eq!(wrong.line, 1);
+
+    // Negative integer literals work in defaults, types, and patterns, while
+    // negative caps and negative durations are refused.
+    let neg = parse(
+        "offset(N: Number = -5) -> @ok(-1) | @fail(-9223372036854775808)\n  step: $ echo \"$N\"\n    @fail(-1, ...) -> ^@fail(-9223372036854775808)\n    @ -> ^@ok(-1)\n",
+    )
+    .unwrap();
+    let off = machine(&neg, "offset");
+    assert!(matches!(
+        &off.parameters[0],
+        Parameter::Value {
+            default: Some(Term::Number(-5)),
+            ..
+        }
+    ));
+    let wrong = refused("a -> @ok\n  b[-1]: $ true\n    @ok -> ^@ok\n");
+    assert_eq!(wrong.line, 2);
+    assert!(wrong.message.contains("whole number"));
+    let wrong = refused("a = f(-10m)\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("not a whole number"));
 }

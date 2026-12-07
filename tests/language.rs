@@ -1973,3 +1973,134 @@ top -> @ok | @fail(a-failed) | @fail(b-failed)
         );
     }
 }
+
+#[test]
+fn library_check_all_typed_data_json_negative_numbers_and_record_args() {
+    // 1. `Program::check_all` checks every top-level machine and type in a
+    // standalone library file (including `std.machine`, multi-machine files,
+    // and type-only files with cyclic types).
+    let std_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/std.machine");
+    let std_prog = Program::load(&std_path, &[]).unwrap();
+    assert_eq!(std_prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+
+    let lib_path = fixture().join("factory/lib/github.machine");
+    let lib_prog = Program::load(&lib_path, &[]).unwrap();
+    assert_eq!(lib_prog.check_all(&BTreeMap::new()), Vec::<String>::new());
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("language")
+        .join("check-all");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Multi-machine library where the second machine has an unbounded loop.
+    let bad_lib = dir.join("bad-lib.machine");
+    fs::write(
+        &bad_lib,
+        r#"
+good = $ true
+
+bad -> @ok
+  spin: $ true
+    @ok                         -> spin
+    @fail                       -> ^@ok
+"#,
+    )
+    .unwrap();
+    let errs = Program::load(&bad_lib, &[])
+        .unwrap()
+        .check_all(&BTreeMap::new());
+    assert!(
+        errs.iter().any(|m| m.contains("can go round for ever")),
+        "{errs:?}"
+    );
+
+    // Type-only library file catches cyclic type definitions.
+    let bad_types = dir.join("bad-types.machine");
+    fs::write(&bad_types, "type Loop = (next: Loop)\n").unwrap();
+    let errs = Program::load(&bad_types, &[])
+        .unwrap()
+        .check_all(&BTreeMap::new());
+    assert!(
+        errs.iter().any(|m| m.contains("refers to itself")),
+        "{errs:?}"
+    );
+
+    // 2. Standalone `"{{EXPR}}"` inside `Work::Data` / `Wait` emits native JSON
+    // types (number, array, plain record object), while embedded `"PR #{{N}}"`
+    // stays a string, negative literals work, and record/list entry args are
+    // validated and converted via `Reading`.
+    let data_file = dir.join("data.machine");
+    fs::write(
+        &data_file,
+        r#"
+type Pr = (number: Number, url: Text)
+
+send(PR: Pr, TAGS: [Text], DELTA: Number = -3) -> @ok
+  work: {
+      "pr": "{{PR}}",
+      "num": "{{PR.number}}",
+      "tags": "{{TAGS}}",
+      "delta": "{{DELTA}}",
+      "title": "PR #{{PR.number}} ({{DELTA}})"
+    }
+    @ok                         -> ask
+    *                           -> ask
+  ask: ? {"pr": "{{PR}}", "count": "{{DELTA}}"}
+    *                           -> ^@ok
+"#,
+    )
+    .unwrap();
+    let prog = Program::load(&data_file, &[]).unwrap();
+    let args = BTreeMap::from([
+        (
+            "PR".to_owned(),
+            Val::Text(r#"{"number": 42, "url": "https://example.test/42"}"#.into()),
+        ),
+        (
+            "TAGS".to_owned(),
+            Val::List(vec![Val::Text("ci".into()), Val::Text("release".into())]),
+        ),
+    ]);
+    let flat = prog.flatten(Some("send"), &args).unwrap();
+    assert_eq!(flat.check(), Vec::<String>::new());
+    let mut pos = flat.start().unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending")
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({
+            "pr": {"number": 42, "url": "https://example.test/42"},
+            "num": 42,
+            "tags": ["ci", "release"],
+            "delta": -3,
+            "title": "PR #42 (-3)",
+        }))
+    );
+    pos = flat.next(&pos, "work", &Val::ok()).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("pending wait")
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Wait {
+            about: serde_json::json!({
+                "pr": {"number": 42, "url": "https://example.test/42"},
+                "count": -3,
+            }),
+            limit: None,
+            answers: Vec::new(),
+        }
+    );
+
+    // Invalid record field type in entry argument is refused.
+    let bad_args = BTreeMap::from([
+        (
+            "PR".to_owned(),
+            Val::Text(r#"{"number": "nope", "url": "https://example.test/42"}"#.into()),
+        ),
+        ("TAGS".to_owned(), Val::List(vec![Val::Text("ci".into())])),
+    ]);
+    assert!(prog.flatten(Some("send"), &bad_args).is_err());
+}
