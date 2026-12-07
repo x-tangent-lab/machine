@@ -1049,7 +1049,7 @@ publish(
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all refusals and `Flat::check` errors so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: the list of what is wrong, each with its file and line.
-- `Flat` is the flat machine. It is data, written and read as JSON. It gives its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `Flat` is the flat machine. It is data, written and read as JSON. It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
@@ -1062,7 +1062,10 @@ publish(
 - `format` gives the text of a machine file in its layout, or a `ParseError`. `format_module` lays out a `syntax::Module` directly by the same rules, verifying that re-parsing yields an equal tree.
 - `Val` is a value: text, a number, a list, a record or an outcome. `Val::outcome`, `Val::ok` and `Val::fail` make outcomes. `to_json` and `from_json` write and read a value as JSON, where an outcome is `{"kind": "@fail", "values": […]}` and a record `{"record": "Pr", "fields": {…}}`. `text` gives a value as the text that a command finds.
 - The flat machine is made of public parts that a program can read: `Pat` and `PatField` for patterns, `Reading` for a type that a pattern reads, `Bindings` for what a pattern took, `Expr`, `Piece` and `Scope` for the values that are worked out during a run, and `Data` for data with values to fill in.
-- The crate has one feature, `command`, which is on by default. It builds the `machine` command, and brings in the `clic` crate. Without it, the crate is the library alone.
+- The crate has two features:
+  - With no features (`default-features = false`), it builds the pure, platform-independent core (`parse`, `syntax`, `Program::of`, `flatten`, `check_all`, `Flat`, `check`, `check_runnable`, `shell_check`, `explore`, `graph`, `start`/`at`/`next`, `format`, `format_module`, and `Val`), with zero OS, filesystem, thread, or shell dependencies; it compiles cleanly on `wasm32-unknown-unknown`.
+  - `run` adds filesystem module loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`, `RunOptions`, `Context`, `Cancel`, `Ran`), and shell command work/wait execution (`Running`, `ShellOptions`, `Stream`, `OutputHook`, `answer`, `answer_with`).
+  - `command` (on by default, implies `run`) builds the `machine` command and brings in the `clic` crate.
 
 ## The command
 

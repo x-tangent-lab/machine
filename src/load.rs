@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(feature = "run")]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +57,7 @@ pub(crate) enum Name {
 /// Where modules are read from: files under roots, or modules that a
 /// program built, under the paths their files would have.
 enum Source<'a> {
+    #[cfg(feature = "run")]
     Disk,
     Memory(&'a BTreeMap<PathBuf, Module>),
 }
@@ -63,6 +65,7 @@ enum Source<'a> {
 impl Source<'_> {
     fn is_module(&self, path: &Path) -> bool {
         match self {
+            #[cfg(feature = "run")]
             Source::Disk => path.is_file(),
             Source::Memory(modules) => modules.contains_key(path),
         }
@@ -70,6 +73,7 @@ impl Source<'_> {
 
     fn is_folder(&self, path: &Path) -> bool {
         match self {
+            #[cfg(feature = "run")]
             Source::Disk => path.is_dir(),
             Source::Memory(modules) => modules
                 .keys()
@@ -79,6 +83,7 @@ impl Source<'_> {
 
     fn read(&self, path: &Path) -> Result<Module, String> {
         match self {
+            #[cfg(feature = "run")]
             Source::Disk => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -92,7 +97,10 @@ impl Source<'_> {
 /// A path as messages show it: from the folder the command works in, when
 /// it is under it.
 fn shown(path: &Path) -> String {
+    #[cfg(feature = "run")]
     let here = std::env::current_dir().ok();
+    #[cfg(not(feature = "run"))]
+    let here: Option<PathBuf> = None;
     let path = here
         .as_deref()
         .and_then(|here| path.strip_prefix(here).ok())
@@ -111,6 +119,7 @@ struct Roots(Vec<PathBuf>);
 impl Program {
     /// Loads the program of an entry file: the file, and the modules it
     /// imports, from its folder, then from each root in its order.
+    #[cfg(feature = "run")]
     pub fn load(entry: &Path, roots: &[PathBuf]) -> Result<Program, Refusals> {
         let folder = entry.parent().map(Path::to_owned).unwrap_or_default();
         let mut all = vec![folder];
@@ -174,6 +183,7 @@ impl<'a> Loading<'a> {
     /// Loads the module of a file, once, and the modules it imports.
     fn module(&mut self, path: &Path) -> Result<usize, String> {
         let key = match &self.source {
+            #[cfg(feature = "run")]
             Source::Disk => fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
             Source::Memory(_) => path.to_owned(),
         };

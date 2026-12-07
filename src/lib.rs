@@ -1,4 +1,8 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "run", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "run"),
+    doc = "Pure platform-independent core of `machine` (enable the `run` feature for filesystem loading and command execution)."
+)]
 
 mod check;
 mod expand;
@@ -8,6 +12,7 @@ mod layout;
 mod load;
 mod parse;
 mod print;
+#[cfg(feature = "run")]
 mod run;
 pub mod syntax;
 mod types;
@@ -25,13 +30,15 @@ pub use crate::layout::format;
 pub use crate::load::{Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
 pub use crate::print::format_module;
+#[cfg(feature = "run")]
 pub use crate::run::{
-    Cancel, Context, OutputHook, Ran, RunOptions, Running, ShellOptions, Stopped, Stream, answer,
+    Cancel, Context, OutputHook, Ran, RunOptions, Running, ShellOptions, Stream, answer,
     answer_with,
 };
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
 /// Visit-count maps along a pending task's active position chain.
+#[cfg(feature = "run")]
 pub(crate) type VisitChain = Vec<BTreeMap<String, u32>>;
 
 /// A machine with every call copied in where it is made: what is checked,
@@ -302,12 +309,62 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Why a whole run stopped before its end, or why a flat machine cannot run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// An outcome that the run could not take.
+    Refused(Refused),
+    /// A machine that the run was not given, which no run can do.
+    Open(String),
+    /// A state whose work uses a value that the run was not given.
+    Missing { state: String, value: String },
+    /// The run was cancelled before reaching an end, at its last consistent
+    /// position.
+    Cancelled(Box<Position>),
+}
+
+impl From<Refused> for Stopped {
+    fn from(refused: Refused) -> Stopped {
+        Stopped::Refused(refused)
+    }
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Stopped::Refused(refused) => refused.fmt(formatter),
+            Stopped::Open(state) => write!(
+                formatter,
+                "the state `{state}` is a machine that the run was not given"
+            ),
+            Stopped::Missing { state, value } => write!(
+                formatter,
+                "the state `{state}` uses `{value}`, which the run does not give"
+            ),
+            Stopped::Cancelled(_) => write!(formatter, "the run was cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 /// How many moves one step of a run may make at most, through calls and
 /// ends, before it is refused as a circle: no machine that `check` passed
 /// comes near.
 const MOVES: usize = 100_000;
 
 impl Flat {
+    /// The name of the machine that this flat machine was built from.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// The item that this flat machine runs for, when it is a branch of a
+    /// state with items.
+    pub fn item(&self) -> Option<&str> {
+        self.item.as_deref()
+    }
+
     /// The state that the machine starts in.
     pub fn start_state(&self) -> &str {
         &self.start
@@ -316,6 +373,56 @@ impl Flat {
     /// Its states, by their names.
     pub fn states(&self) -> &BTreeMap<String, Step> {
         &self.states
+    }
+
+    /// Checks that every state (and parallel branch) of this flat machine can
+    /// be run: no state is open (missing a machine argument) or misses a value.
+    pub fn check_runnable(&self) -> Result<(), Stopped> {
+        match self.unrunnable() {
+            Some(stopped) => Err(stopped),
+            None => Ok(()),
+        }
+    }
+
+    /// Why no run can do the machine: its first state, or that of one of
+    /// its branches, that is a machine the run was not given, or that
+    /// misses a value.
+    fn unrunnable(&self) -> Option<Stopped> {
+        self.states.iter().find_map(|(name, step)| {
+            if let Some(value) = step.missing.first() {
+                let state = name.clone();
+                let value = value.clone();
+                return Some(Stopped::Missing { state, value });
+            }
+            match &step.does {
+                Does::Open {} => Some(Stopped::Open(name.clone())),
+                Does::Parallel(branches) => {
+                    branches.iter().find_map(|branch| branch.flat.unrunnable())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// What keeps the machine from running with shell commands as its work,
+    /// with the names involved: work that is data, which a program that uses
+    /// the library does.
+    pub fn shell_check(&self) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (name, step) in &self.states {
+            match &step.does {
+                Does::Work(Work::Data(_)) => wrong.push(format!(
+                    "{name} is data, which machine run does not do: a program that uses the library does"
+                )),
+                Does::Parallel(branches) => wrong.extend(
+                    branches
+                        .iter()
+                        .flat_map(|branch| branch.flat.shell_check()),
+                ),
+                _ => {}
+            }
+        }
+        wrong
     }
 
     /// Where a run starts: the start state, entered once.
@@ -382,12 +489,14 @@ impl Flat {
     /// Per-task instance keys for every pending task at `position`, recording
     /// the visit maps along its active position chain so re-entering a parallel
     /// state after an early exit produces a distinct key for the same state name.
+    #[cfg(feature = "run")]
     pub(crate) fn task_keys(&self, position: &Position) -> BTreeMap<String, VisitChain> {
         let mut keys = BTreeMap::new();
         self.collect_task_keys(position, &mut Vec::new(), &mut keys);
         keys
     }
 
+    #[cfg(feature = "run")]
     fn collect_task_keys(
         &self,
         position: &Position,

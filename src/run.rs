@@ -7,10 +7,8 @@
 //! wait from a shell command.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::Head;
-use crate::{At, Does, Doing, Flat, Position, Refused, Task, Val, VisitChain, Work};
+use crate::{At, Doing, Flat, Position, Stopped, Task, Val, VisitChain};
 
 /// Which output stream of a command produced a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,96 +476,7 @@ impl Flat {
             }
         })
     }
-
-    /// Checks that every state (and parallel branch) of this flat machine can
-    /// be run: no state is open (missing a machine argument) or misses a value.
-    pub fn check_runnable(&self) -> Result<(), Stopped> {
-        match self.unrunnable() {
-            Some(stopped) => Err(stopped),
-            None => Ok(()),
-        }
-    }
-
-    /// Why no run can do the machine: its first state, or that of one of
-    /// its branches, that is a machine the run was not given, or that
-    /// misses a value.
-    fn unrunnable(&self) -> Option<Stopped> {
-        self.states.iter().find_map(|(name, step)| {
-            if let Some(value) = step.missing.first() {
-                let state = name.clone();
-                let value = value.clone();
-                return Some(Stopped::Missing { state, value });
-            }
-            match &step.does {
-                Does::Open {} => Some(Stopped::Open(name.clone())),
-                Does::Parallel(branches) => {
-                    branches.iter().find_map(|branch| branch.flat.unrunnable())
-                }
-                _ => None,
-            }
-        })
-    }
-
-    /// What keeps the machine from running with [`shell`] as its work, with
-    /// the names involved: work that is data, which a program that uses the
-    /// library does.
-    pub fn shell_check(&self) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (name, step) in &self.states {
-            match &step.does {
-                Does::Work(Work::Data(_)) => wrong.push(format!(
-                    "{name} is data, which machine run does not do: a program that uses the library does"
-                )),
-                Does::Parallel(branches) => wrong.extend(
-                    branches
-                        .iter()
-                        .flat_map(|branch| branch.flat.shell_check()),
-                ),
-                _ => {}
-            }
-        }
-        wrong
-    }
 }
-
-/// Why a whole run stopped before its end.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stopped {
-    /// An outcome that the run could not take.
-    Refused(Refused),
-    /// A machine that the run was not given, which no run can do.
-    Open(String),
-    /// A state whose work uses a value that the run was not given.
-    Missing { state: String, value: String },
-    /// The run was cancelled before reaching an end, at its last consistent
-    /// position.
-    Cancelled(Box<Position>),
-}
-
-impl From<Refused> for Stopped {
-    fn from(refused: Refused) -> Stopped {
-        Stopped::Refused(refused)
-    }
-}
-
-impl fmt::Display for Stopped {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Stopped::Refused(refused) => refused.fmt(formatter),
-            Stopped::Open(state) => write!(
-                formatter,
-                "the state `{state}` is a machine that the run was not given"
-            ),
-            Stopped::Missing { state, value } => write!(
-                formatter,
-                "the state `{state}` uses `{value}`, which the run does not give"
-            ),
-            Stopped::Cancelled(_) => write!(formatter, "the run was cancelled"),
-        }
-    }
-}
-
-impl std::error::Error for Stopped {}
 
 /// How the task of a state ended.
 enum Ending {
@@ -993,12 +902,19 @@ fn drain_stream(
 }
 
 /// The exit status of a program, as a shell gives it.
+#[cfg(unix)]
 fn code(status: ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(code), _) => i64::from(code),
         (None, Some(signal)) => 128 + i64::from(signal),
         (None, None) => 1,
     }
+}
+
+#[cfg(not(unix))]
+fn code(status: ExitStatus) -> i64 {
+    status.code().map_or(1, i64::from)
 }
 
 /// What a program wrote, as text, without its last line break.
