@@ -618,7 +618,7 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - The caller gives values to the parameters of the machine that starts, by their names.
 - A `Number` parameter that is given text takes the number that the text reads as. A `Text` parameter that is given a number takes its text. Any other value is of the type of its parameter, or it is refused.
 - A parameter that the run does not give takes its default.
-- A value parameter with no default that the run does not give leaves the machine checkable: it can be checked, explored and drawn, and no run does it. A run is refused, before anything runs, when a state of a machine with states uses such a value: "the state `approve` uses `VERSION`, which the run does not give".
+- A value parameter with no default that the run does not give leaves the machine checkable: it can be checked, explored and drawn, and no run does it. A run is refused, before anything runs, when a state uses such a value: "the state `approve` uses `VERSION`, which the run does not give".
 - An argument that the machine does not have is passed over.
 
 ### What is refused, and when
@@ -651,6 +651,8 @@ The text of a file:
 | "`…` is too large a number" | a number is over 9223372036854775807 |
 | "`-` has no meaning here" | a character or a word stands where the language has no use for it |
 | "a `$` with no command line after it" | `$` ends its line |
+| "spaces after `\` at the end of a command line: …" | a command line ends with `\` followed by whitespace |
+| "a command line that ends with `\` has nothing on the next line" | a command line ends with `\` at the end of the file or before a blank line |
 | "an argument list holds quoted text only, and `]` stands here" | a step between brackets holds anything else, or nothing |
 | "a wait says what it is about, as text or a JSON object, and … stands here" | `?` is followed by anything else |
 | "`Pr` is a type: a record is made with its fields, as `Pr(…)`" | a type's name stands alone where a value or a machine is expected |
@@ -680,7 +682,7 @@ Modules and names:
 | "std is the standard library: … cannot hold std.machine" | a root holds a file `std.machine`, and a file imports `std` |
 | "two definitions are named `build`" | a file defines a name twice |
 | "`rust` names a module and a definition" | a module imported whole has the name of a definition |
-| "notify names two things: … and …" | an import gives a name that the file has already |
+| "notify names two things: … and …", "`rust` is imported twice" | an import gives a name that the file has already |
 | "lib/github.machine has no `open`" | an import names what its module does not define |
 | "confirm lives inside merge: only merge's states call it" | an import names a machine written inside another |
 | "rust is imported and never used" | nothing in the file uses the import |
@@ -1117,11 +1119,9 @@ The command ends with one of four codes:
 - Exploring makes 1000000 moves at most, follows a path for 2000 moves at most, and tries a state that runs machines side by side with 256 lists at most.
 - Exploring can tell as not reached a state or an end that a run reaches, when an outcome that is passed on whole is told apart further on by its values.
 - The command gives whole numbers and text as arguments. A parameter of the machine that starts whose type is a record or a list cannot be given by the command.
-- The work of a machine of one step that uses a value that the run does not give is not refused: it runs, with `{{NAME}}` written where the value would be.
 - The header of a machine of one step is not checked when its step runs machines, or when it is the machine that starts. An outcome that such a header lists and that nothing gives is not refused.
 - A machine of one step that runs machines side by side cannot be the machine that starts: `check` says that no run ends from it.
 - A state that is given a value under a name that it does not have is not refused: the value is passed over.
-- Two modules imported whole under one name are not refused: the second takes the name.
 - The patterns of an arm joined by `|` are compared by the names that they take, not by the types of what they take.
 - An answer on the input for a state that never waits is kept and never used.
 
