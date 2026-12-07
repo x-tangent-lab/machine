@@ -21,7 +21,7 @@ use crate::syntax::{
     Argument, Body, Definition, Head, Literal, MachineDefinition, Parameter, Place, Rename,
     Step as Written, Term, TypeBody, TypeDefinition, TypeExpression, TypeField,
 };
-use crate::types::{FieldTy, Fields, RecordTy, Shape, Space, Ty, ty_fits, value_ty};
+use crate::types::{FieldTy, Fields, RecordTy, Shape, Space, Ty, ty_fits};
 use crate::value::{Data, Expr, Pat, Piece, Reading, Val};
 use crate::{Asking, Does, Flat, Rule, Step, To, WHOLE, Work};
 
@@ -53,6 +53,52 @@ impl Program {
             Some(flat) if wrong.is_empty() => Ok(flat),
             _ => Err(Refusals(wrong)),
         }
+    }
+
+    /// Flattens and checks every top-level machine (and every top-level type)
+    /// defined in the entry file, returning all refusals and `Flat::check`
+    /// errors. Useful for validating standalone `.machine` library files.
+    pub fn check_all(&self, arguments: &BTreeMap<String, Val>) -> Vec<String> {
+        let mut wrong: BTreeSet<String> = BTreeSet::new();
+        let entry = &self.modules[self.entry];
+        let mut machines = Vec::new();
+        let mut types = Vec::new();
+        for (index, definition) in entry.syntax.definitions.iter().enumerate() {
+            match definition {
+                Definition::Machine(machine) => machines.push(machine.name.as_str()),
+                Definition::Type(ty) => types.push((index, ty)),
+            }
+        }
+        // Check every top-level type definition in the entry file (including
+        // types not referenced by any machine in a type-only library).
+        let mut type_check = Expanding::new(self);
+        type_check.cycles();
+        for (index, ty) in types {
+            type_check.here = ty.place;
+            if !type_check.check_type_cycle(self.entry, index) {
+                match &ty.body {
+                    TypeBody::Record(fields) => {
+                        for field in fields {
+                            let _ = type_check.value_type(&field.ty, self.entry);
+                        }
+                    }
+                    TypeBody::Outcomes(outcomes) => {
+                        let _ = type_check.space(outcomes, self.entry);
+                    }
+                }
+            }
+        }
+        wrong.extend(type_check.wrong);
+        if !wrong.is_empty() && machines.is_empty() {
+            return wrong.into_iter().collect();
+        }
+        for name in machines {
+            match self.flatten(Some(name), arguments) {
+                Ok(flat) => wrong.extend(flat.check()),
+                Err(refusals) => wrong.extend(refusals.0),
+            }
+        }
+        wrong.into_iter().collect()
     }
 }
 
@@ -561,7 +607,7 @@ impl<'p> Expanding<'p> {
                     let origin = (entry, machine.name.clone(), name.clone());
                     self.origins.insert(origin.clone(), *place);
                     let expr = match arguments.get(name) {
-                        Some(value) => match given_as(value, &ty) {
+                        Some(value) => match self.given_as(value, &ty) {
                             Some(value) => Expr::Known(value),
                             None => {
                                 self.refuse(
@@ -1270,7 +1316,15 @@ impl<'p> Expanding<'p> {
 
     fn data(&mut self, data: &Value, scope: &Scope, place: Place) -> Option<Data> {
         Some(match data {
-            Value::String(text) => Data::Text(self.template(text, scope, place, false)?),
+            Value::String(text) => {
+                if let Some((name, field)) = standalone_fill(text) {
+                    let term = Term::Value { name, field, place };
+                    let known = self.value(&term, scope, place)?;
+                    Data::Value(known.expr)
+                } else {
+                    Data::Text(self.template(text, scope, place, false)?)
+                }
+            }
             Value::Array(list) => Data::List(
                 list.iter()
                     .map(|data| self.data(data, scope, place))
@@ -1284,6 +1338,18 @@ impl<'p> Expanding<'p> {
             ),
             other => Data::Other(other.clone()),
         })
+    }
+
+    /// A value the run gives a parameter of the entry, validated and converted
+    /// to its declared type (including lists and records read from JSON).
+    fn given_as(&mut self, value: &Val, ty: &Ty) -> Option<Val> {
+        match (ty, value) {
+            (Ty::Number, Val::Number(_)) | (Ty::Text, Val::Text(_)) => Some(value.clone()),
+            (Ty::Number, Val::Text(text)) => text.trim().parse().ok().map(Val::Number),
+            (Ty::Text, Val::Number(number)) => Some(Val::Text(number.to_string())),
+            (Ty::Any, value) => Some(value.clone()),
+            (ty, value) => self.reading(ty).read(value),
+        }
     }
 
     /// The environment of a command: the text, numbers and lists a state
@@ -1526,16 +1592,26 @@ fn literal_value(literal: &Literal) -> Val {
     }
 }
 
-/// A value the run gives a parameter of the entry, as its type.
-fn given_as(value: &Val, ty: &Ty) -> Option<Val> {
-    match (ty, value) {
-        (Ty::Number, Val::Number(_)) | (Ty::Text, Val::Text(_)) => Some(value.clone()),
-        (Ty::Number, Val::Text(text)) => text.trim().parse().ok().map(Val::Number),
-        (Ty::Text, Val::Number(number)) => Some(Val::Text(number.to_string())),
-        (Ty::Any, value) => Some(value.clone()),
-        (ty, value) => Reading::Any
-            .read(value)
-            .filter(|_| ty_fits(&value_ty(value), ty)),
+/// Extracts `(NAME, field)` when `text` is solely `"{{NAME}}"` or
+/// `"{{NAME.field}}"` (not escaped `{{{{…}}}}` and with no surrounding text).
+fn standalone_fill(text: &str) -> Option<(String, Option<String>)> {
+    let inner = text.strip_prefix("{{")?.strip_suffix("}}")?;
+    if inner.is_empty()
+        || inner.starts_with('{')
+        || !inner
+            .chars()
+            .all(|one| one.is_ascii_alphanumeric() || one == '_' || one == '.')
+    {
+        return None;
+    }
+    let first = inner.chars().next()?;
+    let head = inner.split('.').next().unwrap_or_default();
+    if !first.is_ascii_uppercase() || head.chars().any(|one| one.is_ascii_lowercase()) {
+        return None;
+    }
+    match inner.split_once('.') {
+        Some((name, field)) => Some((name.to_owned(), Some(field.to_owned()))),
+        None => Some((inner.to_owned(), None)),
     }
 }
 

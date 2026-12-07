@@ -426,6 +426,25 @@ pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
                 at += 2;
                 Token::Arrow
             }
+            '-' if text[at + 1..]
+                .chars()
+                .next()
+                .is_some_and(|one| one.is_ascii_digit()) =>
+            {
+                let digits: String = text[at + 1..]
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                at += 1 + digits.len();
+                if !digits.chars().all(|one| one.is_ascii_digit()) {
+                    return Err(wrong(start, format!("`-{digits}` is not a whole number")));
+                }
+                let raw = format!("-{digits}");
+                let number = raw
+                    .parse::<i64>()
+                    .map_err(|_| wrong(start, format!("`{raw}` is too small a number")))?;
+                Token::Number(number)
+            }
             '.' if text[at..].starts_with("...") => {
                 at += 3;
                 Token::Rest

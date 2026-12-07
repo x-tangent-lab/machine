@@ -416,7 +416,8 @@ Machines as arguments:
 - `{{NAME}}` alone is refused in a command line.
 - `{{NAME}}`, and `{{PR.number}}` for a field, are filled in quoted text given as a value, in the texts of an argument list, in the texts of data, and in what a wait is about.
 - In an argument list, a text that is one `{{NAME}}` alone, where the value is a list, gives one argument for each element.
-- A record is never filled in whole, and never read whole by a command line: one of its fields is named.
+- In data or a wait's JSON payload, a JSON string that is solely `"{{NAME}}"` or `"{{PR.field}}"` emits the value's native JSON representation (`Number` as a JSON number, `[T]` as a JSON array, a record as a plain JSON object of its fields, `Text` as a JSON string). Any string with surrounding text (such as `"PR #{{COUNT}}"`) stays a formatted string.
+- Outside standalone JSON data slots, a record is never filled in whole, and never read whole by a command line: one of its fields is named.
 - `{{{{` writes `{{`. Braces that hold no value's name are left as they are.
 - A file is read before any value is filled in, and a filled value is never read again: no value adds a state, an arm or a `{{NAME}}`.
 - A value that is known when the files load is filled in then, so that checking, exploring and drawing show it. A value that the run gives is filled in when the state that uses it starts.
@@ -506,7 +507,7 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 | A type's name | `Pr`, `Review`, `Text` | a capital first, then letters and digits, with a lowercase letter among them and no `_` |
 | A lowercase name: a machine, a state, a module, a field, an item, an outcome of a machine's own, a word | `open-pr`, `handed-over` | a lowercase letter first, then lowercase letters, digits and `-` |
 | A kind | `@ok`, `@fail`, `@exhausted`, `@timeout`, `@blocked`, `@` | these six only |
-| A number | `3`, `108` | digits: a whole number |
+| A number | `3`, `-1`, `108` | optional `-` followed by digits: a signed 64-bit whole number |
 | Quoted text | `"Dead links in the docs:\n{{DEAD}}"` | between double quotes, on one line; `\"`, `\\` and `\n` are the only escapes |
 | A length of time | `1h`, `7d`, `1h30m` | numbers, each followed by its unit, written together: `s`, `m`, `h` and `d`, and the other units that the `humantime` crate reads |
 | A command line | `$ cargo fmt` | `$` between spaces, outside brackets, then the rest of the line as it is |
@@ -1016,6 +1017,7 @@ publish(
 - `Program::load` loads an entry file and the modules that it imports, from the folder of the entry, then from each root that it is given, in their order.
 - `Program::of` loads a program that is built in code: its entry, and the modules that it may import, under the paths that their files would have from the folder of the entry, as `checks.machine`.
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
+- `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all refusals and `Flat::check` errors so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: the list of what is wrong, each with its file and line.
 - `Flat` is the flat machine. It is data, written and read as JSON. It gives its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
@@ -1052,9 +1054,9 @@ The keys of the chain:
 | Key | Type | When it is left out | What it says |
 | --- | --- | --- | --- |
 | `entry` | a path | it is an error | the file of the machine to start |
-| `start` | text | the entry's only machine starts | the machine of the entry to start |
+| `start` | text | the entry's only machine starts (`check` checks every top-level machine and type in the entry file) | the machine of the entry to start |
 | `library` | a list of paths | no root is added | roots of module paths, after the folder of the entry |
-| `arg.<NAME>` | a whole number or text | the parameter takes its default, or misses its value | an argument of the machine that starts, by name |
+| `arg.<NAME>` | number, text, list, or table | the parameter takes its default, or misses its value | an argument of the machine that starts, by name |
 | `answer` | text | waits take their answers on the input | a command line that answers each wait |
 | `save` | a path | the run waits for its answers | a file where a run keeps itself |
 | `show` | `true` or `false` | `true` | whether what commands write goes to the standard error as it comes |
@@ -1069,7 +1071,7 @@ The keys of the chain:
 - A key that is none of these is an error.
 - A path with no root starts at the folder of the file that names it, or at the working folder when an operation names it.
 - The variable `MACHINE_PATH` of the environment gives more roots, separated by `:`, after those of `library`.
-- An `arg` that is a whole number is given as a number, and one that is text as text. Any other value is given as the text of its JSON.
+- An `arg` that is a whole number is given as a number, text as text, a list as a list (recursively), and a table as JSON text that typed record parameters read and validate field-by-field into records.
 - An operation replaces what a file says, as `arg.VERSION=1.3`, and `-arg.VERSION` takes it away.
 - The five verbs that take a chain read the same keys. `check`, `explore`, `flatten` and `graph` use `entry`, `start`, `library` and `arg` only.
 - These five load the files of the machine and flatten it first. What is wrong is said on the standard error, one thing on each line, after `machine: `, and the command ends with 1.

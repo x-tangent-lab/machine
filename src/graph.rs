@@ -195,6 +195,7 @@ pub(crate) fn written_work(work: &Work) -> String {
 fn written_data(data: &Data) -> String {
     match data {
         Data::Text(pieces) => written_pieces(pieces),
+        Data::Value(expr) => written_expr(expr),
         Data::Other(value) => value.to_string(),
         Data::List(list) => format!(
             "[{}]",

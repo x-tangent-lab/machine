@@ -128,6 +128,9 @@ fn main() -> ExitCode {
             .iter()
             .map(|(name, value)| (name.clone(), argument(value)))
             .collect();
+        if verb == "check" && described.start.is_none() {
+            return Ok(said(&program.check_all(&arguments)));
+        }
         Ok(
             match program.flatten(described.start.as_deref(), &arguments) {
                 Ok(flat) => act(verb, &flat, &described)?,
@@ -215,14 +218,16 @@ fn held(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// A value of the chain, as the run gives it: a whole number as a number,
-/// anything else as text.
+/// A value of the chain, as the run gives it: whole numbers as numbers,
+/// arrays as lists, and tables or other values as JSON text (which typed
+/// record parameters read into records).
 fn argument(value: &Value) -> Val {
     match value {
         Value::Number(number) if number.is_i64() => {
             Val::Number(number.as_i64().unwrap_or_default())
         }
         Value::String(text) => Val::Text(text.clone()),
+        Value::Array(list) => Val::List(list.iter().map(argument).collect()),
         other => Val::Text(other.to_string()),
     }
 }
