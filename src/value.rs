@@ -232,8 +232,24 @@ impl Reading {
                 let list = list.iter().map(|value| each.read(value));
                 Some(Val::List(list.collect::<Option<_>>()?))
             }
-            (Reading::Record { ty, fields }, Val::Record { ty: theirs, .. }) => {
-                (ty == theirs && !fields.is_empty() || ty == theirs).then(|| value.clone())
+            (
+                Reading::Record { ty, fields },
+                Val::Record {
+                    ty: theirs,
+                    fields: their_fields,
+                },
+            ) => {
+                if ty != theirs {
+                    return None;
+                }
+                let mut read = BTreeMap::new();
+                for (name, reading) in fields {
+                    read.insert(name.clone(), reading.read(their_fields.get(name)?)?);
+                }
+                Some(Val::Record {
+                    ty: ty.clone(),
+                    fields: read,
+                })
             }
             _ => None,
         }

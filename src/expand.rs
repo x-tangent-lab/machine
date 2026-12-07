@@ -17,9 +17,11 @@ use crate::load::{Name, Program, Refusals};
 use crate::syntax::{
     Argument, Body, Cap, Definition, Ending, Head, Literal, MachineDefinition, Parameter, Pattern,
     PatternField, Place, Rename, StateDefinition, Step as Written, Target, Term, TypeBody,
-    TypeExpression, TypeField,
+    TypeDefinition, TypeExpression, TypeField,
 };
-use crate::types::{FieldTy, Fields, Shape, Space, Ty, ty_fits, value_ty};
+use crate::types::{
+    FieldTy, Fields, RecordTy, Shape, Space, Ty, TypedPat, ty_fits, unify_ty, value_ty,
+};
 use crate::value::{Data, Expr, Pat, PatField, Piece, Reading, Val, head_name};
 use crate::{Asking, Call, Does, Flat, Rule, Step, To, WHOLE, Work};
 
@@ -96,6 +98,7 @@ enum Given<'p> {
 struct Taken<'p> {
     given: Given<'p>,
     takes: Vec<Ty>,
+    ends: Space,
     origin: Option<Origin>,
 }
 
@@ -229,8 +232,13 @@ struct Expanding<'p> {
     flats: Vec<BTreeMap<String, Step>>,
     /// Where types are being read, for messages.
     here: Place,
-    /// What each machine called ends with, by the prefix of its states.
+    /// What each machine called concretely ends with, by the prefix of its states.
     produced: BTreeMap<String, Space>,
+    /// What each machine called can end with under its parameters' declared types.
+    declared_produced: BTreeMap<String, Space>,
+    /// Named types already checked for self-references, and those that cycle.
+    checked_types: BTreeSet<(usize, usize)>,
+    cyclic_types: BTreeSet<(usize, usize)>,
     /// The parameters given, and those used.
     origins: BTreeMap<Origin, Place>,
     used: BTreeSet<Origin>,
@@ -244,6 +252,9 @@ impl<'p> Expanding<'p> {
             flats: vec![BTreeMap::new()],
             here: Place::default(),
             produced: BTreeMap::new(),
+            declared_produced: BTreeMap::new(),
+            checked_types: BTreeSet::new(),
+            cyclic_types: BTreeSet::new(),
             origins: BTreeMap::new(),
             used: BTreeSet::new(),
         }
@@ -589,6 +600,7 @@ impl<'p> Expanding<'p> {
                         Taken {
                             given,
                             takes,
+                            ends,
                             origin: Some(origin),
                         },
                     );
@@ -713,11 +725,15 @@ impl<'p> Expanding<'p> {
 
     // Types.
 
-    fn type_definition(&self, name: &str, module: usize) -> Option<(usize, &'p TypeBody)> {
+    fn type_definition(
+        &self,
+        name: &str,
+        module: usize,
+    ) -> Option<(usize, usize, &'p TypeDefinition)> {
         match self.program.modules[module].names.get(name)? {
-            Name::Definition(module, at) => {
-                match &self.program.modules[*module].syntax.definitions[*at] {
-                    Definition::Type(ty) => Some((*module, &ty.body)),
+            Name::Definition(theirs, at) => {
+                match &self.program.modules[*theirs].syntax.definitions[*at] {
+                    Definition::Type(ty) => Some((*theirs, *at, ty)),
                     Definition::Machine(_) => None,
                 }
             }
@@ -725,15 +741,82 @@ impl<'p> Expanding<'p> {
         }
     }
 
+    /// Checks that a named type does not refer to itself through any chain of
+    /// record fields or outcome aliases. Returns whether it is cyclic.
+    fn check_type_cycle(&mut self, module: usize, index: usize) -> bool {
+        if self.checked_types.contains(&(module, index)) {
+            return self.cyclic_types.contains(&(module, index));
+        }
+        fn walk(
+            expanding: &mut Expanding,
+            module: usize,
+            index: usize,
+            visiting: &mut BTreeSet<(usize, usize)>,
+        ) -> bool {
+            let key = (module, index);
+            if expanding.checked_types.contains(&key) {
+                return expanding.cyclic_types.contains(&key);
+            }
+            let Definition::Type(def) =
+                &expanding.program.modules[module].syntax.definitions[index]
+            else {
+                return false;
+            };
+            if !visiting.insert(key) {
+                expanding.cyclic_types.insert(key);
+                expanding.refuse(
+                    module,
+                    def.place,
+                    format!("`{}` refers to itself", def.name),
+                );
+                return true;
+            }
+            let mut refs = Vec::new();
+            match &def.body {
+                TypeBody::Record(fields) => {
+                    for field in fields {
+                        collect_type_refs(&field.ty, &mut refs);
+                    }
+                }
+                TypeBody::Outcomes(outcomes) => collect_type_refs(outcomes, &mut refs),
+            }
+            let mut cyclic = false;
+            for name in refs {
+                if let Some((theirs, at, _)) = expanding.type_definition(&name, module)
+                    && walk(expanding, theirs, at, visiting)
+                {
+                    cyclic = true;
+                }
+            }
+            visiting.remove(&key);
+            expanding.checked_types.insert(key);
+            if cyclic {
+                expanding.cyclic_types.insert(key);
+            }
+            cyclic
+        }
+        let mut visiting = BTreeSet::new();
+        walk(self, module, index, &mut visiting)
+    }
+
     fn value_type(&mut self, ty: &TypeExpression, module: usize) -> Ty {
         match ty {
             TypeExpression::Text => Ty::Text,
             TypeExpression::Number => Ty::Number,
             TypeExpression::Named(name) => match self.type_definition(name, module) {
-                Some((_, TypeBody::Record(_))) => Ty::Record(name.clone()),
-                Some((theirs, TypeBody::Outcomes(outcomes))) => {
-                    Ty::Out(self.space(outcomes, theirs))
-                }
+                Some((theirs, at, def)) => match &def.body {
+                    TypeBody::Record(_) => {
+                        self.check_type_cycle(theirs, at);
+                        Ty::Record(RecordTy::defined(theirs, at, def.name.clone()))
+                    }
+                    TypeBody::Outcomes(outcomes) => {
+                        if self.check_type_cycle(theirs, at) {
+                            Ty::Any
+                        } else {
+                            Ty::Out(self.space(outcomes, theirs))
+                        }
+                    }
+                },
                 None => {
                     self.refuse(module, self.here, format!("no type `{name}`"));
                     Ty::Any
@@ -788,10 +871,21 @@ impl<'p> Expanding<'p> {
                 }
             }
             TypeExpression::Named(name) => match self.type_definition(name, module) {
-                Some((theirs, TypeBody::Outcomes(outcomes))) => {
-                    space.extend(self.space(outcomes, theirs))
-                }
-                _ => {
+                Some((theirs, at, def)) => match &def.body {
+                    TypeBody::Outcomes(outcomes) => {
+                        if !self.check_type_cycle(theirs, at) {
+                            space.extend(self.space(outcomes, theirs));
+                        }
+                    }
+                    TypeBody::Record(_) => {
+                        self.refuse(
+                            module,
+                            self.here,
+                            format!("`{name}` is no type of outcomes"),
+                        );
+                    }
+                },
+                None => {
                     self.refuse(
                         module,
                         self.here,
@@ -811,32 +905,28 @@ impl<'p> Expanding<'p> {
     }
 
     /// How a run reads a value as this type.
-    fn reading(&self, ty: &Ty, module: usize) -> Reading {
+    fn reading(&mut self, ty: &Ty) -> Reading {
         match ty {
             Ty::Text => Reading::Text,
             Ty::Number => Reading::Number,
-            Ty::List(each) => Reading::List(Box::new(self.reading(each, module))),
-            Ty::Record(name) => {
-                let fields = match self.type_definition(name, module) {
-                    Some((_, TypeBody::Record(fields))) => fields.clone(),
-                    _ => Vec::new(),
-                };
-                let mut read = Vec::new();
-                for field in &fields {
-                    let ty = match &field.ty {
-                        TypeExpression::Text => Ty::Text,
-                        TypeExpression::Number => Ty::Number,
-                        TypeExpression::Named(name) => Ty::Record(name.clone()),
-                        TypeExpression::List(each) if each.len() == 1 => match &each[0] {
-                            TypeExpression::Number => Ty::List(Box::new(Ty::Number)),
-                            _ => Ty::List(Box::new(Ty::Text)),
-                        },
-                        _ => Ty::Any,
+            Ty::List(each) => Reading::List(Box::new(self.reading(each))),
+            Ty::Record(record) => {
+                let Some((theirs, at)) = record.id else {
+                    return Reading::Record {
+                        ty: record.name.clone(),
+                        fields: Vec::new(),
                     };
-                    read.push((field.name.clone(), self.reading(&ty, module)));
+                };
+                if self.check_type_cycle(theirs, at) {
+                    return Reading::Any;
                 }
+                let fields = self.record_fields_by_id(theirs, at);
+                let read = fields
+                    .into_iter()
+                    .map(|(name, field_ty)| (name, self.reading(&field_ty)))
+                    .collect();
                 Reading::Record {
-                    ty: name.clone(),
+                    ty: record.name.clone(),
                     fields: read,
                 }
             }
@@ -844,18 +934,46 @@ impl<'p> Expanding<'p> {
         }
     }
 
-    /// The fields of a record type, with their types.
-    fn record_fields(&mut self, name: &str, module: usize) -> Option<Vec<(String, Ty)>> {
-        let (theirs, body) = self.type_definition(name, module)?;
-        let TypeBody::Record(fields) = body else {
-            return None;
+    /// The fields of a resolved record type, by its canonical `(module, index)`.
+    fn record_fields_by_id(&mut self, module: usize, index: usize) -> Vec<(String, Ty)> {
+        let Definition::Type(def) = &self.program.modules[module].syntax.definitions[index] else {
+            return Vec::new();
         };
-        Some(
-            fields
-                .iter()
-                .map(|field| (field.name.clone(), self.value_type(&field.ty, theirs)))
-                .collect(),
-        )
+        let TypeBody::Record(fields) = &def.body else {
+            return Vec::new();
+        };
+        if self.check_type_cycle(module, index) {
+            return Vec::new();
+        }
+        fields
+            .iter()
+            .map(|field| (field.name.clone(), self.value_type(&field.ty, module)))
+            .collect()
+    }
+
+    /// The fields of a record type, resolved directly from its canonical identity.
+    fn record_fields_of(&mut self, record: &RecordTy, module: usize) -> Vec<(String, Ty)> {
+        match record.id {
+            Some((theirs, at)) => self.record_fields_by_id(theirs, at),
+            None => self
+                .record_fields(&record.name, module)
+                .map(|(_, fields)| fields)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The identity and fields of a record type named in `module`.
+    fn record_fields(
+        &mut self,
+        name: &str,
+        module: usize,
+    ) -> Option<(RecordTy, Vec<(String, Ty)>)> {
+        let (theirs, at, def) = self.type_definition(name, module)?;
+        if !matches!(def.body, TypeBody::Record(_)) {
+            return None;
+        }
+        let fields = self.record_fields_by_id(theirs, at);
+        Some((RecordTy::defined(theirs, at, def.name.clone()), fields))
     }
 
     // Values.
@@ -927,7 +1045,7 @@ impl<'p> Expanding<'p> {
                     );
                     return None;
                 };
-                let fields = self.record_fields(record, module).unwrap_or_default();
+                let fields = self.record_fields_of(record, module);
                 let Some((_, ty)) = fields.iter().find(|(name, _)| name == field) else {
                     let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
                     self.refuse(
@@ -951,7 +1069,7 @@ impl<'p> Expanding<'p> {
                 arguments,
                 place,
             } => {
-                let Some(fields) = self.record_fields(ty, module) else {
+                let Some((record, fields)) = self.record_fields(ty, module) else {
                     self.refuse(module, *place, format!("no type `{ty}`"));
                     return None;
                 };
@@ -1002,7 +1120,7 @@ impl<'p> Expanding<'p> {
                 }
                 Some(Known {
                     expr: Expr::Record {
-                        ty: ty.clone(),
+                        ty: record.name.clone(),
                         fields: fields
                             .iter()
                             .filter_map(|(field, _)| {
@@ -1011,7 +1129,7 @@ impl<'p> Expanding<'p> {
                             .collect(),
                     }
                     .folded(),
-                    ty: Ty::Record(ty.clone()),
+                    ty: Ty::Record(record),
                     origin: None,
                 })
             }
@@ -1102,12 +1220,9 @@ impl<'p> Expanding<'p> {
                         if matches!(known.ty, Ty::Record(_) | Ty::Out(_)) {
                             let example = match &known.ty {
                                 Ty::Record(record) => self
-                                    .record_fields(record, module)
-                                    .and_then(|fields| {
-                                        fields.first().map(|(field, _)| {
-                                            format!(", as {{{{{name}.{field}}}}}")
-                                        })
-                                    })
+                                    .record_fields_of(record, module)
+                                    .first()
+                                    .map(|(field, _)| format!(", as {{{{{name}.{field}}}}}"))
                                     .unwrap_or_default(),
                                 _ => String::new(),
                             };
@@ -1184,9 +1299,7 @@ impl<'p> Expanding<'p> {
             }
         }
         for (name, record) in records {
-            let fields = self
-                .record_fields(&record, scope.module)
-                .unwrap_or_default();
+            let fields = self.record_fields_of(&record, scope.module);
             let fields: Vec<String> = fields
                 .iter()
                 .map(|(field, _)| format!("{name}.{field}"))
@@ -1693,6 +1806,34 @@ impl<'p> Expanding<'p> {
                 }
                 Parameter::Machine {
                     name: parameter,
+                    takes,
+                    ends,
+                    default: Some(default),
+                    place,
+                } => {
+                    self.here = *place;
+                    let takes: Vec<Ty> =
+                        takes.iter().map(|ty| self.value_type(ty, theirs)).collect();
+                    let ends = self.space(ends, theirs);
+                    let origin = (theirs, machine.name.clone(), parameter.clone());
+                    self.origins.insert(origin.clone(), *place);
+                    let taken = Given::Term {
+                        term: default,
+                        scope: Rc::new(callee.clone()),
+                    };
+                    self.fits(&taken, &takes, &ends, parameter, theirs, *place);
+                    callee.machines.insert(
+                        parameter.clone(),
+                        Taken {
+                            given: taken,
+                            takes,
+                            ends,
+                            origin: Some(origin),
+                        },
+                    );
+                }
+                Parameter::Machine {
+                    name: parameter,
                     place,
                     ..
                 } => {
@@ -2092,6 +2233,7 @@ impl<'p> Expanding<'p> {
                         Taken {
                             given: taken,
                             takes,
+                            ends,
                             origin: Some(origin),
                         },
                     );
@@ -2187,7 +2329,17 @@ impl<'p> Expanding<'p> {
         match plan {
             Plan::Unit => Space::ok(),
             Plan::One(run) => {
-                let space = self.callee_space(run);
+                let space = match &run.callee {
+                    Callee::Machine {
+                        module, machine, ..
+                    } if has_machine_params(machine)
+                        && matches!(&machine.body, Body::States(body) if body.inner.is_empty()) =>
+                    {
+                        self.specialize_space(*module, machine, &run.scope)
+                            .unwrap_or_else(|| self.callee_space(run))
+                    }
+                    _ => self.callee_space(run),
+                };
                 self.renames(&run.renames, &space, run.module, run.place, &run.name)
                     .1
             }
@@ -2214,6 +2366,128 @@ impl<'p> Expanding<'p> {
         }
     }
 
+    /// Computes the specialized outcome space of a higher-order machine with
+    /// states for a specific call's scope, without emitting states or altering
+    /// usage tracking.
+    fn specialize_space(
+        &mut self,
+        module: usize,
+        machine: &'p MachineDefinition,
+        scope: &Scope<'p>,
+    ) -> Option<Space> {
+        let Body::States(body) = &machine.body else {
+            return None;
+        };
+        let saved_used = self.used.clone();
+        let saved_origins = self.origins.clone();
+        let saved_wrong = self.wrong.clone();
+        let mut produced = Space::default();
+        for state in &body.states {
+            let mut seen = scope.clone();
+            seen.owner = state.name.clone();
+            for parameter in &state.parameters {
+                if let Parameter::Value { name, ty, .. } = parameter {
+                    let ty = match ty {
+                        Some(ty) => self.value_type(ty, module),
+                        None => Ty::Text,
+                    };
+                    seen.values.insert(
+                        name.clone(),
+                        Known {
+                            expr: Expr::Missing(name.clone()),
+                            ty,
+                            origin: None,
+                        },
+                    );
+                }
+            }
+            let mut left = match &state.step {
+                Written::Run(term) => {
+                    let plan = self.plan(term, &seen, "?/", module, state.place);
+                    self.plan_space(&plan)
+                }
+                Written::Command(_) | Written::Arguments(_) => Space::command(),
+                Written::Wait { .. } => Space::wait(),
+                Written::Data(_) => Space::of(vec![Shape::Anything]),
+            };
+            if state.cap.is_some() {
+                left.add(Space::outcome(Head::Exhausted, Vec::new()));
+            }
+            for arm in state.arms.iter().chain(&body.shared) {
+                self.here = arm.place;
+                let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = arm
+                    .patterns
+                    .iter()
+                    .map(|pattern| {
+                        let mut names = BTreeSet::new();
+                        let mut typed = BTreeMap::new();
+                        let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                        (pat, typed)
+                    })
+                    .collect();
+                let reachable = compiled
+                    .iter()
+                    .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }));
+                if !reachable {
+                    continue;
+                }
+                let mut matched = Space::default();
+                let mut bound: BTreeMap<String, Ty> = BTreeMap::new();
+                for (pat, typed) in &compiled {
+                    let tp = TypedPat { pat, types: typed };
+                    let meeting = left.meet_typed(&tp);
+                    if meeting.is_empty() {
+                        continue;
+                    }
+                    let taken = meeting.bindings_typed(&tp);
+                    matched.extend(meeting);
+                    for (name, ty) in taken {
+                        match bound.get(&name) {
+                            None => {
+                                bound.insert(name, ty);
+                            }
+                            Some(existing) => {
+                                if let Some(joined) = unify_ty(existing, &ty) {
+                                    bound.insert(name, joined);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Target::End { levels, ending } = &arm.target
+                    && (*levels).max(1) == 1
+                {
+                    let mut arm_scope = seen.clone();
+                    for (name, ty) in bound {
+                        arm_scope.values.insert(
+                            name.clone(),
+                            Known {
+                                expr: Expr::Bound(name),
+                                ty,
+                                origin: None,
+                            },
+                        );
+                    }
+                    let ty = match ending {
+                        None => Ty::Out(matched.clone()),
+                        Some(ending) => self.ending(ending, &arm_scope, arm.place, &matched).1,
+                    };
+                    match ty {
+                        Ty::Out(space) => produced.extend(space),
+                        _ => produced.add(Shape::Anything),
+                    }
+                }
+                for (pat, typed) in &compiled {
+                    left = left.minus_typed(&TypedPat { pat, types: typed });
+                }
+            }
+        }
+        self.used = saved_used;
+        self.origins = saved_origins;
+        self.wrong = saved_wrong;
+        (!produced.is_empty()).then_some(produced)
+    }
+
     /// What a machine called ends with, by its header, or by its step.
     fn callee_space(&mut self, run: &Run<'p>) -> Space {
         match &run.callee {
@@ -2232,8 +2506,15 @@ impl<'p> Expanding<'p> {
 
     // Patterns.
 
-    /// A pattern, as a run matches it. Each name it takes is said once.
-    fn pattern(&mut self, pattern: &Pattern, module: usize, names: &mut BTreeSet<String>) -> Pat {
+    /// A pattern, as a run matches it. Each name it takes is said once, and
+    /// typed bindings record their resolved types in `typed`.
+    fn pattern(
+        &mut self,
+        pattern: &Pattern,
+        module: usize,
+        names: &mut BTreeSet<String>,
+        typed: &mut BTreeMap<String, Ty>,
+    ) -> Pat {
         let bind =
             |bind: &Option<String>, names: &mut BTreeSet<String>, wrong: &mut Vec<String>| {
                 if let Some(name) = bind
@@ -2253,7 +2534,7 @@ impl<'p> Expanding<'p> {
                 let fields = fields.as_ref().map(|fields| {
                     fields
                         .iter()
-                        .map(|field| self.pattern_field(field, module, names, &mut wrong))
+                        .map(|field| self.pattern_field(field, module, names, typed, &mut wrong))
                         .collect()
                 });
                 Pat::Outcome {
@@ -2271,7 +2552,7 @@ impl<'p> Expanding<'p> {
             Pattern::List { fields, bind: name } => Pat::List {
                 fields: fields
                     .iter()
-                    .map(|field| self.pattern_field(field, module, names, &mut wrong))
+                    .map(|field| self.pattern_field(field, module, names, typed, &mut wrong))
                     .collect(),
                 bind: bind(name, names, &mut wrong),
             },
@@ -2311,6 +2592,7 @@ impl<'p> Expanding<'p> {
         field: &PatternField,
         module: usize,
         names: &mut BTreeSet<String>,
+        typed: &mut BTreeMap<String, Ty>,
         wrong: &mut Vec<String>,
     ) -> PatField {
         match field {
@@ -2321,7 +2603,8 @@ impl<'p> Expanding<'p> {
                 }
                 let reading = ty.as_ref().map(|ty| {
                     let ty = self.value_type(ty, module);
-                    self.reading(&ty, module)
+                    typed.insert(name.clone(), ty.clone());
+                    self.reading(&ty)
                 });
                 PatField::Bind {
                     name: name.clone(),
@@ -2331,9 +2614,70 @@ impl<'p> Expanding<'p> {
             PatternField::Any => PatField::Any,
             PatternField::Rest => PatField::Rest,
             PatternField::Pattern(pattern) => {
-                PatField::Pattern(self.pattern(pattern, module, names))
+                PatField::Pattern(self.pattern(pattern, module, names, typed))
             }
         }
+    }
+
+    /// Checks that alternatives joined by `|` take the same names with
+    /// compatible types, and returns the matched space and unified bindings.
+    fn alternative_bindings(
+        &mut self,
+        compiled: &[(Pat, BTreeMap<String, Ty>)],
+        left: &Space,
+        module: usize,
+        place: Place,
+        check_names: bool,
+    ) -> (Space, BTreeMap<String, Ty>) {
+        if check_names && let Some((first, _)) = compiled.first() {
+            let expected = first.names();
+            for (pat, _) in compiled.iter().skip(1) {
+                let theirs = pat.names();
+                if let Some(alone) = expected.symmetric_difference(&theirs).next() {
+                    self.refuse(
+                        module,
+                        place,
+                        format!("both sides of | take the same names: {alone} is on one side only"),
+                    );
+                }
+            }
+        }
+        let mut matched = Space::default();
+        let mut bound: BTreeMap<String, Ty> = BTreeMap::new();
+        for (pat, typed) in compiled {
+            let tp = TypedPat { pat, types: typed };
+            let meeting = left.meet_typed(&tp);
+            if meeting.is_empty() {
+                continue;
+            }
+            let taken = meeting.bindings_typed(&tp);
+            matched.extend(meeting);
+            for (name, ty) in taken {
+                match bound.get(&name) {
+                    None => {
+                        bound.insert(name, ty);
+                    }
+                    Some(existing) => match unify_ty(existing, &ty) {
+                        Some(joined) => {
+                            bound.insert(name, joined);
+                        }
+                        None => {
+                            if check_names {
+                                self.refuse(
+                                    module,
+                                    place,
+                                    format!(
+                                        "both sides of | give {name} the same type: {existing} and {ty}"
+                                    ),
+                                );
+                            }
+                            bound.insert(name, Ty::Any);
+                        }
+                    },
+                }
+            }
+        }
+        (matched, bound)
     }
 
     // Compiling.
@@ -2410,14 +2754,7 @@ impl<'p> Expanding<'p> {
             Some(item) => format!("{}{}/{item}", run.prefix, run.name),
             None => format!("{}{}", run.prefix, run.name),
         };
-        let callee_space = self.callee_space(&run);
-        let (renames, space) = self.renames(
-            &run.renames,
-            &callee_space,
-            run.module,
-            run.place,
-            &run.name,
-        );
+        let header_space = self.callee_space(&run);
         let arms = then.arms(ends);
         let mut inside = within.to_vec();
         inside.push(Call {
@@ -2425,14 +2762,21 @@ impl<'p> Expanding<'p> {
             machine: run.name.clone(),
             item: run.item.clone(),
         });
-        let step = match run.callee {
+        let (step, space) = match run.callee {
             Callee::Open { ends: open } => {
+                let (renames, space) = self.renames(
+                    &run.renames,
+                    &header_space,
+                    run.module,
+                    run.place,
+                    &run.name,
+                );
                 let mut step = plain(Does::Open {});
                 step.samples = samples(&open, &renames, &arms);
                 step.renames = renames;
                 step.arms = arms;
                 step.within = within.to_vec();
-                step
+                (step, space)
             }
             Callee::Machine {
                 module,
@@ -2440,6 +2784,13 @@ impl<'p> Expanding<'p> {
                 around,
             } => match &machine.body {
                 Body::Step(written) => {
+                    let (renames, space) = self.renames(
+                        &run.renames,
+                        &header_space,
+                        run.module,
+                        run.place,
+                        &run.name,
+                    );
                     let (does, work_space) =
                         self.work(written, &run.scope, &machine.name, module, machine.place);
                     if let Some(header) = &machine.ends {
@@ -2460,7 +2811,7 @@ impl<'p> Expanding<'p> {
                     step.renames = renames;
                     step.arms = arms;
                     step.within = within.to_vec();
-                    step
+                    (step, space)
                 }
                 Body::States(_) => {
                     let header = match &machine.ends {
@@ -2477,26 +2828,31 @@ impl<'p> Expanding<'p> {
                             Space::default()
                         }
                     };
+                    let key = format!("{name}/");
                     let mut thens = vec![Then::Feed(name.clone())];
                     let mut headers = vec![Level {
                         owner: machine.name.clone(),
                         header,
-                        key: format!("{name}/"),
+                        key: key.clone(),
                     }];
                     if let Some((their_thens, their_headers)) = around {
                         thens.extend(their_thens);
                         headers.extend(their_headers);
                     }
                     let start = self.machine_states(
-                        module,
-                        machine,
-                        run.scope,
-                        &format!("{name}/"),
-                        thens,
-                        headers,
-                        &inside,
-                        ends,
+                        module, machine, run.scope, &key, thens, headers, &inside, ends,
                     );
+                    let body_space = if has_machine_params(machine) {
+                        self.produced
+                            .get(&key)
+                            .filter(|space| !space.is_empty())
+                            .cloned()
+                            .unwrap_or(header_space)
+                    } else {
+                        header_space
+                    };
+                    let (renames, space) =
+                        self.renames(&run.renames, &body_space, run.module, run.place, &run.name);
                     let mut step = plain(Does::Call {
                         start: To::Enter {
                             state: start.unwrap_or_default(),
@@ -2506,7 +2862,7 @@ impl<'p> Expanding<'p> {
                     step.renames = renames;
                     step.arms = arms;
                     step.within = within.to_vec();
-                    step
+                    (step, space)
                 }
             },
         };
@@ -2533,13 +2889,20 @@ impl<'p> Expanding<'p> {
         let mut rules = Vec::new();
         let mut left = space.clone();
         for rename in renames {
-            let mut names = BTreeSet::new();
-            let patterns: Vec<Pat> = rename
+            let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = rename
                 .patterns
                 .iter()
-                .map(|pattern| self.pattern(pattern, module, &mut names))
+                .map(|pattern| {
+                    let mut names = BTreeSet::new();
+                    let mut typed = BTreeMap::new();
+                    let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                    (pat, typed)
+                })
                 .collect();
-            if !patterns.iter().any(|pattern| left.may(pattern)) {
+            if !compiled
+                .iter()
+                .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }))
+            {
                 self.refuse(
                     module,
                     place,
@@ -2550,10 +2913,7 @@ impl<'p> Expanding<'p> {
                 );
                 continue;
             }
-            let mut bound: BTreeMap<String, Ty> = BTreeMap::new();
-            for pattern in &patterns {
-                bound.extend(left.meet(pattern).bindings(pattern));
-            }
+            let (matched, bound) = self.alternative_bindings(&compiled, &left, module, place, true);
             let scope = Scope {
                 module,
                 owner: name.to_owned(),
@@ -2573,9 +2933,10 @@ impl<'p> Expanding<'p> {
                 machines: BTreeMap::new(),
                 inner: BTreeMap::new(),
             };
-            let (expr, ty) = self.ending(&rename.to, &scope, place, &left.meet(&patterns[0]));
+            let (expr, ty) = self.ending(&rename.to, &scope, place, &matched);
+            let patterns: Vec<Pat> = compiled.iter().map(|(pat, _)| pat.clone()).collect();
             rules.push(Rule {
-                patterns: patterns.clone(),
+                patterns,
                 written: format!(
                     "{} -> {}",
                     written_patterns(&rename.patterns),
@@ -2583,8 +2944,8 @@ impl<'p> Expanding<'p> {
                 ),
                 to: To::Rename(expr),
             });
-            for pattern in &patterns {
-                left = left.minus(pattern);
+            for (pat, typed) in &compiled {
+                left = left.minus_typed(&TypedPat { pat, types: typed });
             }
             if let Ty::Out(renamed) = ty {
                 left.extend(renamed);
@@ -2787,13 +3148,13 @@ impl<'p> Expanding<'p> {
                 );
             }
         }
-        let produced = self
-            .produced
+        let declared = self
+            .declared_produced
             .get(&headers[0].key)
             .cloned()
             .unwrap_or_default();
         for shape in &headers[0].header.0 {
-            let given = produced
+            let given = declared
                 .0
                 .iter()
                 .any(|made| Space::of(vec![made.clone()]).fits(&Space::of(vec![shape.clone()])));
@@ -2808,6 +3169,35 @@ impl<'p> Expanding<'p> {
         body.states
             .first()
             .map(|state| format!("{prefix}{}", state.name))
+    }
+
+    /// The declared outcome space of a step term when it depends on any
+    /// machine parameter in `scope`, or `None` otherwise.
+    fn declared_term_space(
+        &mut self,
+        term: &'p Term,
+        scope: &Scope<'p>,
+        module: usize,
+        place: Place,
+    ) -> Option<Space> {
+        if !term_uses_machine_param(term, &scope.machines) {
+            return None;
+        }
+        let mut declared = scope.clone();
+        for taken in declared.machines.values_mut() {
+            taken.given = Given::Open {
+                ends: taken.ends.clone(),
+            };
+        }
+        let saved_used = self.used.clone();
+        let saved_origins = self.origins.clone();
+        let saved_wrong = self.wrong.clone();
+        let plan = self.plan(term, &declared, "?/", module, place);
+        let space = self.plan_space(&plan);
+        self.used = saved_used;
+        self.origins = saved_origins;
+        self.wrong = saved_wrong;
+        Some(space)
     }
 
     /// One state of a machine, and its arms.
@@ -2863,10 +3253,11 @@ impl<'p> Expanding<'p> {
             }
         }
         // What it does, and what it ends with.
-        let (does, mut space) = match &state.step {
+        let (does, mut space, declared) = match &state.step {
             Written::Run(term) => {
+                let declared = self.declared_term_space(term, &seen, module, state.place);
                 let plan = self.plan(term, &seen, &format!("{name}/"), module, state.place);
-                match plan {
+                let (does, space) = match plan {
                     Plan::Side(_) => self.parallel(plan, &name, module, state.place),
                     plan => {
                         let (start, space) = self.compile(
@@ -2879,10 +3270,15 @@ impl<'p> Expanding<'p> {
                         );
                         (Does::Call { start }, space)
                     }
-                }
+                };
+                (does, space, declared)
             }
-            written => self.work(written, &seen, &state.name, module, state.place),
+            written => {
+                let (does, space) = self.work(written, &seen, &state.name, module, state.place);
+                (does, space, None)
+            }
         };
+        let mut reach = declared.unwrap_or_else(|| space.clone());
         let visits = match &state.cap {
             None => None,
             Some(Cap::Number(number)) => match u32::try_from(*number) {
@@ -2925,6 +3321,7 @@ impl<'p> Expanding<'p> {
         };
         if visits.is_some() {
             space.add(Space::outcome(Head::Exhausted, Vec::new()));
+            reach.add(Space::outcome(Head::Exhausted, Vec::new()));
         }
         let arms = self.arms(
             module,
@@ -2934,6 +3331,7 @@ impl<'p> Expanding<'p> {
             &seen,
             prefix,
             &space,
+            &reach,
             thens,
             headers,
             ends,
@@ -2974,31 +3372,42 @@ impl<'p> Expanding<'p> {
         scope: &Scope<'p>,
         prefix: &str,
         space: &Space,
+        reach: &Space,
         thens: &[Then],
         headers: &[Level],
         ends: &mut BTreeSet<String>,
         shared_reached: &mut [bool],
     ) -> Vec<Rule> {
+        let same_space = space == reach;
         let mut left = space.clone();
+        let mut reach_left = reach.clone();
         let mut rules = Vec::new();
         let own = state.arms.len();
         let mut last_written = String::new();
         for (index, arm) in state.arms.iter().chain(&body.shared).enumerate() {
             let shared = index >= own;
             self.here = arm.place;
-            let mut names = BTreeSet::new();
-            let patterns: Vec<Pat> = arm
+            let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = arm
                 .patterns
                 .iter()
-                .map(|pattern| self.pattern(pattern, module, &mut names))
+                .map(|pattern| {
+                    let mut names = BTreeSet::new();
+                    let mut typed = BTreeMap::new();
+                    let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                    (pat, typed)
+                })
                 .collect();
             let written = written_patterns(&arm.patterns);
-            let reachable = patterns.iter().any(|pattern| left.may(pattern));
+            let reachable = compiled
+                .iter()
+                .any(|(pat, typed)| reach_left.may_typed(&TypedPat { pat, types: typed }));
             if !reachable {
                 if !shared {
-                    let never = patterns.iter().all(|pattern| !space.may(pattern));
+                    let never = compiled
+                        .iter()
+                        .all(|(pat, typed)| !reach.may_typed(&TypedPat { pat, types: typed }));
                     if never {
-                        let message = self.never(space, &arm.patterns, &state.name);
+                        let message = self.never(reach, &arm.patterns, &state.name);
                         self.refuse(module, arm.place, message);
                     } else {
                         self.refuse(
@@ -3013,32 +3422,10 @@ impl<'p> Expanding<'p> {
             if shared {
                 shared_reached[index - own] = true;
             }
-            // What it takes, of what reaches it.
-            let mut bound: Option<BTreeMap<String, Ty>> = None;
-            let mut matched = Space::default();
-            for (pattern, written_pattern) in patterns.iter().zip(&arm.patterns) {
-                let meeting = left.meet(pattern);
-                let taken = meeting.bindings(pattern);
-                matched.extend(meeting);
-                match &bound {
-                    None => bound = Some(taken),
-                    Some(before) => {
-                        let one: BTreeSet<&String> = before.keys().collect();
-                        let other: BTreeSet<&String> = taken.keys().collect();
-                        if let Some(alone) = one.symmetric_difference(&other).next() {
-                            self.refuse(
-                                module,
-                                arm.place,
-                                format!("both sides of | take the same names: {alone} is on one side only"),
-                            );
-                        }
-                        let _ = written_pattern;
-                    }
-                }
-            }
-            let bound = bound.unwrap_or_default();
+            let (reach_matched, reach_bound) =
+                self.alternative_bindings(&compiled, &reach_left, module, arm.place, true);
             let mut seen = scope.clone();
-            for (taken, ty) in &bound {
+            for (taken, ty) in &reach_bound {
                 if seen.values.contains_key(taken) {
                     self.refuse(
                         module,
@@ -3055,6 +3442,29 @@ impl<'p> Expanding<'p> {
                     },
                 );
             }
+            let concrete = if same_space {
+                None
+            } else if compiled
+                .iter()
+                .any(|(pat, typed)| left.may_typed(&TypedPat { pat, types: typed }))
+            {
+                let (matched, bound) =
+                    self.alternative_bindings(&compiled, &left, module, arm.place, false);
+                let mut concrete_seen = scope.clone();
+                for (taken, ty) in &bound {
+                    concrete_seen.values.insert(
+                        taken.clone(),
+                        Known {
+                            expr: Expr::Bound(taken.clone()),
+                            ty: ty.clone(),
+                            origin: None,
+                        },
+                    );
+                }
+                Some((concrete_seen, matched))
+            } else {
+                Some((scope.clone(), Space::default()))
+            };
             let to = self.target(
                 module,
                 machine,
@@ -3062,23 +3472,27 @@ impl<'p> Expanding<'p> {
                 &arm.target,
                 &seen,
                 arm.place,
-                &matched,
+                &reach_matched,
+                concrete.as_ref(),
                 prefix,
                 thens,
                 headers,
                 ends,
             );
+            let patterns: Vec<Pat> = compiled.iter().map(|(pat, _)| pat.clone()).collect();
             rules.push(Rule {
-                patterns: patterns.clone(),
+                patterns,
                 written: written.clone(),
                 to,
             });
-            for pattern in &patterns {
-                left = left.minus(pattern);
+            for (pat, typed) in &compiled {
+                let tp = TypedPat { pat, types: typed };
+                left = left.minus_typed(&tp);
+                reach_left = reach_left.minus_typed(&tp);
             }
             last_written = written;
         }
-        if let Some(shape) = left.0.first() {
+        if let Some(shape) = left.0.first().or_else(|| reach_left.0.first()) {
             let message = match shape {
                 Shape::Anything => format!(
                     "{} is data and can end with anything: it needs a * arm",
@@ -3154,6 +3568,7 @@ impl<'p> Expanding<'p> {
         scope: &Scope<'p>,
         place: Place,
         matched: &Space,
+        concrete: Option<&(Scope<'p>, Space)>,
         prefix: &str,
         thens: &[Then],
         headers: &[Level],
@@ -3239,7 +3654,33 @@ impl<'p> Expanding<'p> {
                         }
                     }
                 }
-                self.produced.entry(key).or_default().extend(outcomes);
+                self.declared_produced
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(outcomes.clone());
+                match concrete {
+                    None => {
+                        self.produced.entry(key).or_default().extend(outcomes);
+                    }
+                    Some((_, concrete_matched)) if concrete_matched.is_empty() => {}
+                    Some((concrete_scope, concrete_matched)) => {
+                        let concrete_ty = match ending {
+                            None => Ty::Out(concrete_matched.clone()),
+                            Some(ending) => {
+                                self.ending(ending, concrete_scope, place, concrete_matched)
+                                    .1
+                            }
+                        };
+                        let concrete_outcomes = match concrete_ty {
+                            Ty::Out(space) => space,
+                            _ => Space::of(vec![Shape::Anything]),
+                        };
+                        self.produced
+                            .entry(key)
+                            .or_default()
+                            .extend(concrete_outcomes);
+                    }
+                }
                 match then {
                     Then::End(state) if state.is_empty() => {
                         let end = format!("^{}", written.trim_start_matches('^'));
@@ -3645,6 +4086,64 @@ fn items_of(term: &Term) -> Option<Vec<(String, String)>> {
 fn parameter_name(parameter: &Parameter) -> &str {
     match parameter {
         Parameter::Value { name, .. } | Parameter::Machine { name, .. } => name,
+    }
+}
+
+fn has_machine_params(machine: &MachineDefinition) -> bool {
+    machine
+        .parameters
+        .iter()
+        .any(|parameter| matches!(parameter, Parameter::Machine { .. }))
+}
+
+fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) -> bool {
+    if machines.is_empty() {
+        return false;
+    }
+    match term {
+        Term::Side(each) | Term::Sequence(each) => each
+            .iter()
+            .any(|term| term_uses_machine_param(term, machines)),
+        Term::Name {
+            module,
+            name,
+            arguments,
+            ..
+        } => {
+            (module.is_none() && machines.contains_key(name))
+                || arguments.iter().flatten().any(|argument| match argument {
+                    Argument::Given(term) | Argument::Named { given: term, .. } => {
+                        term_uses_machine_param(term, machines)
+                    }
+                    Argument::Written { body, .. } => term_uses_machine_param(body, machines),
+                    Argument::Rename(_) => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn collect_type_refs(ty: &TypeExpression, into: &mut Vec<String>) {
+    match ty {
+        TypeExpression::Named(name) => into.push(name.clone()),
+        TypeExpression::List(each) | TypeExpression::Union(each) => {
+            for item in each {
+                collect_type_refs(item, into);
+            }
+        }
+        TypeExpression::Outcome {
+            fields: Some(fields),
+            ..
+        } => {
+            for field in fields {
+                if let TypeField::Type(ty) = field {
+                    collect_type_refs(ty, into);
+                }
+            }
+        }
+        TypeExpression::Text
+        | TypeExpression::Number
+        | TypeExpression::Outcome { fields: None, .. } => {}
     }
 }
 

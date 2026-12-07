@@ -13,13 +13,58 @@ use std::fmt;
 use crate::syntax::Head;
 use crate::value::{Pat, PatField, Reading, Val, head_name, under};
 
+/// Identity of a record type: canonical `(module, definition)` when resolved
+/// during compilation, or a bare name when coming from an external value.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordTy {
+    pub(crate) id: Option<(usize, usize)>,
+    pub(crate) name: String,
+}
+
+impl RecordTy {
+    pub(crate) fn defined(module: usize, index: usize, name: String) -> RecordTy {
+        RecordTy {
+            id: Some((module, index)),
+            name,
+        }
+    }
+
+    pub(crate) fn named(name: String) -> RecordTy {
+        RecordTy { id: None, name }
+    }
+}
+
+impl PartialEq for RecordTy {
+    fn eq(&self, other: &RecordTy) -> bool {
+        match (self.id, other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name == other.name,
+        }
+    }
+}
+
+impl Eq for RecordTy {}
+
+impl fmt::Display for RecordTy {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "{}", self.name)
+    }
+}
+
+/// A compiled pattern paired with the resolved types of its typed bindings,
+/// preserving canonical record identities during compile-time checks.
+pub(crate) struct TypedPat<'a> {
+    pub(crate) pat: &'a Pat,
+    pub(crate) types: &'a BTreeMap<String, Ty>,
+}
+
 /// The type of a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ty {
     Text,
     Number,
     List(Box<Ty>),
-    Record(String),
+    Record(RecordTy),
     /// An outcome, or a list of outcomes, taken whole.
     Out(Space),
     /// What only the run knows: data, or a value of `...`.
@@ -136,22 +181,37 @@ impl Space {
     /// What is left of this space once a pattern has taken what it surely
     /// takes.
     pub(crate) fn minus(&self, pattern: &Pat) -> Space {
+        let none = BTreeMap::new();
+        self.minus_typed(&TypedPat {
+            pat: pattern,
+            types: &none,
+        })
+    }
+
+    /// What is left of this space once a typed pattern has taken what it
+    /// surely takes.
+    pub(crate) fn minus_typed(&self, pattern: &TypedPat) -> Space {
         Space::of(
             self.0
                 .iter()
-                .flat_map(|shape| minus_shape(shape, pattern))
+                .flat_map(|shape| minus_shape(shape, pattern.pat, pattern.types))
                 .collect(),
         )
     }
 
-    /// Whether a pattern can match a value of this space.
-    pub(crate) fn may(&self, pattern: &Pat) -> bool {
-        self.0.iter().any(|shape| may_shape(pattern, shape))
+    /// Whether a typed pattern can match a value of this space.
+    pub(crate) fn may_typed(&self, pattern: &TypedPat) -> bool {
+        self.0
+            .iter()
+            .any(|shape| may_shape(pattern.pat, shape, pattern.types))
     }
 
-    /// The part of this space that a pattern can match.
-    pub(crate) fn meet(&self, pattern: &Pat) -> Space {
-        let meeting = self.0.iter().filter(|shape| may_shape(pattern, shape));
+    /// The part of this space that a typed pattern can match.
+    pub(crate) fn meet_typed(&self, pattern: &TypedPat) -> Space {
+        let meeting = self
+            .0
+            .iter()
+            .filter(|shape| may_shape(pattern.pat, shape, pattern.types));
         Space::of(meeting.cloned().collect())
     }
 
@@ -169,13 +229,33 @@ impl Space {
         })
     }
 
-    /// The types of the values a pattern takes from this space, by name.
-    pub(crate) fn bindings(&self, pattern: &Pat) -> BTreeMap<String, Ty> {
+    /// The types of the values a typed pattern takes from this space, by name.
+    pub(crate) fn bindings_typed(&self, pattern: &TypedPat) -> BTreeMap<String, Ty> {
         let mut found: BTreeMap<String, Ty> = BTreeMap::new();
-        for shape in self.0.iter().filter(|shape| may_shape(pattern, shape)) {
-            bind_shape(pattern, shape, &mut found);
+        for shape in self
+            .0
+            .iter()
+            .filter(|shape| may_shape(pattern.pat, shape, pattern.types))
+        {
+            bind_shape(pattern.pat, shape, pattern.types, &mut found);
         }
         found
+    }
+}
+
+/// Combines the types that two `|` alternatives give to the same bound name,
+/// or `None` when the alternatives give incompatible types.
+pub(crate) fn unify_ty(left: &Ty, right: &Ty) -> Option<Ty> {
+    match (left, right) {
+        (Ty::Any, _) | (_, Ty::Any) => Some(Ty::Any),
+        (Ty::Out(a), Ty::Out(b)) => {
+            let mut both = a.clone();
+            both.extend(b.clone());
+            Some(Ty::Out(both))
+        }
+        (Ty::List(a), Ty::List(b)) => Some(Ty::List(Box::new(unify_ty(a, b)?))),
+        (a, b) if a == b => Some(a.clone()),
+        _ => None,
     }
 }
 
@@ -194,7 +274,12 @@ fn join(found: &mut BTreeMap<String, Ty>, name: &str, ty: Ty) {
     }
 }
 
-fn bind_shape(pattern: &Pat, shape: &Shape, found: &mut BTreeMap<String, Ty>) {
+fn bind_shape(
+    pattern: &Pat,
+    shape: &Shape,
+    typed: &BTreeMap<String, Ty>,
+    found: &mut BTreeMap<String, Ty>,
+) {
     let (bind, fields) = match pattern {
         Pat::Anything { bind } | Pat::Kind { bind } => (bind, None),
         Pat::Outcome { bind, fields, .. } => (bind, fields.as_deref()),
@@ -220,7 +305,7 @@ fn bind_shape(pattern: &Pat, shape: &Shape, found: &mut BTreeMap<String, Ty>) {
                     (Fields::Exact(types), Some(at)) => field_ty(&types[at]),
                     _ => Ty::Any,
                 };
-                bind_field(field, ty, found);
+                bind_field(field, ty, typed, found);
             }
         }
         (Pat::List { .. }, Shape::List(elements)) => {
@@ -229,7 +314,7 @@ fn bind_shape(pattern: &Pat, shape: &Shape, found: &mut BTreeMap<String, Ty>) {
                 for element in elements {
                     each.extend(element.clone());
                 }
-                bind_field(found_one, Ty::Out(each), found);
+                bind_field(found_one, Ty::Out(each), typed, found);
                 return;
             }
             let aligned = align(fields, elements.len());
@@ -238,42 +323,58 @@ fn bind_shape(pattern: &Pat, shape: &Shape, found: &mut BTreeMap<String, Ty>) {
                     Some(at) => Ty::Out(elements[at].clone()),
                     None => Ty::Any,
                 };
-                bind_field(field, ty, found);
+                bind_field(field, ty, typed, found);
             }
         }
         (Pat::List { .. }, Shape::ListOf(element)) => {
             for field in fields {
-                bind_field(field, Ty::Out((**element).clone()), found);
+                bind_field(field, Ty::Out((**element).clone()), typed, found);
             }
         }
         (_, Shape::Anything) => {
             for field in fields {
-                bind_field(field, Ty::Any, found);
+                bind_field(field, Ty::Any, typed, found);
             }
         }
         _ => {}
     }
 }
 
-fn bind_field(field: &PatField, ty: Ty, found: &mut BTreeMap<String, Ty>) {
+fn bind_field(
+    field: &PatField,
+    ty: Ty,
+    typed: &BTreeMap<String, Ty>,
+    found: &mut BTreeMap<String, Ty>,
+) {
     match field {
         PatField::Bind { name, reading } => {
             let ty = match reading {
-                Some(reading) => reading_ty(reading),
+                Some(reading) => bound_reading_ty(name, reading, typed),
                 None => ty,
             };
             join(found, name, ty);
         }
         PatField::Pattern(pattern) => match ty {
             Ty::Out(space) => {
-                for shape in space.0.iter().filter(|shape| may_shape(pattern, shape)) {
-                    bind_shape(pattern, shape, found);
+                for shape in space
+                    .0
+                    .iter()
+                    .filter(|shape| may_shape(pattern, shape, typed))
+                {
+                    bind_shape(pattern, shape, typed, found);
                 }
             }
-            _ => bind_shape(pattern, &Shape::Anything, found),
+            _ => bind_shape(pattern, &Shape::Anything, typed, found),
         },
         _ => {}
     }
+}
+
+fn bound_reading_ty(name: &str, reading: &Reading, typed: &BTreeMap<String, Ty>) -> Ty {
+    typed
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| reading_ty(reading))
 }
 
 /// The type a reading gives what it reads.
@@ -282,7 +383,7 @@ pub(crate) fn reading_ty(reading: &Reading) -> Ty {
         Reading::Text => Ty::Text,
         Reading::Number => Ty::Number,
         Reading::List(each) => Ty::List(Box::new(reading_ty(each))),
-        Reading::Record { ty, .. } => Ty::Record(ty.clone()),
+        Reading::Record { ty, .. } => Ty::Record(RecordTy::named(ty.clone())),
         Reading::Any => Ty::Any,
     }
 }
@@ -301,7 +402,7 @@ pub(crate) fn value_ty(value: &Val) -> Ty {
         Val::Text(_) => Ty::Text,
         Val::Number(_) => Ty::Number,
         Val::List(list) => Ty::List(Box::new(list.first().map_or(Ty::Any, value_ty))),
-        Val::Record { ty, .. } => Ty::Record(ty.clone()),
+        Val::Record { ty, .. } => Ty::Record(RecordTy::named(ty.clone())),
         Val::Outcome { head, values } => Ty::Out(Space::of(vec![Space::outcome(
             head.clone(),
             values
@@ -388,7 +489,7 @@ fn shape_fits(shape: &Shape, other: &Shape) -> bool {
 }
 
 /// Whether a pattern can match a value of a shape.
-pub(crate) fn may_shape(pattern: &Pat, shape: &Shape) -> bool {
+pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, Ty>) -> bool {
     if *shape == Shape::Anything {
         return true;
     }
@@ -407,7 +508,7 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape) -> bool {
                     None => false,
                     Some(aligned) => fields.iter().zip(&aligned).all(|(field, at)| match at {
                         None => true,
-                        Some(at) => may_field(field, &types[*at]),
+                        Some(at) => may_field(field, &types[*at], typed),
                     }),
                 },
             },
@@ -416,43 +517,48 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape) -> bool {
         Pat::List { fields, .. } => match shape {
             Shape::List(elements) => {
                 if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
-                    return elements.iter().any(|element| may_element(found, element));
+                    return elements
+                        .iter()
+                        .any(|element| may_element(found, element, typed));
                 }
                 match align(fields, elements.len()) {
                     None => false,
                     Some(aligned) => fields.iter().zip(&aligned).all(|(field, at)| match at {
                         None => true,
-                        Some(at) => may_element(field, &elements[*at]),
+                        Some(at) => may_element(field, &elements[*at], typed),
                     }),
                 }
             }
             Shape::ListOf(each) => fields
                 .iter()
-                .all(|field| *field == PatField::Rest || may_element(field, each)),
+                .all(|field| *field == PatField::Rest || may_element(field, each, typed)),
             _ => false,
         },
     }
 }
 
-fn may_element(field: &PatField, element: &Space) -> bool {
+fn may_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) -> bool {
     match field {
-        PatField::Pattern(pattern) => element.may(pattern),
+        PatField::Pattern(pattern) => element.may_typed(&TypedPat {
+            pat: pattern,
+            types: typed,
+        }),
         PatField::Literal(_) => false,
         _ => true,
     }
 }
 
-fn may_field(field: &PatField, ty: &FieldTy) -> bool {
+fn may_field(field: &PatField, ty: &FieldTy, typed: &BTreeMap<String, Ty>) -> bool {
     match (field, ty) {
         (PatField::Any | PatField::Rest, _) | (PatField::Bind { reading: None, .. }, _) => true,
         (
             PatField::Bind {
+                name,
                 reading: Some(reading),
-                ..
             },
             ty,
         ) => {
-            let read = reading_ty(reading);
+            let read = bound_reading_ty(name, reading, typed);
             match ty {
                 FieldTy::Ty(Ty::Text | Ty::Any) => true,
                 FieldTy::Ty(ty) => ty_fits(ty, &read),
@@ -461,24 +567,27 @@ fn may_field(field: &PatField, ty: &FieldTy) -> bool {
         }
         (PatField::Literal(value), FieldTy::Literal(theirs)) => value == theirs,
         (PatField::Literal(value), FieldTy::Ty(ty)) => ty_fits(&value_ty(value), ty),
-        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => space.may(pattern),
+        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => space.may_typed(&TypedPat {
+            pat: pattern,
+            types: typed,
+        }),
         (PatField::Pattern(_), FieldTy::Ty(Ty::Any)) => true,
         (PatField::Pattern(_), _) => false,
     }
 }
 
 /// Whether a pattern's place takes every value of a type.
-fn covers_field(field: &PatField, ty: &FieldTy) -> bool {
+fn covers_field(field: &PatField, ty: &FieldTy, typed: &BTreeMap<String, Ty>) -> bool {
     match (field, ty) {
         (PatField::Any | PatField::Rest, _) | (PatField::Bind { reading: None, .. }, _) => true,
         (
             PatField::Bind {
+                name,
                 reading: Some(reading),
-                ..
             },
             ty,
         ) => {
-            let read = reading_ty(reading);
+            let read = bound_reading_ty(name, reading, typed);
             match ty {
                 FieldTy::Ty(Ty::Any) => false,
                 FieldTy::Ty(ty) => read == *ty,
@@ -487,30 +596,40 @@ fn covers_field(field: &PatField, ty: &FieldTy) -> bool {
         }
         (PatField::Literal(value), FieldTy::Literal(theirs)) => value == theirs,
         (PatField::Literal(_), FieldTy::Ty(_)) => false,
-        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => {
-            space.minus(pattern).is_empty()
-        }
+        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => space
+            .minus_typed(&TypedPat {
+                pat: pattern,
+                types: typed,
+            })
+            .is_empty(),
         (PatField::Pattern(_), _) => false,
     }
 }
 
 /// What is left of a value's type once a pattern's place has taken what it
 /// surely takes: `Some` when that is known, empty when it takes all.
-fn field_left(field: &PatField, ty: &FieldTy) -> Option<Vec<FieldTy>> {
-    if covers_field(field, ty) {
+fn field_left(
+    field: &PatField,
+    ty: &FieldTy,
+    typed: &BTreeMap<String, Ty>,
+) -> Option<Vec<FieldTy>> {
+    if covers_field(field, ty, typed) {
         return Some(Vec::new());
     }
     match (field, ty) {
         (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => {
-            Some(vec![FieldTy::Ty(Ty::Out(space.minus(pattern)))])
+            Some(vec![FieldTy::Ty(Ty::Out(space.minus_typed(&TypedPat {
+                pat: pattern,
+                types: typed,
+            })))])
         }
         _ => None,
     }
 }
 
 /// What is left of one shape once a pattern has taken what it surely takes.
-fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
-    if !may_shape(pattern, shape) {
+fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Vec<Shape> {
+    if !may_shape(pattern, shape, typed) {
         return vec![shape.clone()];
     }
     match (pattern, shape) {
@@ -537,7 +656,13 @@ fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
             }
             Fields::Exact(types) => {
                 let aligned = align(fields, types.len()).expect("a pattern that may match aligns");
-                let rows = decompose(fields, &aligned, types, covers_field, field_left);
+                let rows = decompose(
+                    fields,
+                    &aligned,
+                    types,
+                    |field, ty| covers_field(field, ty, typed),
+                    |field, ty| field_left(field, ty, typed),
+                );
                 rows.into_iter()
                     .map(|types| Shape::Outcome {
                         head: head.clone(),
@@ -555,7 +680,7 @@ fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
                 // No element matches: each is what the pattern leaves of it.
                 let left: Option<Vec<Space>> = elements
                     .iter()
-                    .map(|element| element_left(found, element))
+                    .map(|element| element_left(found, element, typed))
                     .collect();
                 return match left {
                     Some(left) if left.iter().any(Space::is_empty) => Vec::new(),
@@ -564,7 +689,13 @@ fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
                 };
             }
             let aligned = align(fields, elements.len()).expect("a pattern that may match aligns");
-            let rows = decompose(fields, &aligned, &types, covers_element, element_field_left);
+            let rows = decompose(
+                fields,
+                &aligned,
+                &types,
+                |field, ty| covers_element(field, ty, typed),
+                |field, ty| element_field_left(field, ty, typed),
+            );
             rows.into_iter()
                 .map(|row| {
                     Shape::List(
@@ -583,7 +714,7 @@ fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
                 return Vec::new();
             }
             if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
-                return match element_left(found, each) {
+                return match element_left(found, each, typed) {
                     Some(left) => vec![Shape::ListOf(Box::new(left))],
                     None => vec![shape.clone()],
                 };
@@ -596,31 +727,44 @@ fn minus_shape(shape: &Shape, pattern: &Pat) -> Vec<Shape> {
 
 /// What a pattern's place leaves of the outcomes of an element, when that is
 /// known.
-fn element_left(field: &PatField, element: &Space) -> Option<Space> {
+fn element_left(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) -> Option<Space> {
     match field {
-        PatField::Pattern(pattern) => Some(element.minus(pattern)),
+        PatField::Pattern(pattern) => Some(element.minus_typed(&TypedPat {
+            pat: pattern,
+            types: typed,
+        })),
         PatField::Any | PatField::Bind { .. } => Some(Space::default()),
         _ => None,
     }
 }
 
-fn covers_element(field: &PatField, ty: &FieldTy) -> bool {
+fn covers_element(field: &PatField, ty: &FieldTy, typed: &BTreeMap<String, Ty>) -> bool {
     match (field, ty) {
-        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => {
-            space.minus(pattern).is_empty()
-        }
+        (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => space
+            .minus_typed(&TypedPat {
+                pat: pattern,
+                types: typed,
+            })
+            .is_empty(),
         (PatField::Any | PatField::Rest | PatField::Bind { .. }, _) => true,
         _ => false,
     }
 }
 
-fn element_field_left(field: &PatField, ty: &FieldTy) -> Option<Vec<FieldTy>> {
-    if covers_element(field, ty) {
+fn element_field_left(
+    field: &PatField,
+    ty: &FieldTy,
+    typed: &BTreeMap<String, Ty>,
+) -> Option<Vec<FieldTy>> {
+    if covers_element(field, ty, typed) {
         return Some(Vec::new());
     }
     match (field, ty) {
         (PatField::Pattern(pattern), FieldTy::Ty(Ty::Out(space))) => {
-            Some(vec![FieldTy::Ty(Ty::Out(space.minus(pattern)))])
+            Some(vec![FieldTy::Ty(Ty::Out(space.minus_typed(&TypedPat {
+                pat: pattern,
+                types: typed,
+            })))])
         }
         _ => None,
     }
@@ -633,8 +777,8 @@ fn decompose(
     fields: &[PatField],
     aligned: &[Option<usize>],
     types: &[FieldTy],
-    covers: fn(&PatField, &FieldTy) -> bool,
-    left: fn(&PatField, &FieldTy) -> Option<Vec<FieldTy>>,
+    covers: impl Fn(&PatField, &FieldTy) -> bool,
+    left: impl Fn(&PatField, &FieldTy) -> Option<Vec<FieldTy>>,
 ) -> Vec<Vec<FieldTy>> {
     let mut by_place: Vec<Option<&PatField>> = vec![None; types.len()];
     for (field, at) in fields.iter().zip(aligned) {
