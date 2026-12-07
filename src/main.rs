@@ -578,15 +578,20 @@ impl Answers {
         };
         let answer = Val::outcome(Head::Ok, vec![Val::Text(answer.trim().to_owned())]);
         let mut waiting = locked(&self.waiting);
-        match waiting.states.get(state) {
-            Some(waits) => {
-                let _ = waits.send(answer);
+        if let Some(waits) = waiting.states.remove(state) {
+            if let Err(mpsc::SendError(answer)) = waits.send(answer) {
+                waiting
+                    .early
+                    .entry(state.to_owned())
+                    .or_default()
+                    .push_back(answer);
             }
-            None => waiting
+        } else {
+            waiting
                 .early
                 .entry(state.to_owned())
                 .or_default()
-                .push_back(answer),
+                .push_back(answer);
         }
     }
 
@@ -611,11 +616,15 @@ impl Answers {
             }
             waiting.states.insert(state.to_owned(), answer);
         }
-        let answer = match limit {
+        let mut answer = match limit {
             Some(limit) => answered.recv_timeout(limit).ok(),
             None => answered.recv().ok(),
         };
-        locked(&self.waiting).states.remove(state);
+        if answer.is_none() {
+            let mut waiting = locked(&self.waiting);
+            waiting.states.remove(state);
+            answer = answered.try_recv().ok();
+        }
         answer.unwrap_or_else(timeout)
     }
 }
