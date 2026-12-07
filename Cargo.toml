@@ -17,15 +17,26 @@ serde_json = "1.0.154"
 
 [features]
 default = ["command"]
+# Filesystem module loading (`Program::load`), multi-threaded execution
+# (`Flat::run`, `Flat::run_with`), and shell command work/wait runners.
+run = []
 # The `machine` command, which does what its chain of files and operations
 # describes.
-command = ["dep:clic"]
+command = ["run", "dep:clic"]
 
 [[bin]]
 name = "machine"
 required-features = ["command"]
 # The documentation of the crate is that of its library.
 doc = false
+
+[[test]]
+name = "language"
+required-features = ["run"]
+
+[[test]]
+name = "run"
+required-features = ["run"]
 
 [dependencies]
 clic = { workspace = true, features = ["chain"], optional = true }
