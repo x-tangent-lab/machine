@@ -6,16 +6,18 @@
 //! prefix before it, and commands before and after; and the answer to a
 //! wait from a shell command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use humantime_serde::re::humantime;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,256 @@ use serde_json::Value;
 
 use crate::syntax::Head;
 use crate::{At, Does, Doing, Flat, Position, Refused, Task, Val, Work};
+
+/// Which output stream of a command produced a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// A cloneable, thread-safe handle that cancels a run (or one task) and
+/// terminates any active child process groups registered with it.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    inner: Arc<CancelInner>,
+}
+
+#[derive(Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    state: Mutex<CancelState>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    pgids: BTreeSet<i32>,
+    children: Vec<Weak<CancelInner>>,
+}
+
+impl Cancel {
+    /// Creates a new cancellation handle.
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    /// Whether cancellation has been triggered.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Creates a child handle that cancels automatically when this handle is
+    /// cancelled, while allowing independent cancellation of the child alone.
+    pub fn child(&self) -> Cancel {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let child = Cancel::new();
+        if state.cancelled {
+            child.inner.cancelled.store(true, Ordering::SeqCst);
+            child
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .cancelled = true;
+            return child;
+        }
+        state.children.retain(|weak| weak.strong_count() > 0);
+        state.children.push(Arc::downgrade(&child.inner));
+        child
+    }
+
+    /// Triggers cancellation, cascades to child handles, and terminates every
+    /// tracked child process group (`SIGTERM`, brief grace, then `SIGKILL`).
+    pub fn cancel(&self) {
+        let mut pgids = Vec::new();
+        let mut stack = vec![Arc::clone(&self.inner)];
+        while let Some(node) = stack.pop() {
+            node.cancelled.store(true, Ordering::SeqCst);
+            let mut state = node
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.cancelled = true;
+            pgids.extend(state.pgids.iter().copied());
+            for weak in &state.children {
+                if let Some(child) = weak.upgrade() {
+                    stack.push(child);
+                }
+            }
+            state.children.retain(|weak| weak.strong_count() > 0);
+        }
+        unix::terminate_pgids(&pgids);
+    }
+
+    /// Registers a spawned child process group; if already cancelled,
+    /// terminates it immediately so no child can escape a concurrent cancel.
+    fn register_pgid(&self, pgid: i32) -> PgidGuard {
+        let already_cancelled = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.pgids.insert(pgid);
+            state.cancelled
+        };
+        if already_cancelled {
+            unix::terminate_pgid(pgid);
+        }
+        PgidGuard {
+            inner: Arc::clone(&self.inner),
+            pgid,
+        }
+    }
+}
+
+struct PgidGuard {
+    inner: Arc<CancelInner>,
+    pgid: i32,
+}
+
+impl Drop for PgidGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.pgids.remove(&self.pgid);
+    }
+}
+
+/// Execution options for [`Flat::run_with`].
+#[derive(Clone, Default)]
+pub struct RunOptions {
+    /// Maximum number of work tasks (`Command`, `Arguments`, `Data`) running
+    /// concurrently. `Wait` tasks are never queued behind this limit.
+    /// `None` (or `Some(0)`) means unbounded.
+    pub concurrency: Option<usize>,
+    /// Optional cancellation handle for the run.
+    pub cancel: Option<Cancel>,
+}
+
+/// Runtime context passed to each task invoked by [`Flat::run_with`].
+pub struct Context {
+    /// Cancellation handle for this task (cancelled when the run is cancelled).
+    pub cancel: Cancel,
+    /// Whether more than one work task is running concurrently.
+    pub concurrent: bool,
+}
+
+/// Line-buffered callback invoked for each line written by a command.
+pub type OutputHook<'a> = dyn Fn(&str, Stream, &str) + Sync + 'a;
+
+/// Per-call runtime controls for [`Running::shell_with`] that are not part of
+/// serializable [`Running`] configuration.
+#[derive(Default)]
+pub struct ShellOptions<'a> {
+    /// Cancellation handle whose tracked child process group is killed on cancel.
+    pub cancel: Option<&'a Cancel>,
+    /// When `true` and `Running.show` is enabled, prefix each line written to
+    /// stderr with `[<state>] ` so concurrent output never interleaves mid-line.
+    pub tag: bool,
+    /// Optional line-buffered hook invoked with `(state, stream, line)` for
+    /// every line written by the command (flushing any trailing partial line
+    /// on EOF).
+    pub on_output: Option<&'a OutputHook<'a>>,
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    const GRACE: Duration = Duration::from_millis(200);
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn isolate(command: &mut Command) {
+        command.process_group(0);
+    }
+
+    pub fn terminate_pgid(pgid: i32) {
+        terminate_pgids(&[pgid]);
+    }
+
+    pub fn terminate_pgids(pgids: &[i32]) {
+        let valid: Vec<i32> = pgids.iter().copied().filter(|&p| p > 0).collect();
+        if valid.is_empty() {
+            return;
+        }
+        for &pgid in &valid {
+            // SAFETY: POSIX `kill(-pgid, SIGTERM)` signals the process group.
+            unsafe {
+                kill(-pgid, SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + GRACE;
+        while Instant::now() < deadline {
+            let any_alive = valid.iter().any(|&pgid| unsafe { kill(-pgid, 0) } == 0);
+            if !any_alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for &pgid in &valid {
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+
+    /// Terminates a process group whose leader is `child`, reaping `child`
+    /// during the grace period so `kill(-pgid, 0)` does not wait on a zombie.
+    pub fn terminate_child_group(child: &mut Child) {
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        if pgid <= 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        unsafe {
+            kill(-pgid, SIGTERM);
+        }
+        let deadline = Instant::now() + GRACE;
+        while Instant::now() < deadline {
+            let _ = child.try_wait();
+            if unsafe { kill(-pgid, 0) } != 0 {
+                let _ = child.wait();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        unsafe {
+            kill(-pgid, SIGKILL);
+        }
+        let _ = child.wait();
+    }
+}
+
+#[cfg(not(unix))]
+mod unix {
+    use std::process::{Child, Command};
+
+    pub fn isolate(_command: &mut Command) {}
+    pub fn terminate_pgid(_pgid: i32) {}
+    pub fn terminate_pgids(_pgids: &[i32]) {}
+    pub fn terminate_child_group(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
 
 /// How a whole run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,47 +303,110 @@ impl Flat {
         work: impl Fn(&Task) -> Val + Sync,
         wait: impl Fn(&Task) -> Option<Val> + Sync,
     ) -> Result<Ran, Stopped> {
-        if let Some(stopped) = self.unrunnable() {
-            return Err(stopped);
+        self.run_with(
+            from,
+            &RunOptions::default(),
+            |task, _| work(task),
+            |task, _| wait(task),
+        )
+    }
+
+    /// Runs the machine from a position with execution options (work-only
+    /// concurrency bound and cancellation handle). `Wait` tasks are never
+    /// queued behind `options.concurrency`.
+    pub fn run_with(
+        &self,
+        from: Position,
+        options: &RunOptions,
+        work: impl Fn(&Task, &Context) -> Val + Sync,
+        wait: impl Fn(&Task, &Context) -> Option<Val> + Sync,
+    ) -> Result<Ran, Stopped> {
+        self.check_runnable()?;
+        let root_cancel = options.cancel.clone().unwrap_or_default();
+        if root_cancel.is_cancelled() {
+            return Err(Stopped::Cancelled(Box::new(from)));
         }
+        let work_limit = options.concurrency.filter(|&cap| cap > 0);
         thread::scope(|scope| {
             let (done, results) = mpsc::channel();
             let mut position = from;
             // The states whose task was started and has not ended with an
-            // outcome, and how many of those tasks still run.
+            // outcome, and counts of currently executing work vs wait threads.
             let mut started: BTreeSet<String> = BTreeSet::new();
-            let mut running = 0;
+            let mut running_work = 0usize;
+            let mut running_waits = 0usize;
             loop {
+                if root_cancel.is_cancelled() {
+                    return Err(Stopped::Cancelled(Box::new(position)));
+                }
                 let tasks = match self.at(&position) {
                     At::End(state, outcome) => {
                         return Ok(Ran::Ended(state.to_owned(), outcome.clone()));
                     }
                     At::Pending(tasks) => tasks,
                 };
-                let fresh: Vec<Task> = tasks
-                    .into_iter()
-                    .filter(|task| started.insert(task.state.clone()))
-                    .collect();
-                for task in fresh {
-                    running += 1;
+                let mut wait_batch = Vec::new();
+                let mut work_batch = Vec::new();
+                for task in tasks {
+                    if started.contains(&task.state) {
+                        continue;
+                    }
+                    if matches!(task.doing, Doing::Wait { .. }) {
+                        wait_batch.push(task);
+                    } else if work_limit.is_none_or(|cap| running_work + work_batch.len() < cap) {
+                        work_batch.push(task);
+                    }
+                }
+                let concurrent_work = running_work + work_batch.len() > 1;
+                for task in wait_batch {
+                    started.insert(task.state.clone());
+                    running_waits += 1;
                     let told = Told {
                         state: task.state.clone(),
+                        is_work: false,
                         done: Some(done.clone()),
                     };
-                    let (work, wait) = (&work, &wait);
+                    let ctx = Context {
+                        cancel: root_cancel.child(),
+                        concurrent: false,
+                    };
+                    let wait = &wait;
                     scope.spawn(move || {
-                        let outcome = match &task.doing {
-                            Doing::Wait { .. } => wait(&task),
-                            _ => Some(work(&task)),
-                        };
+                        let outcome = wait(&task, &ctx);
                         told.tell(outcome);
                     });
                 }
-                if running == 0 {
+                for task in work_batch {
+                    started.insert(task.state.clone());
+                    running_work += 1;
+                    let told = Told {
+                        state: task.state.clone(),
+                        is_work: true,
+                        done: Some(done.clone()),
+                    };
+                    let ctx = Context {
+                        cancel: root_cancel.child(),
+                        concurrent: concurrent_work,
+                    };
+                    let work = &work;
+                    scope.spawn(move || {
+                        let outcome = Some(work(&task, &ctx));
+                        told.tell(outcome);
+                    });
+                }
+                if running_work + running_waits == 0 {
                     return Ok(Ran::Waiting(position));
                 }
-                let (state, ending) = results.recv().expect("each task tells how it ended");
-                running -= 1;
+                let (state, is_work, ending) =
+                    results.recv().expect("each task tells how it ended");
+                if is_work {
+                    running_work -= 1;
+                } else {
+                    running_waits -= 1;
+                }
+                if root_cancel.is_cancelled() {
+                    return Err(Stopped::Cancelled(Box::new(position)));
+                }
                 let outcome = match ending {
                     Ending::Outcome(outcome) => outcome,
                     Ending::Unanswered => continue,
@@ -101,6 +416,15 @@ impl Flat {
                 position = self.next(&position, &state, &outcome)?;
             }
         })
+    }
+
+    /// Checks that every state (and parallel branch) of this flat machine can
+    /// be run: no state is open (missing a machine argument) or misses a value.
+    pub fn check_runnable(&self) -> Result<(), Stopped> {
+        match self.unrunnable() {
+            Some(stopped) => Err(stopped),
+            None => Ok(()),
+        }
     }
 
     /// Why no run can do the machine: its first state, or that of one of
@@ -154,6 +478,9 @@ pub enum Stopped {
     Open(String),
     /// A state whose work uses a value that the run was not given.
     Missing { state: String, value: String },
+    /// The run was cancelled before reaching an end, at its last consistent
+    /// position.
+    Cancelled(Box<Position>),
 }
 
 impl From<Refused> for Stopped {
@@ -174,6 +501,7 @@ impl fmt::Display for Stopped {
                 formatter,
                 "the state `{state}` uses `{value}`, which the run does not give"
             ),
+            Stopped::Cancelled(_) => write!(formatter, "the run was cancelled"),
         }
     }
 }
@@ -191,14 +519,15 @@ enum Ending {
 /// Tells how the task of a state ended, or, when it panicked, that it did.
 struct Told {
     state: String,
-    done: Option<Sender<(String, Ending)>>,
+    is_work: bool,
+    done: Option<Sender<(String, bool, Ending)>>,
 }
 
 impl Told {
     fn tell(mut self, outcome: Option<Val>) {
         if let Some(done) = self.done.take() {
             let ending = outcome.map_or(Ending::Unanswered, Ending::Outcome);
-            let _ = done.send((self.state.clone(), ending));
+            let _ = done.send((self.state.clone(), self.is_work, ending));
         }
     }
 }
@@ -207,7 +536,7 @@ impl Drop for Told {
     fn drop(&mut self) {
         // It is dropped without having told only when its task panicked.
         if let Some(done) = self.done.take() {
-            let _ = done.send((self.state.clone(), Ending::Panicked));
+            let _ = done.send((self.state.clone(), self.is_work, Ending::Panicked));
         }
     }
 }
@@ -236,6 +565,13 @@ pub struct Running {
     /// A command line run once that work or wait has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Working directory for commands and before/after hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Base environment variables applied to commands and hooks before state
+    /// values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Default for Running {
@@ -246,6 +582,8 @@ impl Default for Running {
             prefix: Vec::new(),
             before: None,
             after: None,
+            dir: None,
+            env: BTreeMap::new(),
         }
     }
 }
@@ -259,13 +597,24 @@ impl Running {
     /// the status a shell gives it, and one that cannot start fails with
     /// 127 and why. It reads nothing.
     pub fn shell(&self, task: &Task) -> Val {
+        self.shell_with(task, &ShellOptions::default())
+    }
+
+    /// Like [`Running::shell`], with per-call cancellation, line-tagged
+    /// stderr output, and line-buffered output streaming hooks.
+    pub fn shell_with(&self, task: &Task, options: &ShellOptions<'_>) -> Val {
         let number = self.number(task);
         if let Some(hook) = &self.before {
-            self.hook(hook, "before", task, None, number);
+            self.hook(hook, "before", task, None, number, options);
         }
-        let outcome = self.command(task, number);
-        if let Some(hook) = &self.after {
-            self.hook(hook, "after", task, Some(&outcome), number);
+        if options.cancel.is_some_and(Cancel::is_cancelled) {
+            return refused(130, "cancelled");
+        }
+        let outcome = self.command(task, number, options);
+        if !options.cancel.is_some_and(Cancel::is_cancelled)
+            && let Some(hook) = &self.after
+        {
+            self.hook(hook, "after", task, Some(&outcome), number, options);
         }
         outcome
     }
@@ -273,14 +622,21 @@ impl Running {
     /// Runs the command before a state's wait, if there is one.
     pub fn before(&self, task: &Task) {
         if let Some(hook) = &self.before {
-            self.hook(hook, "before", task, None, None);
+            self.hook(hook, "before", task, None, None, &ShellOptions::default());
         }
     }
 
     /// Runs the command after a state's wait, if there is one.
     pub fn after(&self, task: &Task, outcome: &Val) {
         if let Some(hook) = &self.after {
-            self.hook(hook, "after", task, Some(outcome), None);
+            self.hook(
+                hook,
+                "after",
+                task,
+                Some(outcome),
+                None,
+                &ShellOptions::default(),
+            );
         }
     }
 
@@ -302,16 +658,20 @@ impl Running {
         task: &Task,
         outcome: Option<&Val>,
         number: Option<u32>,
+        options: &ShellOptions<'_>,
     ) {
         let mut command = Command::new("/bin/sh");
+        command.args(["-c", hook]).envs(&self.env);
+        if let Some(dir) = &self.dir {
+            command.current_dir(dir);
+        }
         command
-            .args(["-c", hook])
             .env("MACHINE_STATE", &task.state)
             .env("MACHINE_WORK", work_text(&task.doing));
         if let Some(outcome) = outcome {
             command.env("MACHINE_OUTCOME", outcome.to_json().to_string());
         }
-        match self.started(command, task, number, &format!(".{when}")) {
+        match self.started(command, task, number, &format!(".{when}"), options) {
             Val::Outcome { head: Head::Ok, .. } => {}
             Val::Outcome { values, .. } => {
                 let status = values.first().map(Val::to_string).unwrap_or_default();
@@ -325,7 +685,7 @@ impl Running {
     }
 
     /// Runs the command of a task, after the prefix.
-    fn command(&self, task: &Task, number: Option<u32>) -> Val {
+    fn command(&self, task: &Task, number: Option<u32>, options: &ShellOptions<'_>) -> Val {
         let mut arguments: Vec<String> = self.prefix.clone();
         let environment = match &task.doing {
             Doing::Command { line, environment } => {
@@ -345,15 +705,28 @@ impl Running {
             return refused(127, "an empty argument list");
         };
         let mut command = Command::new(program);
-        command
-            .args(rest)
-            .envs(environment.iter().map(|(name, value)| (name, value)));
-        self.started(command, task, number, "")
+        command.args(rest).envs(&self.env);
+        if let Some(dir) = &self.dir {
+            command.current_dir(dir);
+        }
+        command.envs(environment.iter().map(|(name, value)| (name, value)));
+        self.started(command, task, number, "", options)
     }
 
     /// Starts a program, and gives its outcome: what it wrote, kept, shown
     /// and logged as the options say, and how it ended.
-    fn started(&self, mut command: Command, task: &Task, number: Option<u32>, kind: &str) -> Val {
+    fn started(
+        &self,
+        mut command: Command,
+        task: &Task,
+        number: Option<u32>,
+        kind: &str,
+        options: &ShellOptions<'_>,
+    ) -> Val {
+        if options.cancel.is_some_and(Cancel::is_cancelled) {
+            return refused(130, "cancelled");
+        }
+        unix::isolate(&mut command);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -366,7 +739,7 @@ impl Running {
             }
         };
         match command.spawn() {
-            Ok(child) => finished(child, self.show, logs),
+            Ok(child) => finished(child, &task.state, self.show, logs, options),
             Err(error) => refused(127, &error.to_string()),
         }
     }
@@ -413,42 +786,39 @@ fn refused(status: i64, why: &str) -> Val {
 }
 
 /// The outcome of a program that started: what it wrote, kept, shown when
-/// `show` says so and written in its logs, and how it ended.
-fn finished(mut child: Child, show: bool, logs: Option<(File, File)>) -> Val {
-    let copy = |mut from: Box<dyn Read + Send>, mut log: Option<File>| {
-        thread::spawn(move || {
-            let mut kept = Vec::new();
-            let mut buffer = [0; 8192];
-            while let Ok(read) = from.read(&mut buffer) {
-                if read == 0 {
-                    break;
-                }
-                kept.extend_from_slice(&buffer[..read]);
-                if show {
-                    let _ = io::stderr().lock().write_all(&buffer[..read]);
-                }
-                if let Some(log) = &mut log {
-                    let _ = log.write_all(&buffer[..read]);
-                }
-            }
-            kept
-        })
-    };
+/// `show` says so (auto-tagged with `[<state>] ` when `options.tag` is set),
+/// delivered line-by-line to `options.on_output`, written in its logs, and how
+/// it ended.
+fn finished(
+    mut child: Child,
+    state: &str,
+    show: bool,
+    logs: Option<(File, File)>,
+    options: &ShellOptions<'_>,
+) -> Val {
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+    let _guard = options
+        .cancel
+        .filter(|_| pgid > 0)
+        .map(|cancel| cancel.register_pgid(pgid));
     let (output_log, errors_log) = match logs {
         Some((output, errors)) => (Some(output), Some(errors)),
         None => (None, None),
     };
-    let output = copy(
-        Box::new(child.stdout.take().expect("the output of the program")),
-        output_log,
-    );
-    let errors = copy(
-        Box::new(child.stderr.take().expect("the errors of the program")),
-        errors_log,
-    );
-    let status = child.wait();
-    let output = text(output.join().unwrap_or_default());
-    let errors = text(errors.join().unwrap_or_default());
+    let stdout = child.stdout.take().expect("the output of the program");
+    let stderr = child.stderr.take().expect("the errors of the program");
+    let (status, output_bytes, errors_bytes) = thread::scope(|scope| {
+        let out_handle = scope
+            .spawn(move || drain_stream(stdout, Stream::Stdout, state, show, output_log, options));
+        let err_handle = scope
+            .spawn(move || drain_stream(stderr, Stream::Stderr, state, show, errors_log, options));
+        let status = child.wait();
+        let output_bytes = out_handle.join().unwrap_or_default();
+        let errors_bytes = err_handle.join().unwrap_or_default();
+        (status, output_bytes, errors_bytes)
+    });
+    let output = text(output_bytes);
+    let errors = text(errors_bytes);
     match status {
         Ok(status) if status.success() => Val::outcome(Head::Ok, vec![output, errors]),
         Ok(status) => Val::outcome(Head::Fail, vec![Val::Number(code(status)), output, errors]),
@@ -457,6 +827,77 @@ fn finished(mut child: Child, show: bool, logs: Option<(File, File)>) -> Val {
             vec![Val::Number(127), output, Val::Text(error.to_string())],
         ),
     }
+}
+
+/// Reads all bytes from one child pipe, writing them to `log`, optionally
+/// forwarding to stderr (raw when untagged, line-prefixed with `[<state>] `
+/// when `options.tag` is set), and invoking `options.on_output` per line.
+fn drain_stream(
+    mut from: impl Read,
+    stream: Stream,
+    state: &str,
+    show: bool,
+    mut log: Option<File>,
+    options: &ShellOptions<'_>,
+) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut pending = Vec::new();
+    let line_mode = options.tag || options.on_output.is_some();
+    let mut buffer = [0; 8192];
+    while let Ok(read) = from.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read];
+        kept.extend_from_slice(chunk);
+        if let Some(log) = &mut log {
+            let _ = log.write_all(chunk);
+        }
+        if !line_mode {
+            if show {
+                let _ = io::stderr().lock().write_all(chunk);
+            }
+            continue;
+        }
+        pending.extend_from_slice(chunk);
+        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let mut raw: Vec<u8> = pending.drain(..=nl).collect();
+            raw.pop(); // '\n'
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            let line = String::from_utf8_lossy(&raw);
+            if show {
+                let mut err = io::stderr().lock();
+                if options.tag {
+                    let _ = writeln!(err, "[{state}] {line}");
+                } else {
+                    let _ = writeln!(err, "{line}");
+                }
+            }
+            if let Some(hook) = options.on_output {
+                hook(state, stream, &line);
+            }
+        }
+    }
+    if line_mode && !pending.is_empty() {
+        if pending.last() == Some(&b'\r') {
+            pending.pop();
+        }
+        let line = String::from_utf8_lossy(&pending);
+        if show {
+            let mut err = io::stderr().lock();
+            if options.tag {
+                let _ = writeln!(err, "[{state}] {line}");
+            } else {
+                let _ = write!(err, "{line}");
+            }
+        }
+        if let Some(hook) = options.on_output {
+            hook(state, stream, &line);
+        }
+    }
+    kept
 }
 
 /// The exit status of a program, as a shell gives it.
@@ -488,6 +929,18 @@ fn text(bytes: Vec<u8>) -> Val {
 /// that the arms name in `MACHINE_ANSWERS`. It reads nothing, and what it
 /// writes as errors goes to the caller's.
 pub fn answer(command: &str, state: &str, doing: &Doing, limit: Option<Duration>) -> Option<Val> {
+    answer_with(command, state, doing, limit, None)
+}
+
+/// Like [`answer`], with an optional cancellation handle and Unix process-group
+/// cleanup on timeout or cancellation.
+pub fn answer_with(
+    command: &str,
+    state: &str,
+    doing: &Doing,
+    limit: Option<Duration>,
+    cancel: Option<&Cancel>,
+) -> Option<Val> {
     let Doing::Wait {
         about,
         answers,
@@ -496,7 +949,11 @@ pub fn answer(command: &str, state: &str, doing: &Doing, limit: Option<Duration>
     else {
         return Some(Val::fail());
     };
+    if cancel.is_some_and(Cancel::is_cancelled) {
+        return None;
+    }
     let mut asking = Command::new("/bin/sh");
+    unix::isolate(&mut asking);
     asking
         .args(["-c", command])
         .env("MACHINE_STATE", state)
@@ -517,6 +974,10 @@ pub fn answer(command: &str, state: &str, doing: &Doing, limit: Option<Duration>
             return Some(Val::fail());
         }
     };
+    let pgid = i32::try_from(asked.id()).unwrap_or(0);
+    let _guard = cancel
+        .filter(|_| pgid > 0)
+        .map(|cancel| cancel.register_pgid(pgid));
     let mut said = asked
         .stdout
         .take()
@@ -527,13 +988,20 @@ pub fn answer(command: &str, state: &str, doing: &Doing, limit: Option<Duration>
         let _ = said.read_to_string(&mut answer);
         let _ = heard.send(answer);
     });
-    let answer = match limit {
-        Some(limit) => hearing.recv_timeout(limit).ok(),
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let answer = match deadline {
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            hearing.recv_timeout(left).ok()
+        }
         None => hearing.recv().ok(),
     };
+    if cancel.is_some_and(Cancel::is_cancelled) {
+        unix::terminate_child_group(&mut asked);
+        return None;
+    }
     let Some(answer) = answer else {
-        let _ = asked.kill();
-        let _ = asked.wait();
+        unix::terminate_child_group(&mut asked);
         return Some(Val::outcome(Head::Timeout, Vec::new()));
     };
     match asked.wait() {

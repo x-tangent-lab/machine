@@ -25,7 +25,10 @@ pub use crate::layout::format;
 pub use crate::load::{Program, Refusals};
 pub use crate::parse::{Error as ParseError, parse};
 pub use crate::print::format_module;
-pub use crate::run::{Ran, Running, Stopped, answer};
+pub use crate::run::{
+    Cancel, Context, OutputHook, Ran, RunOptions, Running, ShellOptions, Stopped, Stream, answer,
+    answer_with,
+};
 pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scope, Val};
 
 /// A machine with every call copied in where it is made: what is checked,

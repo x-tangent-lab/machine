@@ -2,12 +2,19 @@
 //! answering waits via `answer`, saving and resuming runs with parallel waits
 //! and deadlines, and consecutive stdin answer delivery without races.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use machine::syntax::Head;
-use machine::{Doing, Running, Task, Val, answer};
+use machine::{
+    Cancel, Doing, Program, Ran, RunOptions, Running, ShellOptions, Stopped, Stream, Task, Val,
+    answer,
+};
 use serde_json::json;
 
 fn scratch(name: &str) -> PathBuf {
@@ -33,6 +40,7 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
         prefix: vec!["env".into(), "PREFIX_MARK=from-prefix".into()],
         before: Some("printf 'before:%s|%s' \"$MACHINE_STATE\" \"$MACHINE_WORK\"; exit 3".into()),
         after: Some("printf 'after:%s' \"$MACHINE_OUTCOME\"".into()),
+        ..Running::default()
     };
 
     // Exit 0 strips trailing newline while preserving internal newlines, sees
@@ -183,6 +191,253 @@ fn answer_command_handles_reply_empty_failure_and_timeout() {
             Some(Duration::from_millis(50))
         ),
         Some(Val::outcome(Head::Timeout, Vec::new()))
+    );
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe { kill(pid, 0) == 0 }
+}
+
+/// Waits briefly until `path` holds a parseable PID written by a spawned shell.
+#[cfg(unix)]
+fn wait_for_pid(path: &Path) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            return pid;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for pid file {}", path.display());
+}
+
+/// `Flat::check_runnable`, `Flat::run_with` work-only concurrency, `Running`
+/// `dir`/`env` isolation, and line-buffered `on_output` streaming hooks.
+#[test]
+fn check_runnable_concurrency_dir_env_and_streaming() {
+    let dir = scratch("run-options");
+    let file = dir.join("flow.machine");
+    fs::write(
+        &file,
+        r#"
+use std: all
+
+need(VAL) = $ echo "$VAL"
+open-runner(job: @ok | @fail(...)) = job
+
+work(NAME) = $ echo "$NAME"
+waiter -> @ok | @fail
+  ask: ? "Go?"
+    @ok(yes)                    -> ^@ok
+    *                           -> ^@fail
+
+mixed -> @ok | @fail(...)
+  both: all(work(NAME = a & b & c) & waiter & waiter)
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+    )
+    .unwrap();
+    let program = Program::load(&file, &[]).unwrap();
+
+    // `check_runnable` catches missing values and open machine parameters.
+    let missing = program.flatten(Some("need"), &BTreeMap::new()).unwrap();
+    assert!(matches!(
+        missing.check_runnable(),
+        Err(Stopped::Missing { ref value, .. }) if value == "VAL"
+    ));
+    let open = program
+        .flatten(Some("open-runner"), &BTreeMap::new())
+        .unwrap();
+    assert!(matches!(open.check_runnable(), Err(Stopped::Open(_))));
+
+    // `concurrency = Some(1)` bounds work tasks to 1 while both waits run
+    // immediately without deadlocking or starving work.
+    let flat = program.flatten(Some("mixed"), &BTreeMap::new()).unwrap();
+    flat.check_runnable().unwrap();
+    let active_work = AtomicUsize::new(0);
+    let max_work = AtomicUsize::new(0);
+    let waits_started = Arc::new(AtomicUsize::new(0));
+    let saw_concurrent = Arc::new(Mutex::new(Vec::new()));
+    let ran = flat
+        .run_with(
+            flat.start().unwrap(),
+            &RunOptions {
+                concurrency: Some(1),
+                cancel: None,
+            },
+            |_task, ctx| {
+                let now = active_work.fetch_add(1, Ordering::SeqCst) + 1;
+                max_work.fetch_max(now, Ordering::SeqCst);
+                saw_concurrent.lock().unwrap().push(ctx.concurrent);
+                thread::sleep(Duration::from_millis(25));
+                active_work.fetch_sub(1, Ordering::SeqCst);
+                Val::ok()
+            },
+            |_task, _ctx| {
+                waits_started.fetch_add(1, Ordering::SeqCst);
+                // Block until BOTH waits have started while work is capped at 1.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while waits_started.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(waits_started.load(Ordering::SeqCst), 2);
+                Some(Val::outcome(Head::Ok, vec![Val::Text("yes".into())]))
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ran,
+        Ran::Ended(_, Val::Outcome { head: Head::Ok, .. })
+    ));
+    assert_eq!(max_work.load(Ordering::SeqCst), 1);
+    assert!(saw_concurrent.lock().unwrap().iter().all(|&c| !c));
+
+    // `Running.dir` and `Running.env` isolate working dir and base env (with
+    // state env taking precedence), and `on_output` streams lines + partial EOF.
+    let workdir = dir.join("sub");
+    fs::create_dir_all(&workdir).unwrap();
+    let running = Running {
+        show: false,
+        dir: Some(workdir.clone()),
+        env: BTreeMap::from([
+            ("BASE".into(), "from-base".into()),
+            ("OVERRIDE".into(), "from-base".into()),
+        ]),
+        ..Running::default()
+    };
+    let task = Task {
+        state: "stream/test".into(),
+        doing: Doing::Command {
+            line: "printf '%s\\n%s|%s' \"$(pwd -P)\" \"$BASE\" \"$OVERRIDE\"; printf 'err-line\\npartial' >&2".into(),
+            environment: vec![("OVERRIDE".into(), "from-state".into())],
+        },
+        entry: 1,
+    };
+    let lines: Mutex<Vec<(String, Stream, String)>> = Mutex::new(Vec::new());
+    let hook = |state: &str, stream: Stream, line: &str| {
+        lines
+            .lock()
+            .unwrap()
+            .push((state.to_owned(), stream, line.to_owned()));
+    };
+    let out = running.shell_with(
+        &task,
+        &ShellOptions {
+            cancel: None,
+            tag: false,
+            on_output: Some(&hook),
+        },
+    );
+    let canonical = fs::canonicalize(&workdir).unwrap();
+    assert_eq!(
+        out,
+        Val::outcome(
+            Head::Ok,
+            vec![
+                Val::Text(format!("{}\nfrom-base|from-state", canonical.display())),
+                Val::Text("err-line\npartial".into()),
+            ]
+        )
+    );
+    let collected = lines.into_inner().unwrap();
+    assert!(collected.contains(&(
+        "stream/test".into(),
+        Stream::Stdout,
+        canonical.display().to_string()
+    )));
+    assert!(collected.contains(&(
+        "stream/test".into(),
+        Stream::Stdout,
+        "from-base|from-state".into()
+    )));
+    assert!(collected.contains(&("stream/test".into(), Stream::Stderr, "err-line".into())));
+    assert!(collected.contains(&("stream/test".into(), Stream::Stderr, "partial".into())));
+}
+
+/// Cancelling a run and timing out `answer` both kill entire Unix process
+/// groups, leaving no orphaned grandchildren behind.
+#[cfg(unix)]
+#[test]
+fn cancel_and_answer_timeout_kill_process_groups() {
+    let dir = scratch("pgid");
+    let pid_file = dir.join("grandchild.pid");
+    let machine_file = dir.join("sleep.machine");
+    fs::write(
+        &machine_file,
+        format!(
+            "top = $ sleep 30 & echo $! > {}; wait\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let flat = Program::load(&machine_file, &[])
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap();
+    let cancel = Cancel::new();
+    let trigger = cancel.clone();
+    let pid_watch = pid_file.clone();
+    let handle = thread::spawn(move || {
+        let pid = wait_for_pid(&pid_watch);
+        assert!(process_alive(pid));
+        trigger.cancel();
+        pid
+    });
+    let running = Running {
+        show: false,
+        ..Running::default()
+    };
+    let result = flat.run_with(
+        flat.start().unwrap(),
+        &RunOptions {
+            concurrency: None,
+            cancel: Some(cancel),
+        },
+        |task, ctx| {
+            running.shell_with(
+                task,
+                &ShellOptions {
+                    cancel: Some(&ctx.cancel),
+                    tag: false,
+                    on_output: None,
+                },
+            )
+        },
+        |_, _| None,
+    );
+    let grandchild = handle.join().unwrap();
+    assert!(matches!(result, Err(Stopped::Cancelled(_))), "{result:?}");
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !process_alive(grandchild),
+        "grandchild {grandchild} survived cancel"
+    );
+
+    // `answer` timeout also kills grandchildren in the command's process group.
+    let ans_pid = dir.join("answer-child.pid");
+    let doing = Doing::Wait {
+        about: json!("Slow?"),
+        limit: Some(Duration::from_millis(150)),
+        answers: Vec::new(),
+    };
+    let cmd = format!("sleep 30 & echo $! > {}; wait", ans_pid.display());
+    assert_eq!(
+        answer(&cmd, "ask", &doing, Some(Duration::from_millis(150))),
+        Some(Val::outcome(Head::Timeout, Vec::new()))
+    );
+    let child_pid = wait_for_pid(&ans_pid);
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !process_alive(child_pid),
+        "answer grandchild {child_pid} survived timeout"
     );
 }
 
@@ -337,6 +592,96 @@ top -> @ok | @fail
             assert!(stdout.contains("@ok(three)"), "{stdout}");
             assert!(stdout.contains("@ok(done)"), "{stdout}");
             assert!(stdout.contains("{\"ended\":\"@ok\"}"), "{stdout}");
+        }
+    }
+
+    /// CLI supports `dir`, `env.*`, `concurrency`, auto-tags parallel stderr
+    /// lines (leaving single-task output raw), and terminates grandchild
+    /// process groups cleanly on `SIGTERM`.
+    #[test]
+    fn cli_dir_env_auto_tag_and_sigterm_cleanup() {
+        let dir = scratch("cli-options");
+        let workdir = dir.join("work");
+        fs::create_dir_all(&workdir).unwrap();
+        let file = dir.join("flow.machine");
+        fs::write(
+            &file,
+            r#"
+use std: all
+
+one = $ printf '%s|%s\n' "$(pwd -P)" "$BASE" >&2
+a = $ sleep 0.05; printf 'from-a\n' >&2
+b = $ sleep 0.05; printf 'from-b\n' >&2
+par = all(a & b)
+"#,
+        )
+        .unwrap();
+        let entry = format!("entry={}", file.display());
+        let dir_arg = format!("dir={}", workdir.display());
+        let canonical = fs::canonicalize(&workdir).unwrap();
+
+        // Single-task run stays byte-transparent (no `[state]` prefix) and uses `dir` + `env`.
+        let single = machine_bin(
+            &["run", &entry, "start=one", &dir_arg, "env.BASE=ok-env"],
+            None,
+        );
+        assert_eq!(single.status.code(), Some(0), "{single:?}");
+        let single_err = String::from_utf8_lossy(&single.stderr);
+        assert_eq!(single_err, format!("{}|ok-env\n", canonical.display()));
+
+        // Concurrent parallel run auto-prefixes stderr lines with `[<state>] `.
+        let par = machine_bin(&["run", &entry, "start=par"], None);
+        assert_eq!(par.status.code(), Some(0), "{par:?}");
+        let par_err = String::from_utf8_lossy(&par.stderr);
+        assert!(par_err.contains("[run/a] from-a\n"), "{par_err}");
+        assert!(par_err.contains("[run/b] from-b\n"), "{par_err}");
+
+        // `concurrency=1` runs parallel branches serially -> untagged stderr.
+        let serial = machine_bin(&["run", &entry, "start=par", "concurrency=1"], None);
+        assert_eq!(serial.status.code(), Some(0), "{serial:?}");
+        let serial_err = String::from_utf8_lossy(&serial.stderr);
+        assert!(serial_err.contains("from-a\n") && !serial_err.contains("[run/a]"));
+
+        // `concurrency=0` is refused cleanly.
+        let bad = machine_bin(&["run", &entry, "start=par", "concurrency=0"], None);
+        assert_eq!(bad.status.code(), Some(125), "{bad:?}");
+
+        // `SIGTERM` stops the run with 143 and leaves no orphan grandchild.
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid_file = dir.join("cli-grandchild.pid");
+            let slow = dir.join("slow.machine");
+            fs::write(
+                &slow,
+                format!(
+                    "top = $ sleep 30 & echo $! > {}; wait\n",
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            let slow_entry = format!("entry={}", slow.display());
+            let mut child = Command::new(env!("CARGO_BIN_EXE_machine"))
+                .args(["run", &slow_entry])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let grandchild = wait_for_pid(&pid_file);
+            assert!(process_alive(grandchild));
+            unsafe {
+                kill(child.id() as i32, 15);
+            }
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(143));
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                !process_alive(grandchild),
+                "CLI grandchild {grandchild} survived SIGTERM"
+            );
         }
     }
 }
