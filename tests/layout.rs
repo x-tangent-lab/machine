@@ -246,4 +246,17 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
         })],
     };
     assert!(format_module(&dangling).is_err());
+
+    // Labeled expressions in sequences, parallel lists, and state steps round-trip.
+    let labeled = "\
+pipeline = first: all(a & b), second: all(c & d)
+both = all(frontend: (build, test) & backend: (build, test))
+
+flow -> @ok | @fail(...)
+  run: first: all(a & b), second: all(c & d)
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+";
+    assert_eq!(format(labeled).unwrap(), labeled);
+    assert_eq!(format_module(&parse(labeled).unwrap()).unwrap(), labeled);
 }

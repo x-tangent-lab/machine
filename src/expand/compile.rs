@@ -196,11 +196,13 @@ impl<'p> Expanding<'p> {
 
     // Compiling.
 
-    /// Compiles a plan, so that its outcome goes where `then` says. Returns
-    /// what starts it, and what it ends with.
+    /// Compiles a plan under `prefix`, so that its outcome goes where `then`
+    /// says. Returns what starts it, and what it ends with.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
         &mut self,
         plan: Plan<'p>,
+        prefix: &str,
         then: &Then,
         within: &[Call],
         module: usize,
@@ -212,13 +214,47 @@ impl<'p> Expanding<'p> {
                 let to = then.to(Expr::Known(Val::ok()), ends);
                 (to, Space::ok())
             }
-            Plan::One(run) => self.compile_run(*run, then, within, ends),
-            Plan::Sequence(plans) => {
+            Plan::One(run) => self.compile_run(*run, prefix, then, within, ends),
+            Plan::Named {
+                name,
+                item,
+                explicit: true,
+                place: label_place,
+                plan,
+            } => match *plan {
+                Plan::One(mut run) if run.item.is_none() => {
+                    run.name = name;
+                    self.compile_run(*run, prefix, then, within, ends)
+                }
+                Plan::Named {
+                    explicit: false,
+                    plan: inner,
+                    ..
+                } => {
+                    let sub = format!("{prefix}{name}/");
+                    self.compile(*inner, &sub, then, within, module, label_place, ends)
+                }
+                other => {
+                    let sub = format!("{prefix}{}/", segment(&name, &item));
+                    self.compile(other, &sub, then, within, module, label_place, ends)
+                }
+            },
+            Plan::Named {
+                name,
+                item,
+                explicit: false,
+                place: wrap_place,
+                plan,
+            } => {
+                let sub = format!("{prefix}{}/", segment(&name, &item));
+                self.compile(*plan, &sub, then, within, module, wrap_place, ends)
+            }
+            Plan::Sequence(mut plans) => {
+                self.disambiguate_siblings(&mut plans, false, module, place);
                 let mut next: Option<To> = None;
                 let mut space = Space::default();
-                let mut each: Vec<Plan<'p>> = plans;
                 let mut starts = Vec::new();
-                while let Some(plan) = each.pop() {
+                while let Some(plan) = plans.pop() {
                     if matches!(plan, Plan::Side(_)) {
                         self.refuse(module, place, "in a sequence, a list side by side is not a success: join it with all or any");
                         continue;
@@ -230,7 +266,8 @@ impl<'p> Expanding<'p> {
                             rest: Box::new(then.clone()),
                         },
                     };
-                    let (to, plan_space) = self.compile(plan, &then, within, module, place, ends);
+                    let (to, plan_space) =
+                        self.compile(plan, prefix, &then, within, module, place, ends);
                     if starts.is_empty() {
                         space.extend(plan_space);
                     } else {
@@ -260,19 +297,17 @@ impl<'p> Expanding<'p> {
     fn compile_run(
         &mut self,
         run: Run<'p>,
+        prefix: &str,
         then: &Then,
         within: &[Call],
         ends: &mut BTreeSet<String>,
     ) -> (To, Space) {
-        let name = match &run.item {
-            Some(item) => format!("{}{}/{item}", run.prefix, run.name),
-            None => format!("{}{}", run.prefix, run.name),
-        };
+        let name = format!("{prefix}{}", segment(&run.name, &run.item));
         let header_space = self.callee_space(&run);
         let arms = then.arms(ends);
         let mut inside = within.to_vec();
         inside.push(Call {
-            state: run.prefix.trim_end_matches('/').to_owned(),
+            state: prefix.trim_end_matches('/').to_owned(),
             machine: run.name.clone(),
             item: run.item.clone(),
         });
@@ -527,35 +562,36 @@ impl<'p> Expanding<'p> {
     pub(super) fn parallel(
         &mut self,
         plan: Plan<'p>,
-        name: &str,
+        prefix: &str,
         module: usize,
         place: Place,
     ) -> (Does, Space) {
-        let Plan::Side(plans) = plan else {
+        let Plan::Side(mut plans) = plan else {
             unreachable!("a parallel state runs a list");
         };
+        self.disambiguate_siblings(&mut plans, true, module, place);
         let mut branches = Vec::new();
         let mut spaces = Vec::new();
         for plan in plans {
-            let (machine, item) = match &plan {
-                Plan::One(run) => (run.name.clone(), run.item.clone()),
-                _ => (name.to_owned(), None),
-            };
+            let (machine, item, end) = branch_meta(&plan, prefix);
             self.flats.push(BTreeMap::new());
             let mut ends = BTreeSet::new();
-            let end = match (&plan, &item) {
-                (Plan::One(run), Some(item)) => format!("{}{}/{item}/^", run.prefix, run.name),
-                (Plan::One(run), None) => format!("{}{}/^", run.prefix, run.name),
-                _ => format!("{name}/^"),
-            };
-            let (to, space) = self.compile(plan, &Then::End(end), &[], module, place, &mut ends);
+            let (to, space) = self.compile(
+                plan,
+                prefix,
+                &Then::End(end.clone()),
+                &[],
+                module,
+                place,
+                &mut ends,
+            );
             for end in ends {
                 self.keep(&end, plain(Does::End {}), module, place);
             }
             let start = match to {
                 To::Enter { state, binds } if binds.is_empty() => state,
                 to => {
-                    let start = format!("{name}/{machine}");
+                    let start = end.strip_suffix("/^").unwrap_or(&end).to_owned();
                     self.keep(&start, plain(Does::Call { start: to }), module, place);
                     start
                 }
@@ -589,6 +625,114 @@ impl<'p> Expanding<'p> {
             Does::Parallel(branches),
             Space::of(vec![Shape::List(spaces)]),
         )
+    }
+
+    /// Disambiguates colliding unnamed siblings in source order (`-1`, `-2`, …),
+    /// wraps anonymous parallel branches (`1`, `2`, …), and refuses duplicate
+    /// explicit labels.
+    fn disambiguate_siblings(
+        &mut self,
+        plans: &mut [Plan<'p>],
+        for_parallel: bool,
+        module: usize,
+        place: Place,
+    ) {
+        let mut explicit_labels: BTreeSet<String> = BTreeSet::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for plan in plans.iter_mut() {
+            if let Plan::Named {
+                name,
+                explicit: true,
+                place: label_place,
+                ..
+            } = plan
+                && !explicit_labels.insert(name.clone())
+            {
+                self.refuse(
+                    module,
+                    *label_place,
+                    format!("two steps are labeled `{name}`"),
+                );
+                // Disambiguate internally after reporting so compilation
+                // does not emit cascade state-name collision errors.
+                let mut n = 2usize;
+                while !explicit_labels.insert(format!("{name}-{n}")) {
+                    n += 1;
+                }
+                *name = format!("{name}-{n}");
+            }
+            if let Some(key) = sibling_key(plan) {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        let mut taken: BTreeSet<String> = explicit_labels.clone();
+        let mut taken_roots: BTreeSet<String> = explicit_labels.clone();
+        for plan in plans.iter() {
+            if matches!(plan, Plan::Named { explicit: true, .. }) {
+                continue;
+            }
+            if let Some(key) = sibling_key(plan)
+                && counts[&key] == 1
+                && root_segment(plan).is_none_or(|root| !explicit_labels.contains(root))
+            {
+                taken.insert(key);
+                if let Some(root) = root_segment(plan) {
+                    taken_roots.insert(root.to_owned());
+                }
+            }
+        }
+        let mut anon = 0usize;
+        for plan in plans.iter_mut() {
+            if matches!(plan, Plan::Named { explicit: true, .. }) {
+                continue;
+            }
+            if let Some(key) = sibling_key(plan) {
+                if let Some(root) = root_segment(plan).map(str::to_owned)
+                    && explicit_labels.contains(&root)
+                {
+                    let mut n = 1usize;
+                    let tail = key.strip_prefix(&root).unwrap_or("");
+                    loop {
+                        let candidate_root = format!("{root}-{n}");
+                        let candidate_key = format!("{candidate_root}{tail}");
+                        if !taken_roots.contains(&candidate_root) && !taken.contains(&candidate_key)
+                        {
+                            suffix_root(plan, n);
+                            taken_roots.insert(candidate_root);
+                            taken.insert(candidate_key);
+                            break;
+                        }
+                        n += 1;
+                    }
+                } else if counts[&key] > 1 {
+                    let mut n = 1usize;
+                    loop {
+                        let candidate = format!("{key}-{n}");
+                        let root_conflict =
+                            !candidate.contains('/') && taken_roots.contains(&candidate);
+                        if !taken.contains(&candidate) && !root_conflict {
+                            suffix_leaf(plan, n);
+                            if !candidate.contains('/') {
+                                taken_roots.insert(candidate.clone());
+                            }
+                            taken.insert(candidate);
+                            break;
+                        }
+                        n += 1;
+                    }
+                }
+            } else if for_parallel {
+                anon += 1;
+                let inner = std::mem::replace(plan, Plan::Unit);
+                *plan = Plan::Named {
+                    name: anon.to_string(),
+                    item: None,
+                    explicit: false,
+                    place,
+                    plan: Box::new(inner),
+                };
+            }
+        }
     }
 
     // Machines with states.
@@ -741,12 +885,14 @@ impl<'p> Expanding<'p> {
         let (does, mut space, declared) = match &state.step {
             Written::Run(term) => {
                 let declared = self.declared_term_space(term, &seen, module, state.place);
-                let plan = self.plan(term, &seen, &format!("{name}/"), module, state.place);
+                let plan = self.plan(term, &seen, module, state.place);
+                let step_prefix = format!("{name}/");
                 let (does, space) = match plan {
-                    Plan::Side(_) => self.parallel(plan, &name, module, state.place),
+                    Plan::Side(_) => self.parallel(plan, &step_prefix, module, state.place),
                     plan => {
                         let (start, space) = self.compile(
                             plan,
+                            &step_prefix,
                             &Then::Feed(name.clone()),
                             within,
                             module,
@@ -1284,4 +1430,136 @@ fn answers(arms: &[Rule]) -> Vec<String> {
         }
     }
     answers
+}
+
+fn segment(name: &str, item: &Option<String>) -> String {
+    match item {
+        Some(item) => format!("{name}/{item}"),
+        None => name.to_owned(),
+    }
+}
+
+fn sibling_key(plan: &Plan<'_>) -> Option<String> {
+    match plan {
+        Plan::One(run) => Some(segment(&run.name, &run.item)),
+        Plan::Named {
+            name,
+            explicit: true,
+            ..
+        } => Some(name.clone()),
+        Plan::Named {
+            name,
+            item,
+            explicit: false,
+            plan,
+            ..
+        } => {
+            let seg = segment(name, item);
+            if matches!(
+                plan.as_ref(),
+                Plan::One(_)
+                    | Plan::Named {
+                        explicit: false,
+                        ..
+                    }
+            ) && let Some(child) = sibling_key(plan)
+            {
+                Some(format!("{seg}/{child}"))
+            } else {
+                Some(seg)
+            }
+        }
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => None,
+    }
+}
+
+fn root_segment<'a>(plan: &'a Plan<'_>) -> Option<&'a str> {
+    match plan {
+        Plan::One(run) => Some(&run.name),
+        Plan::Named { name, .. } => Some(name),
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => None,
+    }
+}
+
+fn suffix_leaf(plan: &mut Plan<'_>, suffix: usize) {
+    match plan {
+        Plan::One(run) => match &mut run.item {
+            Some(item) => *item = format!("{item}-{suffix}"),
+            None => run.name = format!("{}-{suffix}", run.name),
+        },
+        Plan::Named {
+            name,
+            item,
+            explicit: false,
+            plan,
+            ..
+        } => {
+            if matches!(
+                plan.as_ref(),
+                Plan::One(_)
+                    | Plan::Named {
+                        explicit: false,
+                        ..
+                    }
+            ) {
+                suffix_leaf(plan, suffix);
+            } else if let Some(item) = item {
+                *item = format!("{item}-{suffix}");
+            } else {
+                *name = format!("{name}-{suffix}");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn suffix_root(plan: &mut Plan<'_>, suffix: usize) {
+    match plan {
+        Plan::One(run) => run.name = format!("{}-{suffix}", run.name),
+        Plan::Named { name, .. } => *name = format!("{name}-{suffix}"),
+        _ => {}
+    }
+}
+
+fn branch_meta(plan: &Plan<'_>, prefix: &str) -> (String, Option<String>, String) {
+    match plan {
+        Plan::One(run) => (
+            run.name.clone(),
+            run.item.clone(),
+            format!("{prefix}{}/^", segment(&run.name, &run.item)),
+        ),
+        Plan::Named {
+            name,
+            explicit: true,
+            ..
+        } => (name.clone(), None, format!("{prefix}{name}/^")),
+        Plan::Named {
+            name,
+            item,
+            explicit: false,
+            plan,
+            ..
+        } => {
+            if matches!(
+                plan.as_ref(),
+                Plan::One(_)
+                    | Plan::Named {
+                        explicit: false,
+                        ..
+                    }
+            ) {
+                let sub = format!("{prefix}{}/", segment(name, item));
+                branch_meta(plan, &sub)
+            } else {
+                (
+                    name.clone(),
+                    item.clone(),
+                    format!("{prefix}{}/^", segment(name, item)),
+                )
+            }
+        }
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => {
+            unreachable!("anonymous branches are named before compiling")
+        }
+    }
 }

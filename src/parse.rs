@@ -1031,12 +1031,25 @@ impl Cursor {
                 Ok(inner)
             }
             Some(Token::Name(name)) => {
-                if self.peek() == Some(&Token::Colon)
-                    && let Some(Token::Text(text)) = self.peek_at(1)
-                {
-                    let text = text.clone();
-                    self.at += 2;
-                    return Ok(Term::Item { name, text });
+                if self.peek() == Some(&Token::Colon) {
+                    if let Some(Token::Text(text)) = self.peek_at(1) {
+                        let text = text.clone();
+                        self.at += 2;
+                        return Ok(Term::Item { name, text });
+                    }
+                    self.at += 1;
+                    let term = self.term()?;
+                    if matches!(term, Term::Labeled { .. }) {
+                        return Err(Error {
+                            line: place.line,
+                            message: "a label cannot be placed on another label".into(),
+                        });
+                    }
+                    return Ok(Term::Labeled {
+                        label: name,
+                        term: Box::new(term),
+                        place,
+                    });
                 }
                 let (module, name) = if self.take(&Token::Dot) {
                     (

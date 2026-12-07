@@ -192,6 +192,15 @@ impl Then {
 enum Plan<'p> {
     Unit,
     One(Box<Run<'p>>),
+    /// A plan under a named segment: an explicit `label: expr` or a one-step
+    /// machine wrapping another step.
+    Named {
+        name: String,
+        item: Option<String>,
+        explicit: bool,
+        place: Place,
+        plan: Box<Plan<'p>>,
+    },
     Side(Vec<Plan<'p>>),
     Sequence(Vec<Plan<'p>>),
 }
@@ -202,9 +211,6 @@ struct Run<'p> {
     /// The values and machines of the callee's parameters.
     scope: Scope<'p>,
     renames: Vec<&'p Rename>,
-    /// The prefix of its names, then its own name, as `check/all-checks/`
-    /// and `all`.
-    prefix: String,
     name: String,
     item: Option<String>,
     /// The file and line of the call, for messages.
@@ -348,6 +354,9 @@ impl<'p> Expanding<'p> {
                 match term {
                     Term::Side(each) | Term::Sequence(each) => {
                         terms.extend(each.iter().map(|term| (term, via.clone())));
+                    }
+                    Term::Labeled { term, .. } => {
+                        terms.push((term, via.clone()));
                     }
                     Term::Name {
                         module: module_name,
@@ -640,7 +649,7 @@ impl<'p> Expanding<'p> {
                 )
             }
             Body::Step(Written::Run(term)) => {
-                let plan = self.plan(term, &scope, "", entry, machine.place);
+                let plan = self.plan(term, &scope, entry, machine.place);
                 let then = Then::End("^".into());
                 match plan {
                     Plan::One(run)
@@ -682,7 +691,7 @@ impl<'p> Expanding<'p> {
                     }
                     plan => {
                         let (to, _) =
-                            self.compile(plan, &then, &[], entry, machine.place, &mut ends);
+                            self.compile(plan, "", &then, &[], entry, machine.place, &mut ends);
                         self.started(to, &machine.name, entry, machine.place)
                     }
                 }

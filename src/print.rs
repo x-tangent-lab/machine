@@ -323,6 +323,13 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
             text
         }
         Term::Item { name, text } => format!("{name}: {}", quoted_text(text)),
+        Term::Labeled { label, term, .. } => {
+            let inner = match term.as_ref() {
+                Term::Side(_) | Term::Sequence(_) => format!("({})", written_term(term, false)),
+                _ => written_term(term, true),
+            };
+            format!("{label}: {inner}")
+        }
         Term::Value { name, field, .. } => match field {
             Some(field) => format!("{name}.{field}"),
             None => name.clone(),
@@ -351,6 +358,7 @@ pub(crate) fn shown_term(term: &Term) -> String {
         },
         Term::Record { ty, .. } => format!("{ty}(…)"),
         Term::Item { name, .. } => name.clone(),
+        Term::Labeled { label, term, .. } => format!("{label}: {}", shown_term(term)),
         Term::Unit => "()".into(),
         Term::Side(each) => each.iter().map(shown_term).collect::<Vec<_>>().join(" & "),
         Term::Sequence(each) => format!(

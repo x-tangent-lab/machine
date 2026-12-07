@@ -95,13 +95,11 @@ impl<'p> Expanding<'p> {
             })
     }
 
-    /// Plans what a term runs, where a scope is, with its names under a
-    /// prefix.
+    /// Plans what a term runs, where a scope is.
     pub(super) fn plan(
         &mut self,
         term: &'p Term,
         scope: &Scope<'p>,
-        prefix: &str,
         module: usize,
         place: Place,
     ) -> Plan<'p> {
@@ -110,7 +108,7 @@ impl<'p> Expanding<'p> {
             Term::Side(each) => {
                 let mut plans = Vec::new();
                 for term in each {
-                    match self.plan(term, scope, prefix, module, place) {
+                    match self.plan(term, scope, module, place) {
                         Plan::Side(inner) => plans.extend(inner),
                         plan => plans.push(plan),
                     }
@@ -120,12 +118,34 @@ impl<'p> Expanding<'p> {
             Term::Sequence(each) => {
                 let mut plans = Vec::new();
                 for term in each {
-                    match self.plan(term, scope, prefix, module, place) {
+                    match self.plan(term, scope, module, place) {
                         Plan::Sequence(inner) => plans.extend(inner),
                         plan => plans.push(plan),
                     }
                 }
                 Plan::Sequence(plans)
+            }
+            Term::Labeled {
+                label,
+                term,
+                place: label_place,
+            } => {
+                let inner = self.plan(term, scope, module, *label_place);
+                if matches!(inner, Plan::Side(_)) {
+                    self.refuse(
+                        module,
+                        *label_place,
+                        "a label cannot be placed on a list side by side: label each machine or join them with all or any",
+                    );
+                    return inner;
+                }
+                Plan::Named {
+                    name: label.clone(),
+                    item: None,
+                    explicit: true,
+                    place: *label_place,
+                    plan: Box::new(inner),
+                }
             }
             Term::Name {
                 module: module_name,
@@ -134,14 +154,7 @@ impl<'p> Expanding<'p> {
                 place,
             } => {
                 let arguments: &'p [Argument] = arguments.as_deref().unwrap_or(&[]);
-                self.plan_call(
-                    scope,
-                    module_name.as_deref(),
-                    name,
-                    arguments,
-                    prefix,
-                    *place,
-                )
+                self.plan_call(scope, module_name.as_deref(), name, arguments, *place)
             }
             other => {
                 let shown = match other {
@@ -168,7 +181,6 @@ impl<'p> Expanding<'p> {
         module_name: Option<&str>,
         name: &str,
         arguments: &'p [Argument],
-        prefix: &str,
         place: Place,
     ) -> Plan<'p> {
         let module = scope.module;
@@ -197,7 +209,6 @@ impl<'p> Expanding<'p> {
                             callee: Callee::Open { ends: ends.clone() },
                             scope: callee_scope,
                             renames,
-                            prefix: prefix.to_owned(),
                             name: name.to_owned(),
                             item: None,
                             module,
@@ -225,7 +236,6 @@ impl<'p> Expanding<'p> {
                                     their_module.as_deref(),
                                     their_name,
                                     values,
-                                    prefix,
                                     *their_place,
                                 )
                             }
@@ -234,7 +244,7 @@ impl<'p> Expanding<'p> {
                                     self.refuse(module, place, format!("{name} is given values, and what it stands for takes none"));
                                 }
                                 let theirs = (**theirs).clone();
-                                self.plan(term, &theirs, prefix, theirs.module, place)
+                                self.plan(term, &theirs, theirs.module, place)
                             }
                         }
                     }
@@ -275,7 +285,7 @@ impl<'p> Expanding<'p> {
                                 },
                             );
                         }
-                        self.plan(body, &inside, prefix, inside.module, place)
+                        self.plan(body, &inside, inside.module, place)
                     }
                 }
             }
@@ -289,13 +299,12 @@ impl<'p> Expanding<'p> {
                     Some(inner.around),
                     around,
                     arguments,
-                    prefix,
                     place,
                 )
             }
-            Resolved::Machine(theirs, machine) => self.plan_machine(
-                scope, theirs, machine, name, None, None, arguments, prefix, place,
-            ),
+            Resolved::Machine(theirs, machine) => {
+                self.plan_machine(scope, theirs, machine, name, None, None, arguments, place)
+            }
         }
     }
 
@@ -355,7 +364,6 @@ impl<'p> Expanding<'p> {
         module_name: Option<&str>,
         name: &str,
         values: Vec<Known>,
-        prefix: &str,
         place: Place,
     ) -> Plan<'p> {
         let module = scope.module;
@@ -481,7 +489,6 @@ impl<'p> Expanding<'p> {
             name,
             None,
             Vec::new(),
-            prefix,
             None,
             module,
             place,
@@ -522,7 +529,6 @@ impl<'p> Expanding<'p> {
         around_scope: Option<Rc<Scope<'p>>>,
         around: Option<(Vec<Then>, Vec<Level>)>,
         arguments: &'p [Argument],
-        prefix: &str,
         place: Place,
     ) -> Plan<'p> {
         let mut callee = self.callee_scope(module, machine, around_scope);
@@ -539,7 +545,6 @@ impl<'p> Expanding<'p> {
                 called,
                 around,
                 renames,
-                prefix,
                 None,
                 caller.module,
                 place,
@@ -585,7 +590,6 @@ impl<'p> Expanding<'p> {
                 called,
                 around.clone(),
                 renames.clone(),
-                prefix,
                 Some(item.join("/")),
                 caller.module,
                 place,
@@ -608,22 +612,37 @@ impl<'p> Expanding<'p> {
         called: &str,
         around: Option<(Vec<Then>, Vec<Level>)>,
         renames: Vec<&'p Rename>,
-        prefix: &str,
         item: Option<String>,
         caller: usize,
         place: Place,
     ) -> Plan<'p> {
         if let Body::Step(Written::Run(term)) = &machine.body {
             // A machine of one step that runs machines adds its name.
-            let named = match &item {
-                Some(item) => format!("{prefix}{called}/{item}/"),
-                None => format!("{prefix}{called}/"),
-            };
-            let plan = self.plan(term, &callee, &named, module, machine.place);
+            let inner = self.plan(term, &callee, module, machine.place);
             if !renames.is_empty() {
                 self.refuse(caller, place, format!("new names for {}, a machine of one step that runs machines: give them where it calls", machine.name));
             }
-            return plan;
+            return match inner {
+                Plan::Side(items) => Plan::Side(
+                    items
+                        .into_iter()
+                        .map(|plan| Plan::Named {
+                            name: called.to_owned(),
+                            item: item.clone(),
+                            explicit: false,
+                            place,
+                            plan: Box::new(plan),
+                        })
+                        .collect(),
+                ),
+                plan => Plan::Named {
+                    name: called.to_owned(),
+                    item,
+                    explicit: false,
+                    place,
+                    plan: Box::new(plan),
+                },
+            };
         }
         Plan::One(Box::new(Run {
             callee: Callee::Machine {
@@ -633,7 +652,6 @@ impl<'p> Expanding<'p> {
             },
             scope: callee,
             renames,
-            prefix: prefix.to_owned(),
             name: called.to_owned(),
             item,
             module: caller,
@@ -896,15 +914,10 @@ impl<'p> Expanding<'p> {
                         name: their_name,
                         arguments: None,
                         place,
-                    } if !values.is_empty() => self.plan_given(
-                        &scope,
-                        their_module.as_deref(),
-                        their_name,
-                        values,
-                        "?/",
-                        *place,
-                    ),
-                    term => self.plan(term, &scope, "?/", scope.module, place),
+                    } if !values.is_empty() => {
+                        self.plan_given(&scope, their_module.as_deref(), their_name, values, *place)
+                    }
+                    term => self.plan(term, &scope, scope.module, place),
                 };
                 (self.plan_space(&plan), shown_term(term))
             }
@@ -936,7 +949,7 @@ impl<'p> Expanding<'p> {
                         },
                     );
                 }
-                let plan = self.plan(body, &inside, "?/", inside.module, place);
+                let plan = self.plan(body, &inside, inside.module, place);
                 (self.plan_space(&plan), name.to_owned())
             }
             Given::Open { .. } => return,
@@ -969,6 +982,7 @@ impl<'p> Expanding<'p> {
                 self.renames(&run.renames, &space, run.module, run.place, &run.name)
                     .1
             }
+            Plan::Named { plan, .. } => self.plan_space(plan),
             Plan::Side(plans) => Space::of(vec![Shape::List(
                 plans.iter().map(|plan| self.plan_space(plan)).collect(),
             )]),
@@ -1029,7 +1043,7 @@ impl<'p> Expanding<'p> {
             }
             let mut left = match &state.step {
                 Written::Run(term) => {
-                    let plan = self.plan(term, &seen, "?/", module, state.place);
+                    let plan = self.plan(term, &seen, module, state.place);
                     self.plan_space(&plan)
                 }
                 Written::Command(_) | Written::Arguments(_) => Space::command(),
@@ -1151,7 +1165,7 @@ impl<'p> Expanding<'p> {
         let saved_used = self.used.clone();
         let saved_origins = self.origins.clone();
         let saved_wrong = self.wrong.clone();
-        let plan = self.plan(term, &declared, "?/", module, place);
+        let plan = self.plan(term, &declared, module, place);
         let space = self.plan_space(&plan);
         self.used = saved_used;
         self.origins = saved_origins;
@@ -1197,6 +1211,7 @@ fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) 
         Term::Side(each) | Term::Sequence(each) => each
             .iter()
             .any(|term| term_uses_machine_param(term, machines)),
+        Term::Labeled { term, .. } => term_uses_machine_param(term, machines),
         Term::Name {
             module,
             name,
