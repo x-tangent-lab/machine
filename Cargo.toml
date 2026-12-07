@@ -15,7 +15,7 @@ description = "Describe state machines, combine them, check them, explore every 
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
-clic = { git = "ssh://git@github.com/gleize-genesis-ai/clic.git", tag = "v0.1.0", default-features = false }
+clic = { git = "ssh://git@github.com/gleize-genesis-ai/clic.git", tag = "v1.1.0", default-features = false }
 humantime-serde = "1.1.1"
 serde = "1.0.229"
 serde_json = "1.0.154"
@@ -44,7 +44,7 @@ name = "run"
 required-features = ["run"]
 
 [dependencies]
-clic = { workspace = true, features = ["chain"], optional = true }
+clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
 humantime-serde = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
