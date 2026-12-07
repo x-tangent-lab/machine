@@ -232,7 +232,7 @@ merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
 - What reaches an arm is what the arms above it left. A name that its pattern takes has the type of what is left there.
 - Text that comes from outside, as what a command wrote or the answer to a wait, is never all taken by literals: an arm with a name, `*`, `...` or no parentheses takes the rest.
 - A state whose step is data has a `*` arm, since data can end with anything.
-- The arms of a state that runs a machine are checked against what that machine can end with where it is used. When the machine is a parameter, that is what the machine given can end with, and not all that the parameter's type lists.
+- The arms of a state that runs a machine are checked against what that machine can end with where it is used. When the step invokes a machine parameter, reachability and exhaustiveness are checked against the parameter's declared outcomes so stricter machines fit without breaking the callee, while the call itself returns the specialized outcomes produced for its arguments.
 - An arm runs no work. A command between two states is a state of its own.
 
 Where an arm leads:
@@ -378,7 +378,7 @@ Machines as arguments:
 | `()` | nothing to do, which succeeds |
 | `review(PR) = review(PR, bots = reviewers)` | a machine written in place, with its own parameters |
 
-- When a parameter is called with values, a machine given to it by its name takes them, in their order, as its first parameters. Its other parameters have defaults. It has no machine parameter, and the name is not itself a parameter.
+- When a parameter is called with values, a machine given to it by its name takes them, in their order, as its first parameters. Its other parameters, values or machines, have defaults, and the name is not itself a parameter.
 - A call, a list of machines or `()` takes no value: when the parameter is called with values, it is refused.
 - A machine written in place is the name of the parameter, its own parameters in capitals between parentheses, `=`, and what it runs. It has as many parameters as the type of the parameter names values, in their order. What it runs sees them, and the values where it is written.
 - In `review(PR) = review(PR, bots = reviewers)`, the name before `=` is the parameter that is given, and the name after it is the machine that the file imports.
@@ -701,6 +701,7 @@ Types and values:
 | What is said | When |
 | --- | --- |
 | "no type `Pull`" | a type's name is not in sight |
+| "`Node` refers to itself" | a named record or outcome type refers to itself directly or indirectly |
 | "`Pr` is no type of outcomes" | a record's name stands where outcomes are expected |
 | "a value's type stands where outcomes are expected" | `Text` or `Number` stands where outcomes are expected |
 | "LINES is no value that fix sees" | a name in capitals is not in sight |
@@ -791,6 +792,7 @@ Arms and patterns:
 | ""3" is text, and the value it stands for is a Number", "3 is a number, and the value it stands for is text" | a literal is not of the type of the value at its place |
 | "the shared arm @timeout is reached by no state of change" | no state of the machine can reach a shared arm |
 | "both sides of \| take the same names: LINES is on one side only" | the patterns of an arm take different names |
+| "both sides of \| give X the same type: Number and Text" | the patterns of an arm take a name with incompatible types |
 | "LINES is already a value that fix sees: values never change, so a name is taken once" | a pattern takes a name that is in sight |
 | "LINES is taken twice in one pattern" | a pattern takes a name twice |
 | "one ... in a pattern's parentheses" | `...` stands twice, in any form but `[..., P, ...]` |
@@ -1122,7 +1124,6 @@ The command ends with one of four codes:
 - The header of a machine of one step is not checked when its step runs machines, or when it is the machine that starts. An outcome that such a header lists and that nothing gives is not refused.
 - A machine of one step that runs machines side by side cannot be the machine that starts: `check` says that no run ends from it.
 - A state that is given a value under a name that it does not have is not refused: the value is passed over.
-- The patterns of an arm joined by `|` are compared by the names that they take, not by the types of what they take.
 - An answer on the input for a state that never waits is kept and never used.
 
 ## Files
@@ -1254,7 +1255,6 @@ The owner left no comment on these on 28 November 2026, so they stand unless the
 - `()` given to a parameter that is called with values. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
 - A check of a machine whose cap names an argument that the run does not give. It was in the draft of the language of 28 November 2026. The owner approved caps given as arguments (28 November 2026), and was not asked about this part.
 - A check of each definition alone, before the machine that starts is known. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
-- A check that the patterns of an arm joined by `|` take their names with the same types. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
 
 ## Open
 
