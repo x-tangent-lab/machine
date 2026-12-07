@@ -86,7 +86,7 @@ fn names(flat: &Flat, into: &mut Vec<String>) {
         into.push(name.clone());
         if let machine::Does::Parallel(branches) = &step.does {
             for branch in branches {
-                names(branch, into);
+                names(&branch.flat, into);
             }
         }
     }
@@ -672,7 +672,7 @@ fn each_refusal_is_said_with_its_file_and_line() {
                 "    @exhausted                  -> ^@fail(slow)",
                 "    @okay                       -> ^@fail(slow)",
             )],
-            "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @",
+            "`@okay` is no kind: @ok, @fail, @exhausted, @timeout, @blocked or @",
         ),
     ];
     let mut wrong = Vec::new();
@@ -1646,7 +1646,7 @@ pipeline -> @ok | @fail(...)
     let Does::Parallel(anon_branches) = &flat.states()["par-anon/all/run"].does else {
         panic!("parallel")
     };
-    let anon_names: Vec<&str> = anon_branches.iter().map(|b| b.start_state()).collect();
+    let anon_names: Vec<&str> = anon_branches.iter().map(|b| b.flat.start_state()).collect();
     assert_eq!(
         anon_names,
         [
@@ -1660,7 +1660,7 @@ pipeline -> @ok | @fail(...)
     let Does::Parallel(dup_branches) = &flat.states()["par-dup/all/run"].does else {
         panic!("parallel")
     };
-    let dup_names: Vec<&str> = dup_branches.iter().map(|b| b.start_state()).collect();
+    let dup_names: Vec<&str> = dup_branches.iter().map(|b| b.flat.start_state()).collect();
     assert_eq!(
         dup_names,
         [
@@ -1673,7 +1673,10 @@ pipeline -> @ok | @fail(...)
     let Does::Parallel(labeled_branches) = &flat.states()["labeled-par/all/run"].does else {
         panic!("parallel")
     };
-    let labeled_starts: Vec<&str> = labeled_branches.iter().map(|b| b.start_state()).collect();
+    let labeled_starts: Vec<&str> = labeled_branches
+        .iter()
+        .map(|b| b.flat.start_state())
+        .collect();
     assert_eq!(
         labeled_starts,
         [
@@ -1769,4 +1772,204 @@ pipeline -> @ok | @fail(...)
         "{:?}",
         wrong.0
     );
+}
+
+#[test]
+fn static_dags_schedule_prune_types_explore_and_draw_correctly() {
+    // 1. N-shaped DAG (not series-parallel): `d` starts as soon as `b` ends
+    // `@ok` while `a` is still running, whereas `c` waits for both `a` and `b`.
+    // Also verify `all(dag)` never leaks `@blocked` into the caller's arms.
+    let flat = loaded(
+        r#"
+use std: all
+
+a -> @ok | @fail(a-err)
+  run: $ echo a
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(a-err)
+
+b -> @ok | @fail(b-err)
+  run: $ echo b
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(b-err)
+
+c -> @ok | @fail(c-err)
+  run: $ echo c
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(c-err)
+
+d -> @ok | @fail(d-err)
+  run: $ echo d
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail(d-err)
+
+top -> @ok | @fail(a-err) | @fail(b-err) | @fail(c-err) | @fail(d-err)
+  run: all(a & b & c < (a, b) & d < b)
+    @ok                         -> ^@ok
+    @fail(a-err)                -> ^@fail(a-err)
+    @fail(b-err)                -> ^@fail(b-err)
+    @fail(c-err)                -> ^@fail(c-err)
+    @fail(d-err)                -> ^@fail(d-err)
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(flat.check(), Vec::<String>::new());
+
+    // Step through the N-graph happy path where `b` finishes before `a`:
+    // `d` must become active immediately in parallel with `a` while `c` waits.
+    let mut pos = flat.start().unwrap();
+    let active = |p: &machine::Position| -> Vec<String> {
+        let At::Pending(tasks) = flat.at(p) else {
+            panic!("expected pending")
+        };
+        tasks.into_iter().map(|t| t.state).collect()
+    };
+    assert_eq!(active(&pos), ["run/all/run/a/run", "run/all/run/b/run"]);
+    pos = flat.next(&pos, "run/all/run/b/run", &Val::ok()).unwrap();
+    assert_eq!(active(&pos), ["run/all/run/a/run", "run/all/run/d/run"]);
+    // Mid-run Position round-trips through JSON with Pending/Active states.
+    let saved = serde_json::to_string(&pos).unwrap();
+    let resumed: machine::Position = serde_json::from_str(&saved).unwrap();
+    assert_eq!(resumed, pos);
+    pos = flat
+        .next(&resumed, "run/all/run/a/run", &Val::ok())
+        .unwrap();
+    assert_eq!(active(&pos), ["run/all/run/c/run", "run/all/run/d/run"]);
+    pos = flat.next(&pos, "run/all/run/d/run", &Val::ok()).unwrap();
+    assert_eq!(active(&pos), ["run/all/run/c/run"]);
+    pos = flat.next(&pos, "run/all/run/c/run", &Val::ok()).unwrap();
+    assert_eq!(flat.at(&pos), At::End("^@ok", &Val::ok()));
+
+    // Failure path: `b` fails while `a` is still running -> `c` and `d` block
+    // immediately (never start), `a` finishes cleanly, `all` returns `@fail(b-err)`.
+    let mut pos = flat.start().unwrap();
+    pos = flat.next(&pos, "run/all/run/b/run", &Val::fail()).unwrap();
+    assert_eq!(active(&pos), ["run/all/run/a/run"]);
+    pos = flat.next(&pos, "run/all/run/a/run", &Val::ok()).unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^@fail(b-err)",
+            &Val::outcome(Head::Fail, vec![Val::Text("b-err".into())])
+        )
+    );
+
+    // Explore reaches every branch's failure and `@ok` with no unreached/untaken/refused.
+    let found = flat.explore();
+    for end in [
+        "^@ok",
+        "^@fail(a-err)",
+        "^@fail(b-err)",
+        "^@fail(c-err)",
+        "^@fail(d-err)",
+    ] {
+        assert!(found.ends.contains_key(end), "missing {end}: {found:?}");
+    }
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // DOT graph includes `compound=true` and dotted `@ok` dependency edges.
+    let dot = flat.graph();
+    assert!(dot.contains("compound=true"), "{dot}");
+    assert!(dot.contains("style=dotted label=\"@ok\""), "{dot}");
+
+    // JSON for plain `a & b` omits `after`, while DAG emits `"after": [0, 1]`.
+    let flat_json = serde_json::to_string(&flat).unwrap();
+    assert!(flat_json.contains("\"after\":[0,1]"), "{flat_json}");
+    let plain = loaded(
+        "use std: all\na = $ true\nb = $ true\ntop = all(a & b)\n",
+        "top",
+        &[],
+    );
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert!(!plain_json.contains("\"after\""), "{plain_json}");
+    assert!(!plain.graph().contains("compound=true"));
+
+    // 2. Positional DAG arms: exact exhaustiveness & reachability via row pruning.
+    let positional = loaded(
+        r#"
+a = $ echo a
+b = $ echo b
+
+top -> @ok | @fail(a-failed) | @fail(b-failed)
+  run: a & b < a
+    [@ok, @ok]                  -> ^@ok
+    [@ok, @fail]                -> ^@fail(b-failed)
+    [@fail, @blocked]           -> ^@fail(a-failed)
+"#,
+        "top",
+        &[],
+    );
+    assert_eq!(positional.check(), Vec::<String>::new());
+    let found = positional.explore();
+    assert!(found.ends.contains_key("^@ok"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(a-failed)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(b-failed)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // 3. Semantic refusals for malformed DAGs and impossible positional arms.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("language")
+        .join("dag-refusals");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        (
+            "forward.machine",
+            "use std: all\na = $ true\nb = $ true\ntop = all(b < a & a)\n",
+            "must appear earlier in the list",
+        ),
+        (
+            "self.machine",
+            "use std: all\na = $ true\nb = $ true\ntop = all(a < a & b)\n",
+            "cannot depend on itself",
+        ),
+        (
+            "unknown.machine",
+            "use std: all\na = $ true\nb = $ true\ntop = all(a & b < ghost)\n",
+            "no earlier branch named `ghost`",
+        ),
+        (
+            "dup-dep.machine",
+            "use std: all\na = $ true\nb = $ true\ntop = all(a & b < (a, a))\n",
+            "`a` is listed twice after `<`",
+        ),
+        (
+            "ambiguous.machine",
+            "use std: all\nstep(X) = $ echo \"$X\"\ndone = $ true\ntop = all(step(a) & step(b) & done < step)\n",
+            "`step` matches more than one earlier branch",
+        ),
+        (
+            "outside-side.machine",
+            "a = $ true\nb = $ true\ntop = a < b\n",
+            "dependencies with `<` can only appear on branches of a `&` list",
+        ),
+        (
+            "never-ok.machine",
+            "use std: all\nfail-only -> @fail\n  run: $ false\n    @ -> ^@fail\nb = $ true\ntop = all(fail-only & b < fail-only)\n",
+            "can never start because `fail-only` never ends with `@ok`",
+        ),
+        (
+            "impossible-arm.machine",
+            "a = $ true\nb = $ true\ntop -> @ok | @fail\n  run: a & b < a\n    [@ok, @blocked] -> ^@fail\n    [*] -> ^@ok\n",
+            "can never match",
+        ),
+    ];
+    for (file, src, expected) in cases {
+        let path = dir.join(file);
+        fs::write(&path, src).unwrap();
+        let wrong = Program::load(&path, &[])
+            .unwrap()
+            .flatten(Some("top"), &BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            wrong.0.iter().any(|m| m.contains(expected)),
+            "{file}: expected `{expected}`, got {:?}",
+            wrong.0
+        );
+    }
 }

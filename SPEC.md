@@ -123,14 +123,14 @@ todo -> @ok | @fail(found, Text) | @fail(...)
 - Two record types with the same fields are two types. A record fits its own type only.
 - A record is made by its type's name and its fields between parentheses, by position or by name: `Pr(NUMBER, URL)`. Every field is given, each with a value of its type.
 - A type of outcomes lists outcomes, joined by `|`: `@ok(created, Pr) | @ok(exists, Pr) | @fail(...)`.
-- An outcome of a type is a kind, `@ok`, `@fail`, `@exhausted` or `@timeout`, or a lowercase name of a machine's own, as `handed-over`. Between its parentheses, each value is a type, or a literal: a lowercase word, a number, or quoted text.
+- An outcome of a type is a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a lowercase name of a machine's own, as `handed-over`. Between its parentheses, each value is a type, or a literal: a lowercase word, a number, or quoted text.
 - In a type, an outcome without parentheses carries no value: `@ok` is a success with no value.
 - In a type, `...` between the parentheses means any values, whatever else stands there: `@fail(...)` is a failure with any values.
 - `[@ok(...) | @fail(...)]`, with one type between the brackets, is a list of any number of such outcomes. Several types separated by commas are a list of exactly those, in that order.
 - A type of outcomes can have a name: `type Review = @ok | handed-over | @fail(...)`.
 - The type of a machine is the types of the values it is given, between parentheses, then `->` and its outcomes: `(Pr) -> Review`. A machine that is given no value writes its outcomes alone.
 - An outcome fits a type when one outcome of the type has its kind or name and takes its values: as many, each of a type that fits, each literal equal.
-- `@fail(...)` in a type does not take `@exhausted` or `@timeout`: in a type, only their own names do.
+- `@fail(...)` in a type does not take `@exhausted` or `@timeout`: in a type, only their own names do. `@blocked` fits `@fail` and `@fail(...)` so DAG branches pass into combinators such as `all` and `any`.
 - A value whose type only the run knows, as what data ends with or a value that `...` stands for, fits any type.
 
 ### Machines and their headers
@@ -224,8 +224,8 @@ merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
 - The first arm that matches takes the outcome: the state's own arms, top to bottom, then the shared arms of its machine, top to bottom.
 - The kinds sit in one hierarchy:
   - `*` takes anything;
-  - `@` takes any success or failure: `@ok`, `@fail`, `@exhausted` and `@timeout`;
-  - `@fail` takes every failure, `@exhausted` and `@timeout` included;
+  - `@` takes any success or failure: `@ok`, `@fail`, `@exhausted`, `@timeout` and `@blocked`;
+  - `@fail` takes every failure, `@exhausted`, `@timeout` and `@blocked` included;
   - a name of a machine's own, as `handed-over`, is neither a success nor a failure: only its own name and `*` take it.
 - The arms of a state take every outcome that its step can end with. An outcome that no arm takes is refused when the files load.
 - Every arm can match. One that cannot is refused: because the arms above it take all that it could, or because the step never ends with what it names.
@@ -321,7 +321,8 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 - A wait ends with `@ok` and the answer, as text. Its arms say what each answer means: `@ok(no)` takes the answer `no`.
 - A wait ends with `@fail`, with no value, when the command that answers it fails, and with `@timeout` when its limit passes.
 - A wait with no limit waits for as long as it takes.
-- Machines joined by `&` run side by side. The step ends once all of them have ended, with the list of their outcomes in the order written.
+- Machines joined by `&` run side by side. A branch may name earlier branches it depends on with `< dep` or `< (dep1, dep2)`: it starts only once every listed predecessor has ended with `@ok`, and otherwise becomes `@blocked` without starting. Predecessors must appear earlier in the `&` list (enforcing topological order and acyclicity). The step ends once every branch has ended or been blocked, with the list of their outcomes in the order written.
+- When a pattern `[..., P, ...]` searches a DAG outcome list left-to-right (as `std: all` does with `[..., @fail as F, ...]`), `@blocked` is never reachable as the first match when every predecessor's non-`@ok` outcomes are already covered by `P`; positional patterns also prune DAG-inconsistent combinations (`[@ok, @blocked]`, `[@fail, @ok]`).
 - Machines separated by commas run one after the other, while each ends with `@ok`. The step ends with the outcome of the last one that ran: the first that is not a success, or that of the last machine.
 - `&` and `,` are not mixed without parentheses. A list inside a list of the same kind is taken into it: `all-checks = all(rust-checks & doc-checks)` gives `all` one list.
 - In a sequence, a list of machines side by side is refused, since a list is not a success: `all` or `any` of the standard library joins it first.
@@ -504,14 +505,14 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 | A value's name | `PR`, `MAX_ROUNDS` | a capital first, then capitals, digits and `_` |
 | A type's name | `Pr`, `Review`, `Text` | a capital first, then letters and digits, with a lowercase letter among them and no `_` |
 | A lowercase name: a machine, a state, a module, a field, an item, an outcome of a machine's own, a word | `open-pr`, `handed-over` | a lowercase letter first, then lowercase letters, digits and `-` |
-| A kind | `@ok`, `@fail`, `@exhausted`, `@timeout`, `@` | these five only |
+| A kind | `@ok`, `@fail`, `@exhausted`, `@timeout`, `@blocked`, `@` | these six only |
 | A number | `3`, `108` | digits: a whole number |
 | Quoted text | `"Dead links in the docs:\n{{DEAD}}"` | between double quotes, on one line; `\"`, `\\` and `\n` are the only escapes |
 | A length of time | `1h`, `7d`, `1h30m` | numbers, each followed by its unit, written together: `s`, `m`, `h` and `d`, and the other units that the `humantime` crate reads |
 | A command line | `$ cargo fmt` | `$` between spaces, outside brackets, then the rest of the line as it is |
 | Data | a JSON object | JSON, from `{` to the `}` that closes it |
 | Words of the language | `use`, `as`, `type` | no name is one of them |
-| Symbols | `->` `^` `\|` `&` `,` `:` `=` `.` `*` `...` `?` `(` `)` `[` `]` | |
+| Symbols | `->` `^` `\|` `&` `<` `,` `:` `=` `.` `*` `...` `?` `(` `)` `[` `]` | |
 
 - A lowercase name followed at once by a capital or `_` is refused: a name is lowercase, and a value's name is capitals.
 - What a place holds is told by its case: at the head of a pattern or of an end, a lowercase name is an outcome of a machine's own; between the parentheses of an outcome, it is a literal.
@@ -524,7 +525,7 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 - Under the header of a machine with states, the first line sets the indentation of its shared arms, of its states and of the machines inside it. The arms of a state are indented deeper than the state.
 - A line goes on with the next one:
   - inside `(`, `[` or `{`, until the bracket closes;
-  - when it ends with `&`, `,`, `|`, `=` or `->`;
+  - when it ends with `&`, `,`, `|`, `=`, `->` or `<`;
   - when the next line starts with one of those and is indented deeper;
   - when it is a command line that ends with `\`.
 - A command line goes on in no other way, and quoted text ends on its line.
@@ -557,17 +558,19 @@ type     = "Text" | "Number" | Type
          | ( kind | name ) [ "(" [ tfield { "," tfield } ] ")" ]
          | "[" outcomes { "," outcomes } "]"
 tfield   = "..." | name | NUMBER | STRING | outcomes
-kind     = "@ok" | "@fail" | "@exhausted" | "@timeout"
+kind     = "@ok" | "@fail" | "@exhausted" | "@timeout" | "@blocked"
 
 step     = "$" LINE
          | "[" STRING { "," STRING } "]"
          | OBJECT
          | "?" ( STRING | OBJECT ) [ DURATION ]
          | expr
-expr     = term { "&" term } | term { "," term }
-given    = term { "&" term }
+expr     = branch { "&" branch } | branch { "," branch }
+given    = branch { "&" branch }
+branch   = term [ "<" ( name | "(" name { "," name } ")" ) ]
 term     = "(" ")" | "(" expr ")"
          | name ":" STRING
+         | name ":" term
          | [ name "." ] name [ args ]
          | VALUE [ "." name ]
          | Type args
@@ -773,6 +776,13 @@ Lists:
 | "a label cannot be placed on a list side by side: label each machine or join them with all or any" | a label wraps a `&` list directly |
 | "two steps are labeled `first`" | two siblings in one sequence or parallel list share an explicit label |
 | "two states would be named `verify/todo`" | two states come to one name |
+| "dependencies with `<` can only appear on branches of a `&` list" | `< dep` stands outside a `&` parallel list |
+| "`a` cannot depend on itself" | a DAG branch lists its own name after `<` |
+| "`a` is listed twice after `<`" | a DAG branch repeats a predecessor name |
+| "`b` must appear earlier in the list to be depended on" | a DAG branch depends on a later branch |
+| "no earlier branch named `x` in this list" | a DAG branch names an unknown predecessor |
+| "`build` matches more than one earlier branch: give each a label" | a DAG branch depends on an ambiguous repeated name |
+| "branch `b` can never start because `a` never ends with `@ok`" | a DAG predecessor cannot produce `@ok` |
 
 States and caps:
 
