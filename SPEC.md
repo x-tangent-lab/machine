@@ -1,0 +1,1262 @@
+# machine
+
+Describe state machines in a language of their own, load their files into one flat machine, check it, explore every path it can take, draw it, run it, and write the files in one layout.
+
+This describes the crate as it is on `main` on 6 December 2026.
+
+## Scope
+
+- Read machines written in files of the machine language: modules and imports, types, machines with their headers, states, arms and patterns.
+- Load the files into one flat machine, every call copied in where it is made, and refuse what is wrong with its file and line.
+- Check the flat machine: every state can reach an end, and no loop is left once the caps that bound it are used up.
+- Explore the flat machine without doing any work, draw it as a graph in DOT, and print it as JSON.
+- Run the flat machine: step by step, from positions that are data, or as a whole run, with the work and the waits done by the caller.
+- Run work as commands, and answer a wait with a shell command.
+- Write a machine file in one layout, which changes nothing it means.
+- Let a program build machines in code: the syntax tree of a file is public.
+- It does not know what data means, or what a wait is for. Both are for the caller.
+- It does not build a machine during a run. Every state and arm is known when the files load: a list that a run finds never becomes items.
+- It does not limit how long a command takes. A wait has a limit, and a command takes one from `timeout`.
+- It does not let machines side by side tell each other anything.
+
+## Rules
+
+The README holds the examples, and the tests run those that are in code. The machine text shown below is copied from the README, from `src/std.machine` and from the machines of `tests/factory`.
+
+### A first look
+
+Two files of the README: a note is written, checked, and fixed until the checks pass, three times at most.
+
+```machine
+# flow.machine
+use checks: empty, todo
+
+# A note is written, checked, and fixed until the checks pass, three times
+# at most. It is published on its way out.
+change -> @ok | @fail(...)
+  # A shared arm: any failure that a state does not take ends the machine.
+  @fail as F                    -> ^F
+
+  write: $ printf 'hello\nTODO: say goodbye\n' > note.txt
+    @ok                         -> verify
+  # Two checks, one after the other, three times at most.
+  verify[3]: empty, todo
+    @ok                         -> publish
+    @fail(found, LINES)         -> fix(LINES)
+    @exhausted                  -> ^@fail(given-up)
+  # What the check found, given to the state that fixes.
+  fix(LINES): $ grep -v -F "$LINES" note.txt > fixed.txt; mv fixed.txt note.txt
+    @ok                         -> verify
+  publish: ["cp", "note.txt", "published.txt"]
+    @ok                         -> ^@ok
+```
+
+```machine
+# checks.machine
+# A machine of one step: it fails when the note is empty.
+empty = ["test", "-s", "note.txt"]
+
+# Fails with the lines it found when the note holds a TODO.
+todo -> @ok | @fail(found, Text) | @fail(...)
+  look: $ grep TODO note.txt
+    @ok(LINES, *)               -> ^@fail(found, LINES)
+    @fail(1, ...)               -> ^@ok
+    @fail as F                  -> ^F
+```
+
+- `use checks: empty, todo` imports two machines of the file `checks.machine`.
+- `change -> @ok | @fail(...)` is a header: the machine `change` takes no parameter, and ends with a success that carries no value, or with a failure that carries any values.
+- `@fail as F -> ^F`, before the first state, is a shared arm: it takes any failure whole, as `F`, and ends the machine with it.
+- `write` is the first state, where a run starts. `$` gives the rest of its line to the shell.
+- `verify[3]: empty, todo` runs two machines one after the other. Its cap is 3: the fourth time a run enters it, it takes its `@exhausted` arm instead.
+- `@fail(found, LINES) -> fix(LINES)` takes a failure of two values whose first is the text `found`. The second is taken as `LINES` and given to the state `fix`.
+- `fix(LINES)` is a state with a parameter. Its command finds the value in its environment, as `"$LINES"`.
+- The step of `publish` is an argument list, run with no shell.
+- `^@ok` ends the machine with a success.
+- `empty` is a machine of one step.
+- `@ok(LINES, *)` takes a command that succeeded: its output is taken as `LINES`, and its errors are not looked at.
+- `@fail(1, ...)` takes a command that ended with exit status 1, whatever it wrote.
+
+### Files, modules and imports
+
+- A machine file is a text whose name ends with `.machine`. A file is a module, and a folder is a namespace.
+- A file holds its imports first, then its definitions: types and machines, in any order.
+- A file sees its own definitions and what it imports. Nothing else is in sight.
+- An import is the word `use` and the path of a module, on a line of its own. It takes one of four forms:
+
+| Written | What the file sees |
+| --- | --- |
+| `use lib.checks.rust` | the module whole, under the last name of its path: `rust.quick` |
+| `use lib.checks.docs as doc` | the module whole, under another name: `doc.links` |
+| `use .github: Pr, open-pr` | the type `Pr` and the machine `open-pr` that the module defines |
+| `use bots: bot, other-bot as cubic` | the machine `bot`, and the machine `other-bot` under the name `cubic` |
+
+- A module is imported whole, with `as` or without, or by the names of what it defines. An import that does both is refused.
+- A type that an import renames takes a type's name.
+- The path of a module is names joined by dots. The last name is the file, without `.machine`, and the names before it are folders: `lib.checks.rust` is the file `lib/checks/rust.machine`.
+- A path that starts with no dot starts at a root. The roots are the folder of the entry file, then the roots that the caller gives, in their order.
+- A path that starts with one dot starts at the folder of the importing file. Each dot more goes one folder up: `use ..tools: notify`.
+- A module that is found under two roots is refused. The same folder given twice counts as two roots.
+- A module that is found under no root is refused, with the roots that were tried. When a folder has its name, the message says that a folder is not a module.
+- A module file and a folder of the same name, side by side on the path of an import, are refused.
+- The module `std` is the standard library. It ships inside the library and is always found: `use std: all`. When a file imports it, a root that holds a file `std.machine` is refused.
+- Each module is loaded once, however many files import it. Files may import each other.
+- A machine written inside another machine cannot be imported.
+- A name of a file stands for one thing. Two definitions of one name are refused, and so is a module imported whole under the name of a definition, and a name that an import gives to a second thing.
+- An import that the file never uses is refused.
+
+### Types
+
+- Every value has a type, which is known when the files load.
+
+| Type | Holds | Written as a value |
+| --- | --- | --- |
+| `Text` | text | a lowercase word, as `squash`, or quoted text, as `"--lib"` |
+| `Number` | a whole number | `3` |
+| `[Text]`, or a list of any other type | a list | read from JSON by a pattern, or taken from machines side by side |
+| a record, as `Pr` | named fields, each with its type | `Pr(NUMBER, URL)`, or read from JSON by a pattern |
+| an outcome, or a list of outcomes | a kind or a name, with the values it carries | taken whole by a pattern with `as` |
+
+- A value is also written as a name in capitals, which is a value that the place sees, or as one field of a record: `PR.number`.
+- A word and quoted text are always `Text`, and a number is always `Number`. A `Number` given where `Text` is expected is refused, and so is text given where a `Number` is expected.
+- A record is defined in a file and imported like a machine: `type Pr = (number: Number, url: Text)`. The names of its fields are lowercase.
+- Two record types with the same fields are two types. A record fits its own type only.
+- A record is made by its type's name and its fields between parentheses, by position or by name: `Pr(NUMBER, URL)`. Every field is given, each with a value of its type.
+- A type of outcomes lists outcomes, joined by `|`: `@ok(created, Pr) | @ok(exists, Pr) | @fail(...)`.
+- An outcome of a type is a kind, `@ok`, `@fail`, `@exhausted` or `@timeout`, or a lowercase name of a machine's own, as `handed-over`. Between its parentheses, each value is a type, or a literal: a lowercase word, a number, or quoted text.
+- In a type, an outcome without parentheses carries no value: `@ok` is a success with no value.
+- In a type, `...` between the parentheses means any values, whatever else stands there: `@fail(...)` is a failure with any values.
+- `[@ok(...) | @fail(...)]`, with one type between the brackets, is a list of any number of such outcomes. Several types separated by commas are a list of exactly those, in that order.
+- A type of outcomes can have a name: `type Review = @ok | handed-over | @fail(...)`.
+- The type of a machine is the types of the values it is given, between parentheses, then `->` and its outcomes: `(Pr) -> Review`. A machine that is given no value writes its outcomes alone.
+- An outcome fits a type when one outcome of the type has its kind or name and takes its values: as many, each of a type that fits, each literal equal.
+- `@fail(...)` in a type does not take `@exhausted` or `@timeout`: in a type, only their own names do.
+- A value whose type only the run knows, as what data ends with or a value that `...` stands for, fits any type.
+
+### Machines and their headers
+
+- A machine is a function. Its header names it, then its parameters between parentheses, then `->` and every outcome it ends with.
+- After the header comes `=` and one step, on the same line, or states, on the lines under it.
+- A machine with no parameter leaves the parentheses out.
+- A value parameter is a name in capitals. It is `Text` unless it says its type: `PR: Pr`, `NUMBER: Number`.
+- A machine parameter is a lowercase name, `:`, and the type of the machine: `bots: (Pr) -> @ok(...) | @fail(findings, [Text]) | @fail(...)`.
+- A parameter may have a default, after `=`: `METHOD = squash`, `human: (Pr) -> @ok | @fail(changes) | handed-over = ask-human`. A parameter with a default can be left out of a call.
+- A default is read where its machine is written, and sees the parameters written before it.
+- A header may go over several lines between its parentheses.
+- A machine of one step is its name, `=` and its step, with nothing under it: `build = $ cargo build --quiet`, `quick = all(build & clippy)`. It ends with what its step ends with.
+- A machine of one step may write its outcomes before `=`. When its step is a command line, an argument list, data or a wait, and another machine calls it, its step may end only with what the header lists, and the caller sees what the header lists.
+- A machine with states writes its outcomes. One that does not is refused.
+- Under the header of a machine with states come its shared arms, then its states, then the machines written inside it. It has at least one state.
+- Every end of a machine with states gives an outcome that its header lists, and every outcome that its header lists is given by one of its ends.
+- No machine runs itself, through any chain of calls. One that does is refused when the files load.
+
+A machine with typed parameters, a default, states with parameters, a cap, a machine inside it and a wait, from `tests/factory`:
+
+```machine
+# Merges once a person said so, and only at the head that person saw.
+merge(PR: Pr, METHOD = squash) -> @ok | @fail(declined) | @fail(...)
+  @fail as F                    -> ^F
+
+  # Three moves of the head while the person decides: give up.
+  seen[3]: head(PR.url)
+    @ok(SEEN, *)                -> asking(SEEN)
+    @exhausted                  -> ^@fail(declined)
+  asking(SEEN): confirm(SEEN)
+    @ok                         -> now(SEEN)
+  # A pull request closed meanwhile has no head.
+  now(SEEN): head(PR.url)
+    @ok(NOW, *)                 -> same(SEEN, NOW)
+    @fail                       -> ^@fail(declined)
+  # The head moved since the question: ask again.
+  same(SEEN, NOW): $ test "$SEEN" = "$NOW"
+    @ok                         -> land(NOW)
+    @fail                       -> seen
+  land(NOW): ["gh", "pr", "merge", "{{PR.url}}", "--{{METHOD}}", "--match-head-commit", "{{NOW}}"]
+    @ok                         -> ^@ok
+
+  # Asks the person, three times at most. A no ends the merge itself, and
+  # so does no answer: a day passed, or the answering command failed.
+  confirm(SEEN) -> @ok
+    ask[3]: ? "Merge #{{PR.number}} at {{SEEN}}? Answer \"merge\" or \"no\"." 1d
+      @ok(merge)                -> ^@ok
+      @ok(no)                   -> ^^@fail(declined)
+      @ok                       -> ask
+      @fail                     -> ^^@fail(declined)
+```
+
+### States
+
+- A state is a function too. It is written as its name, its parameters if it has any, its cap if it has one, `:` and its step. Its arms follow, each on a line, indented deeper.
+- The first state of a machine is where a run of it starts. It takes no parameter.
+- The parameters of a state are values only. Each is `Text` unless it says its type, and may have a default.
+- An arm that leads to a state gives it its parameters: `asking(SEEN)`.
+- A state with parameters and a cap writes the parameters first: `ask(TITLE)[5]`.
+
+### Machines inside a machine
+
+- A machine can be written inside a machine with states: after the parent's states, at their indentation, with a header and states of its own, deeper.
+- Only the states of the machine it is written in call it.
+- It sees the parameters of its parent, values and machines. It does not see the parameters of the state that calls it: what it needs of them is given, as `confirm(SEEN)`.
+- `^` ends it, and the state that called it takes the outcome. Its header lists what its `^` gives.
+- `^^` ends it and its parent, with an outcome that the parent's header lists.
+- A machine may be written inside a machine that is itself inside another. Each `^` more ends one machine more.
+- An end with more `^` than there are machines to end is refused.
+
+### What each part sees
+
+| Part | Sees |
+| --- | --- |
+| A state | the parameters of its machine, and its own |
+| An arm | what its state sees, and the values its pattern takes |
+| A machine inside a machine | its own parameters, and those of every machine around it |
+| A machine written in place, as an argument | the values where it is written, and its own parameters |
+
+- A value is set once and never changes.
+- A name is taken once: a parameter of a state, a name that a pattern takes, or a parameter of a machine written in place cannot be a name that is already in sight there.
+- A value that a part does not see is refused where it is written.
+- A parameter that nothing uses is refused. A command line uses a value when it reads `$NAME` or `${NAME}`.
+- A parameter cannot take a name that the system uses: `PATH`, `HOME`, `SHELL`, `USER`, `PWD`, `IFS`, `LANG`, `TERM`, `TMPDIR`, `TZ`, `CDPATH`, and any name that starts with `LC_` or `MACHINE_`.
+
+### Arms
+
+- An arm is patterns, `->`, and where it leads. A state's arms say where each outcome of its step goes.
+- Nothing goes on by itself: a success has an arm, as every other outcome has.
+- The first arm that matches takes the outcome: the state's own arms, top to bottom, then the shared arms of its machine, top to bottom.
+- The kinds sit in one hierarchy:
+  - `*` takes anything;
+  - `@` takes any success or failure: `@ok`, `@fail`, `@exhausted` and `@timeout`;
+  - `@fail` takes every failure, `@exhausted` and `@timeout` included;
+  - a name of a machine's own, as `handed-over`, is neither a success nor a failure: only its own name and `*` take it.
+- The arms of a state take every outcome that its step can end with. An outcome that no arm takes is refused when the files load.
+- Every arm can match. One that cannot is refused: because the arms above it take all that it could, or because the step never ends with what it names.
+- What reaches an arm is what the arms above it left. A name that its pattern takes has the type of what is left there.
+- Text that comes from outside, as what a command wrote or the answer to a wait, is never all taken by literals: an arm with a name, `*`, `...` or no parentheses takes the rest.
+- A state whose step is data has a `*` arm, since data can end with anything.
+- The arms of a state that runs a machine are checked against what that machine can end with where it is used. When the machine is a parameter, that is what the machine given can end with, and not all that the parameter's type lists.
+- An arm runs no work. A command between two states is a state of its own.
+
+Where an arm leads:
+
+| Written after `->` | Where it leads |
+| --- | --- |
+| `publish` | the state `publish` of the same machine |
+| `fix(LINES)` | the state `fix`, given its parameters |
+| `^@ok`, `^handed-over` | the end of the machine, with that outcome |
+| `^@ok(PR, BRANCH)`, `^@fail(findings, NOTES)` | the end, with values that the arm sees |
+| `^F` | the end, with an outcome that the pattern took whole, as it is |
+| `^` | the end, with the outcome that the arm took, as it is |
+| `^^@fail(declined)` | the end of the machine and of the machine it is written in |
+
+- A state is given its parameters as a call gives arguments: by position, then by name, and a parameter with a default can be left out.
+- The values of an end are values that the arm sees: a word, a number, quoted text, a name in capitals, a field, or a record made there, as in `^@ok(created, Pr(NUMBER, URL))`.
+- A word or a number written in an end is that literal: `^@fail(given-up)` gives what a header lists as `@fail(given-up)`. Quoted text and names in capitals are values of their type.
+- `@exhausted` and `@timeout` never end a machine with states. An end that could give one of them, as `^F` where `F` may be `@exhausted`, is refused: an arm takes them by name first, and leads to a state or to an outcome that the header lists.
+- A shared arm is written before the first state. Every state of the machine tries the shared arms after its own.
+- A shared arm that no state can reach is refused. One that only some states reach is not.
+- Shared arms do not reach the states of a machine that a state calls.
+
+### Patterns
+
+- A pattern is matched against an outcome, or against the list of outcomes of machines side by side.
+
+| Pattern | Matches |
+| --- | --- |
+| `@ok` | any success, whatever it carries |
+| `@ok(yes)` | a success whose one value is the text `yes` |
+| `@ok(passed, *)` | a success of two values, the first the text `passed` |
+| `@fail(3, NOTES, *)` | a failure of three values: the number 3, one taken as `NOTES`, and any |
+| `@fail(124, ...)` | a failure whose first value is 124 |
+| `@fail(..., ERR)` | a failure whose last value is taken as `ERR` |
+| `@fail(*, ..., ERR: Text)` | a failure of two values or more, the last a text, taken as `ERR` |
+| `@ok(PR: Pr, *)` | a success of two values, the first of which reads as a `Pr`, taken as `PR` |
+| `handed-over` | that outcome |
+| `@` | any success or failure |
+| `*` | anything |
+| `@fail as F` | any failure, taken whole as `F` |
+| `@timeout \| @exhausted` | either |
+| `[@ok, *]` | a list of two outcomes, the first a success |
+| `[..., @fail as F, ...]` | a list that holds a failure: the first one is taken as `F` |
+| `[...] as OKS` | any list, taken whole as `OKS` |
+
+- A kind or a name without parentheses matches whatever values the outcome carries. With parentheses, the values are matched by position, and there are as many values as places, unless `...` stands among them.
+- A place of an outcome's parentheses holds one of these:
+  - a literal: a lowercase word or quoted text, which matches that text, or a number, which matches that number. `3` does not match the text `3`;
+  - a name in capitals, which takes the value;
+  - a name in capitals with a type, as `NOTES: [Text]`, which takes the value when it reads as that type;
+  - `*`, any one value;
+  - `...`, any number of values, none included, at the start, in the middle or at the end;
+  - a pattern that starts with a kind, `@` or `[`, for a value that is an outcome or a list.
+- A name with a type reads text as JSON, unless the type is `Text`: a whole number for `Number`, an array for a list, an object for a record. An object needs every field of the record, each of its type, and may hold more.
+- A name with a type takes a value that is not text when the value is of that type already.
+- When a value does not read as the type, the pattern does not match, and the next arm is tried. So a name with a type other than `Text` never takes all text: an arm after it takes the rest.
+- A list is matched place by place: `[@ok, *]` takes a list of exactly two. In a list, a lowercase word is the name of an outcome, not a literal.
+- `...` stands once between the parentheses or brackets of a pattern. `[..., P, ...]` is the one form with two: it matches when an element matches `P`, and takes the first that does.
+- `as` and a name in capitals, after a pattern, takes the whole outcome or the whole list.
+- Patterns joined by `|` match when one of them does. Each of them takes the same names.
+- A name is taken once in a pattern.
+- A literal matches the whole value: the whole of what a command wrote, without its last line break.
+
+### Steps
+
+A step is what a state does, or the one step of a machine. Each ends with an outcome whose type is known when the files load.
+
+| Step | Written | Ends with |
+| --- | --- | --- |
+| A command line | `$ cargo build --quiet` | `@ok(Text, Text) \| @fail(Number, Text, Text)`: its output and errors, or its exit status, output and errors |
+| An argument list | `["cp", "note.txt", "published.txt"]` | the same |
+| Data | a JSON object | anything: only the run knows |
+| A wait | `? "Release {{VERSION}}?" 1h` | `@ok(Text)`, the answer; `@fail`, with no value; or `@timeout` |
+| A call | `head(PR.url)` | what the header of the machine lists, after the new names of the call |
+| Machines side by side | `rust-checks & doc-checks` | the list of their outcomes, in the order written |
+| Machines one after the other | `empty, todo` | the outcome of the last one that ran |
+| `()` | `()` | `@ok` |
+
+- A state with a cap can also end with `@exhausted`.
+- A command line is `$` and the rest of the line, which the shell runs as it is written. A line that ends with `\` goes on with the next line.
+- An argument list is quoted texts between brackets, separated by commas. Its first text is the program, and the others are its arguments. It is run with no shell, and may go over several lines.
+- Exit status 0 is `@ok`. Any other is `@fail`, with the status as its first value.
+- What a command writes as output and as errors comes back as text, each without its last line break.
+- Data is a JSON object, over several lines when needed. The program that runs the machine does it, and gives the outcome it ended with.
+- A wait is `?`, then what it is about, as quoted text or as a JSON object, then its limit, if it has one: `1h`, `7d`, `1h30m`.
+- A wait ends with `@ok` and the answer, as text. Its arms say what each answer means: `@ok(no)` takes the answer `no`.
+- A wait ends with `@fail`, with no value, when the command that answers it fails, and with `@timeout` when its limit passes.
+- A wait with no limit waits for as long as it takes.
+- Machines joined by `&` run side by side. The step ends once all of them have ended, with the list of their outcomes in the order written.
+- Machines separated by commas run one after the other, while each ends with `@ok`. The step ends with the outcome of the last one that ran: the first that is not a success, or that of the last machine.
+- `&` and `,` are not mixed without parentheses. A list inside a list of the same kind is taken into it: `all-checks = all(rust-checks & doc-checks)` gives `all` one list.
+- In a sequence, a list of machines side by side is refused, since a list is not a success: `all` or `any` of the standard library joins it first.
+- `()` does nothing and ends with `@ok`.
+
+A machine whose step is data, from `tests/factory`. What data ends with is known only during the run, so each value is read with its type, and `*` takes the rest:
+
+```machine
+agent(ROLE, PROMPT) -> @ok(Text) | @fail(refused, Text) | @fail
+  work: {
+      "role": "{{ROLE}}",
+      "prompt": "{{PROMPT}}",
+      "sandbox": true
+    }
+    @ok(SUMMARY: Text)          -> ^@ok(SUMMARY)
+    @fail(refused, WHY: Text)   -> ^@fail(refused, WHY)
+    *                           -> ^@fail
+```
+
+### Calls
+
+A call names a machine and gives it its arguments between parentheses. From `tests/factory`:
+
+```machine
+rust-checks = rust.quick
+  & rust.fmt(@fail(unformatted) -> @fail(changes))
+  & rust.test(FLAGS = unit: "--lib" & doctests: "--doc")
+doc-checks = doc.links(@fail -> @ok) & doc.spelling
+all-checks = all(rust-checks & doc-checks)
+
+# The bots that review a pull request: two of them in two modes, and
+# another vendor's. A broken bot blocks nothing.
+reviewers(PR: Pr) = all(
+  bot(PR.number, BOT = claude & codex, MODE = fast & deep, @fail(broken, ...) -> @ok)
+  & cubic(PR.number)
+)
+```
+
+- A call with no argument leaves the parentheses out: `rust.quick`.
+- A name with a dot is a machine of a module that the file imports whole: `rust.quick`.
+- A name alone is, in this order: a machine parameter in sight, a machine written inside the machines around, or a machine that the file defines or imports.
+- Arguments follow Python's rules. Those by position come first, in the order of the header. Those by name follow, in any order. A parameter with a default can be left out.
+- A positional argument after a named one, a parameter given twice, a name that the header does not have, more arguments than parameters, and a parameter with no default that is left out are each refused.
+- The parameter says what an argument is. Given to a value parameter, `claude & codex` are items and `squash` is a text. Given to a machine parameter, `build & clippy` is a list of machines and `ask-human` is a machine.
+- A value parameter is given a value of its type: a word, quoted text, a number, a name in capitals, a field as `PR.number`, or a record made there. Or it is given items.
+- Names in an argument are those of the file where the argument is written, and its values are those in sight there.
+
+Machines as arguments:
+
+| Written | Gives the parameter |
+| --- | --- |
+| `bots = reviewers`, `checks = all-checks` | a machine, by its name |
+| `all(quick & test)`, `all(rust-checks & doc-checks)` | a call, or a list of machines |
+| `()` | nothing to do, which succeeds |
+| `review(PR) = review(PR, bots = reviewers)` | a machine written in place, with its own parameters |
+
+- When a parameter is called with values, a machine given to it by its name takes them, in their order, as its first parameters. Its other parameters have defaults. It has no machine parameter, and the name is not itself a parameter.
+- A call, a list of machines or `()` takes no value: when the parameter is called with values, it is refused.
+- A machine written in place is the name of the parameter, its own parameters in capitals between parentheses, `=`, and what it runs. It has as many parameters as the type of the parameter names values, in their order. What it runs sees them, and the values where it is written.
+- In `review(PR) = review(PR, bots = reviewers)`, the name before `=` is the parameter that is given, and the name after it is the machine that the file imports.
+- A machine fits its parameter when each outcome it can end with, after its new names, fits the parameter's outcomes. One that does not is refused where it is given.
+- A machine parameter is called with values by position only, as many as its type names, each of its type.
+- A machine parameter of the machine that a run starts takes its default. One that has none stays open: it can end with any outcome of its type, the machine can be checked, explored and drawn, and no run does it.
+
+### Items
+
+- Items given to a value parameter make one call run several times, once for each item, with the item as the value. Every run is known when the files load.
+- An item is a lowercase word, which is its own text, or a name and its text: `unit: "--lib"`.
+- Items joined by `&` run side by side, and the step ends with the list of their outcomes: `spell(DICT = en & fr)`.
+- Items between parentheses, separated by commas, run one after the other, as machines separated by commas do.
+- Two arguments with items run every combination, the first argument changing slowest: `BOT = claude & codex, MODE = fast & deep` is four runs. They are all side by side, or all one after the other.
+- Each run is named after its items, as `bot/codex/deep`. Two items of one name in one argument are refused.
+- Each run takes the new names of the call.
+- Nothing is filled into the text of an item.
+
+### New names for outcomes
+
+- A call can give new names to the outcomes of what it calls. Each is written between the parentheses of the call, as an arm: patterns, `->`, and an outcome.
+- `rust.fmt(@fail(unformatted) -> @fail(changes))` turns one failure into another. `doc.links(@fail -> @ok)` turns every failure into a success.
+- The right side is an outcome made of values, which may use what the pattern took, or a name that the pattern took whole.
+- The first new name that matches is applied. An outcome that none matches stays as it is.
+- A new name that can never match is refused.
+- The arms of the calling state, and what fits a parameter, see the outcomes after their new names.
+- New names are not given to a machine of one step that runs machines: they are given where it calls.
+
+### Values in work
+
+- A command finds in its environment every value in sight where it is written, under the value's name: `"$BRANCH"`. Records and outcomes stay out.
+- In the environment and in text, a number is written in decimal, and a list one element a line.
+- `{{!NAME}}` pastes a value into a command line, as shell code, on purpose. It is written in a command line only.
+- `{{NAME}}` alone is refused in a command line.
+- `{{NAME}}`, and `{{PR.number}}` for a field, are filled in quoted text given as a value, in the texts of an argument list, in the texts of data, and in what a wait is about.
+- In an argument list, a text that is one `{{NAME}}` alone, where the value is a list, gives one argument for each element.
+- A record is never filled in whole, and never read whole by a command line: one of its fields is named.
+- `{{{{` writes `{{`. Braces that hold no value's name are left as they are.
+- A file is read before any value is filled in, and a filled value is never read again: no value adds a state, an arm or a `{{NAME}}`.
+- A value that is known when the files load is filled in then, so that checking, exploring and drawing show it. A value that the run gives is filled in when the state that uses it starts.
+
+A machine that pastes a value into its command line, and takes a limit from `timeout`, from `tests/factory`:
+
+```machine
+# FLAGS is pasted into the line, to add options. Tests that time out run
+# once more; twice, they are flaky.
+test(FLAGS = "") -> @ok | @fail(flaky) | @fail(...)
+  run[2]: $ timeout 10m cargo test --quiet {{!FLAGS}}
+    @ok                         -> ^@ok
+    @fail(124, ...)             -> run
+    @exhausted                  -> ^@fail(flaky)
+    @fail as F                  -> ^F
+```
+
+A machine that reads JSON into a record, makes a record, and has a command line that goes on, from `tests/factory`:
+
+```machine
+# Finds the pull request of a branch, or opens one as a draft.
+open-pr(BRANCH, TITLE) -> @ok(created, Pr) | @ok(exists, Pr) | @fail(...)
+  @fail as F                    -> ^F
+
+  # `.[0]` is null when the branch has none, which is no `Pr`.
+  find: $ gh pr list --head "$BRANCH" --json number,url --jq '.[0]'
+    @ok(PR: Pr, *)              -> ^@ok(exists, PR)
+    @ok                         -> create
+  # `gh pr create` prints the address of the pull request it opened.
+  create: $ gh pr create --draft --head "$BRANCH" --title "$TITLE" \
+      --body "Opened by the factory."
+    @ok(URL, *)                 -> number(URL)
+  number(URL): $ basename "$URL"
+    @ok(NUMBER: Number, *)      -> ^@ok(created, Pr(NUMBER, URL))
+    @ok(OUT, *)                 -> ^@fail(no-number, OUT)
+```
+
+### Caps, and why every run ends
+
+- A cap is a number between brackets after the name and the parameters of a state: `verify[3]`. It says how many times one call of the machine may enter the state.
+- Once the state has been entered that many times, entering it again does not run its step: the state ends with `@exhausted`, which its arms take.
+- `@exhausted` is a failure: a `@fail` arm takes it, unless an arm for it comes first.
+- A cap counts the entries of its state in one call of its machine. Each call of a machine starts its counts from nothing, and so does a machine inside a machine.
+- Side by side, each machine counts its own entries.
+- A cap is from 1 to 4294967295.
+- A cap can be a name in capitals between the brackets: a `Number` that the state sees and that is known when the files load, as a number written in a call, a default, or an argument of the run. A value that only an arm gives during the run is refused, and so is an argument that the run does not give.
+- A cap bounds a loop only when its machine keeps running all along the loop. In `merge` above, the loop through `seen`, `asking`, `now` and `same` calls `confirm` anew each time, so the cap of `ask` starts again: the cap of `seen` is what bounds the loop.
+- A loop that passes no such cap is refused. So is a cap whose `@exhausted` arm leads round to capped states only.
+- Every run ends because no machine runs itself, so the calls nest to a fixed depth, and because a cap bounds every loop of each call.
+- Two things are not proved: that a command ends, and that a wait with no limit is answered.
+
+### The standard library
+
+The module `std` holds two machines, written in the language itself. This is the whole of `src/std.machine`:
+
+```machine
+# std.machine, shipped with the command
+
+# Runs `jobs`, machines side by side. Succeeds with the list of their
+# outcomes when every one succeeds; otherwise ends with the first failure
+# in the order written, as it is.
+all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+  run: jobs
+    [..., @fail as F, ...]      -> ^F
+    [...] as OKS                -> ^@ok(OKS)
+
+# Runs `jobs` side by side. Ends with the first success in the order
+# written, as it is; fails with the list of every failure when none
+# succeeds.
+any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+  run: jobs
+    [..., @ok as W, ...]        -> ^W
+    [...] as FAILS              -> ^@fail(FAILS)
+```
+
+- Nothing in the language is made for them: they use outcomes as values, list patterns with `...`, `as` for a whole outcome, and a machine parameter.
+- They are imported like any machine: `use std: all`.
+- The first arm of `all` takes every list that holds a failure, so only lists of successes reach the second.
+- At each call, what `all` and `any` end with is worked out from the list they are given, and the arms of the calling state are checked against that.
+
+### Lexical rules
+
+| Thing | Written | Rule |
+| --- | --- | --- |
+| A comment | `# …` | from a `#` at the start of a line or after a space, to the end of the line; never inside quoted text or a command line |
+| A value's name | `PR`, `MAX_ROUNDS` | a capital first, then capitals, digits and `_` |
+| A type's name | `Pr`, `Review`, `Text` | a capital first, then letters and digits, with a lowercase letter among them and no `_` |
+| A lowercase name: a machine, a state, a module, a field, an item, an outcome of a machine's own, a word | `open-pr`, `handed-over` | a lowercase letter first, then lowercase letters, digits and `-` |
+| A kind | `@ok`, `@fail`, `@exhausted`, `@timeout`, `@` | these five only |
+| A number | `3`, `108` | digits: a whole number |
+| Quoted text | `"Dead links in the docs:\n{{DEAD}}"` | between double quotes, on one line; `\"`, `\\` and `\n` are the only escapes |
+| A length of time | `1h`, `7d`, `1h30m` | numbers, each followed by its unit, written together: `s`, `m`, `h` and `d`, and the other units that the `humantime` crate reads |
+| A command line | `$ cargo fmt` | `$` between spaces, outside brackets, then the rest of the line as it is |
+| Data | a JSON object | JSON, from `{` to the `}` that closes it |
+| Words of the language | `use`, `as`, `type` | no name is one of them |
+| Symbols | `->` `^` `\|` `&` `,` `:` `=` `.` `*` `...` `?` `(` `)` `[` `]` | |
+
+- A lowercase name followed at once by a capital or `_` is refused: a name is lowercase, and a value's name is capitals.
+- What a place holds is told by its case: at the head of a pattern or of an end, a lowercase name is an outcome of a machine's own; between the parentheses of an outcome, it is a literal.
+
+### Lines and indentation
+
+- A line that holds nothing, or a comment only, says nothing.
+- Indentation is made of spaces. A tab is refused.
+- Imports and definitions start at the margin.
+- Under the header of a machine with states, the first line sets the indentation of its shared arms, of its states and of the machines inside it. The arms of a state are indented deeper than the state.
+- A line goes on with the next one:
+  - inside `(`, `[` or `{`, until the bracket closes;
+  - when it ends with `&`, `,`, `|`, `=` or `->`;
+  - when the next line starts with one of those and is indented deeper;
+  - when it is a command line that ends with `\`.
+- A command line goes on in no other way, and quoted text ends on its line.
+- Blank lines and comments between the lines that go on are passed by.
+
+### Grammar
+
+`NL` ends a line, as the section above reads lines. `VALUE`, `Type`, `name`, `NUMBER`, `STRING` and `DURATION` are a value's name, a type's name, a lowercase name, a number, quoted text and a length of time. `LINE` is the rest of a line, and `OBJECT` a JSON object.
+
+```
+file     = { use } { typedef | machine }
+use      = "use" path [ "as" name ] NL
+         | "use" path ":" import { "," import } NL
+path     = { "." } name { "." name }
+import   = name [ "as" name ] | Type [ "as" Type ]
+
+typedef  = "type" Type "=" ( record | outcomes ) NL
+record   = "(" name ":" type { "," name ":" type } ")"
+
+machine  = header "=" step NL
+         | header NL { arm } state { state } { machine }
+header   = name [ params ] [ "->" outcomes ]
+params   = "(" [ param { "," param } ] ")"
+param    = VALUE [ ":" type ] [ "=" given ]
+         | name ":" [ "(" [ type { "," type } ] ")" "->" ] outcomes [ "=" given ]
+state    = name [ params ] [ "[" ( NUMBER | VALUE ) "]" ] ":" step NL { arm }
+
+outcomes = type { "|" type }
+type     = "Text" | "Number" | Type
+         | ( kind | name ) [ "(" [ tfield { "," tfield } ] ")" ]
+         | "[" outcomes { "," outcomes } "]"
+tfield   = "..." | name | NUMBER | STRING | outcomes
+kind     = "@ok" | "@fail" | "@exhausted" | "@timeout"
+
+step     = "$" LINE
+         | "[" STRING { "," STRING } "]"
+         | OBJECT
+         | "?" ( STRING | OBJECT ) [ DURATION ]
+         | expr
+expr     = term { "&" term } | term { "," term }
+given    = term { "&" term }
+term     = "(" ")" | "(" expr ")"
+         | name ":" STRING
+         | [ name "." ] name [ args ]
+         | VALUE [ "." name ]
+         | Type args
+         | STRING | NUMBER
+args     = "(" [ arg { "," arg } ] ")"
+arg      = alts "->" ending
+         | ( VALUE | name ) "=" given
+         | name "(" [ VALUE { "," VALUE } ] ")" "=" given
+         | given
+
+arm      = alts "->" target NL
+alts     = pattern { "|" pattern }
+pattern  = ( ( kind | name ) [ "(" [ pfield { "," pfield } ] ")" ]
+           | "@" | "*" | "[" [ lfield { "," lfield } ] "]" ) [ "as" VALUE ]
+pfield   = "..." | "*" | name | NUMBER | STRING | VALUE [ ":" type ] | pattern
+lfield   = "..." | "*" | NUMBER | STRING | VALUE [ ":" type ] | pattern
+target   = name [ args ] | "^" { "^" } [ ending ]
+ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
+```
+
+- The grammar reads the words, and loading says what they are: whether a `given` is a value, items or machines depends on the parameter it goes to.
+- In `tfield` and `pfield`, a `name` is a literal word. In `pfield`, a `pattern` starts with a kind, `@` or `[`.
+- A new name, the first form of `arg`, is read at any place among the arguments of a call. The layout and the examples put new names last.
+- The parameters of a state are of the first form of `param` only.
+- A machine written inside a machine is a `machine` at the indentation of the states, after them.
+
+### The flat machine
+
+- Loading starts from one machine of the entry file: the one that the caller names, or the entry's only machine.
+- The flat machine is that machine with every call copied in where it is made. It holds states only, each under a name that says its place.
+- A state of the machine that starts keeps its name: `verify`.
+- A state that a call copied in is named after the state that calls, the machine that is called, and its own name, joined by `/`: `verify/todo/look`.
+- A machine of one step that is work or a wait is one state, named after the state that calls and the machine: `verify/empty`.
+- A machine of one step that runs machines adds its name before theirs.
+- A call with items adds each item after the name of the machine: `checks/all/run/check/build/run`.
+- A machine parameter adds nothing: the machine that it was given is named. A machine written in place adds nothing either.
+- A state that calls stays a state of the flat machine: it starts what it calls, and takes the outcome that the end of what it called gives. A machine with states that is copied in has such a state too, under the name of the call, as `checks/all`.
+- An end of the machine that starts is named `^` and what its arm writes after it: `^@ok`, `^@fail(given-up)`, `^F`.
+- Each machine that runs side by side is a flat machine of its own, held by the state that runs them. Its end is named after it, with `/^`.
+- Two states that would have one name are refused.
+- The values that a state is given are kept under the name of the state, `:` and the name of the value.
+- A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
+- With what it does, a state holds the new names of its outcomes, its arms as they are written, its cap, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
+- A flat machine is data: it is written and read as JSON.
+
+### The arguments of a run
+
+- The caller gives values to the parameters of the machine that starts, by their names.
+- A `Number` parameter that is given text takes the number that the text reads as. A `Text` parameter that is given a number takes its text. Any other value is of the type of its parameter, or it is refused.
+- A parameter that the run does not give takes its default.
+- A value parameter with no default that the run does not give leaves the machine checkable: it can be checked, explored and drawn, and no run does it. A run is refused, before anything runs, when a state of a machine with states uses such a value: "the state `approve` uses `VERSION`, which the run does not give".
+- An argument that the machine does not have is passed over.
+
+### What is refused, and when
+
+- Loading reads the entry and every module that it imports, itself or through other modules. An entry whose text is wrong is said alone, with the first thing wrong in it.
+- Otherwise loading says everything wrong with the names and the imports of the files. An imported file whose text is wrong is said with the first thing wrong in it, after the file and the line of the import.
+- It says the imports that are never used only when nothing else is wrong.
+- Then the flat machine is made. A machine that runs itself is said first, for every file that was loaded, and nothing else is said then.
+- Then everything else is said at once, for what the machine that starts reaches. A machine that it never calls is read, and is not checked.
+- Each thing is said once, with its file and its line, as in `uncovered.machine:5: look can end with @fail(...), which no arm takes`. The file is shown from the working folder.
+- `check` then looks at the flat machine. It names states, and no file.
+- The last refusals come when a run starts.
+- A step is reached only when the steps before it said nothing.
+
+In the tables below, the names in the messages are examples, and `…` stands for what the message goes on to name.
+
+The text of a file:
+
+| What is said | When |
+| --- | --- |
+| "indentation is made of spaces, not tabs" | a tab indents a line |
+| "text that does not end on its line: a `"` is missing" | quoted text is not closed on its line |
+| "`\t` in text: only `\"`, `\\` and `\n` are written so" | quoted text holds another escape |
+| "a bracket that is never closed" | a `(`, `[` or `{` is open when the file ends |
+| "data whose braces are never closed", "data that is not JSON: …" | what follows a `{` is not JSON |
+| "`@okay` is no kind: @ok, @fail, @exhausted, @timeout or @" | `@` is followed by another word |
+| "`buildX…` mixes cases: a name is lowercase, a value's name capitals" | a lowercase name runs into a capital or `_` |
+| "`Max_rounds` mixes cases: a type is a capital, then lowercase" | a word has a capital first, a lowercase letter, and `_` |
+| "`3x` is neither a number nor a length of time" | digits run into letters that are no length of time |
+| "`…` is too large a number" | a number is over 9223372036854775807 |
+| "`-` has no meaning here" | a character or a word stands where the language has no use for it |
+| "a `$` with no command line after it" | `$` ends its line |
+| "an argument list holds quoted text only, and `]` stands here" | a step between brackets holds anything else, or nothing |
+| "a wait says what it is about, as text or a JSON object, and … stands here" | `?` is followed by anything else |
+| "`Pr` is a type: a record is made with its fields, as `Pr(…)`" | a type's name stands alone where a value or a machine is expected |
+| "this line is indented, under no machine" | an indented line belongs to no machine |
+| "imports come first, before definitions" | a `use` follows a definition |
+| "a module is imported whole, with `as`, or by its names, not both" | an import has `as` and names |
+| "a type takes a type's name, as `Pull`" | an import gives a type a lowercase name |
+| "PR is a value's name: a type starts with a capital and holds lowercase, as Pr" | `type` is followed by a name in capitals |
+| "`build` is a machine of one step, with nothing under it" | lines are indented under a machine of one step |
+| "`change` has neither `=` and a step, nor states under it" | a header stands alone |
+| "`change` has no state: a state is a name, `:` and a step" | a header has shared arms and no state |
+| "an arm at the indent of the states, after them: shared arms come before the first state" | a shared arm follows a state |
+| "this line is indented as nothing above it" | the indentation of a line is that of no level |
+| "a state takes values only, and `checks` is a machine" | a state has a machine parameter |
+| "a cap is a number, or a parameter of the machine" | the brackets after a state hold anything else |
+| "… is expected, and … stands here" | anything else stands where the grammar expects one thing, as in "a parameter is expected, and `Ab` stands here" |
+| "… is more than the line can say" | a line goes on after it is complete |
+
+Modules and names:
+
+| What is said | When |
+| --- | --- |
+| "no module `lib.nope` under the roots: …" | no root holds the module |
+| "lib is a folder, not a module: no lib.machine" | the path of an import ends at a folder |
+| "lib/checks.machine and lib/checks/ have the same name" | a file and a folder of one name are on the path of an import |
+| "module `tools` is under two roots: … and …" | two roots hold the module |
+| "std is the standard library: … cannot hold std.machine" | a root holds a file `std.machine`, and a file imports `std` |
+| "two definitions are named `build`" | a file defines a name twice |
+| "`rust` names a module and a definition" | a module imported whole has the name of a definition |
+| "notify names two things: … and …" | an import gives a name that the file has already |
+| "lib/github.machine has no `open`" | an import names what its module does not define |
+| "confirm lives inside merge: only merge's states call it" | an import names a machine written inside another |
+| "rust is imported and never used" | nothing in the file uses the import |
+
+The machine that starts:
+
+| What is said | When |
+| --- | --- |
+| "flow.machine: holds several machines, and nothing says which to start" | the entry holds several machines, and none is named |
+| "no machine release in flow.machine" | the entry does not have the machine that is named |
+| "N is a Number, and the run gives x" | an argument of the run is not of the type of its parameter |
+| "wait-ci runs itself: wait-ci, pause, wait-ci" | a machine calls itself, through the states and machines that the message lists |
+
+Types and values:
+
+| What is said | When |
+| --- | --- |
+| "no type `Pull`" | a type's name is not in sight |
+| "`Pr` is no type of outcomes" | a record's name stands where outcomes are expected |
+| "a value's type stands where outcomes are expected" | `Text` or `Number` stands where outcomes are expected |
+| "LINES is no value that fix sees" | a name in capitals is not in sight |
+| "URL is no record: it has no field number" | a field is asked of a value that is no record |
+| "Pr has no field `title`: it has number and url" | a record's type has no such field |
+| "Pr has 2 fields", "Pr has no field `title`", "Pr needs url" | a record is made with too many values, with a name that it does not have, or without one of its fields |
+| "number of Pr is a Number, and this is a Text" | a record is made with a value of another type |
+| "a record takes values: Pr(…)" | the parentheses of a record hold anything else |
+| "the item unit stands where one value is expected", "a value is expected here" | an item, a call or a list stands where one value is expected |
+| "PATH is a name the system uses: values cannot take it" | a parameter takes a name of the system |
+| "LINES of fix is never used" | nothing uses a parameter of a machine or of a state |
+
+Text and command lines:
+
+| What is said | When |
+| --- | --- |
+| "{{BRANCH}} in a command line: use "$BRANCH", or {{!BRANCH}} to paste it as shell code" | a command line holds `{{NAME}}` |
+| "{{!FLAGS}} pastes into a command line only" | `{{!NAME}}` stands anywhere else |
+| "{{PR}} is a record: name a field, as {{PR.number}}" | text is filled with a record whole |
+| "PR is a record: give its fields, as PR.number or PR.url" | a command line reads a record whole from its environment |
+
+Calls:
+
+| What is said | When |
+| --- | --- |
+| "no machine `comit`", "lib/ci.machine has no machine `comit`" | the name of a call is not in sight, or not in its module |
+| "ci is no module that this file imports" | the name before the dot is no module imported whole |
+| "`Pr` is a type, not a machine" | a type's name stands where a machine is called |
+| "`rust` is a module: name one of its machines, as rust.…" | a module's name stands alone where a machine is called |
+| "text stands where a machine is expected" | text, a number, a value, an item or a record stands where a machine is expected |
+| "a positional argument after a named one" | an argument by position follows one by name |
+| "merge takes 2 arguments" | a call gives more arguments than the machine has parameters |
+| "merge has no parameter HOW" | a call names a parameter that the machine does not have |
+| "METHOD of merge is given twice" | a call gives a parameter twice |
+| "merge needs PR, which this call does not give" | a parameter with no default is left out |
+| "METHOD of merge is text, and 3 is a Number" | an argument is not of the type of its parameter |
+| "METHOD of merge is a value, and is given a machine" | a value parameter is given a machine written in place |
+| "PR is already a value that confirm sees" | a parameter of a machine inside a machine has the name of a value of the machine around it |
+| "two items unit in FLAGS" | an argument has two items of one name |
+| "items side by side and items one after the other, in one call" | a call has items joined by `&` and items separated by commas |
+| "new names for all-checks, a machine of one step that runs machines: give them where it calls" | a call gives new names to such a machine |
+| "todo never ends with @timeout" | a new name of a call can never match |
+
+Machine parameters:
+
+| What is said | When |
+| --- | --- |
+| "bots takes values by position only" | a parameter is called with an argument by name |
+| "bots takes 1 values, and is given 2" | a parameter is called with more or fewer values than its type names |
+| "bots takes a Pr, and is given text" | a parameter is called with a value of another type |
+| "bots is given values, and what it stands for takes none" | a parameter that stands for a call, a list or `()` is called with values |
+| "bots takes (Pr): this machine takes 2 values", "bots takes 1 values: this machine takes 2" | a machine written in place has more or fewer parameters than the type names values |
+| "PR is already a value that this machine sees" | a machine written in place takes a name that is in sight where it is written |
+| "reviewers needs MODE" | a machine given by its name has a parameter that the values do not reach, with no default |
+| "NUMBER of reviewers is a Number, and is given text" | a machine given by its name takes a value of another type |
+| "checks of review is a machine, which a parameter does not give" | a machine given by its name, and called with values, has a machine parameter |
+| "bots is a parameter, given to a parameter" | a parameter that is called with values was given the name of another parameter |
+| "… can end with @fail(b), which bots does not take" | a machine can end with an outcome that its parameter's type does not list |
+
+Lists:
+
+| What is said | When |
+| --- | --- |
+| "in a sequence, a list side by side is not a success: join it with all or any" | machines side by side stand in a sequence |
+| "a list side by side stands where one machine is expected: join it with all or any" | machines side by side stand where one machine is expected |
+| "two states would be named `verify/todo`" | two machines of a list, or two states, come to one name |
+
+States and caps:
+
+| What is said | When |
+| --- | --- |
+| "`change` has states, and its header says no outcomes" | a machine with states writes no outcomes |
+| "write is where change starts: it takes no parameters" | the first state has parameters |
+| "LINES is already a parameter of change: values never change, so a name is taken once" | a state takes the name of a parameter of its machine |
+| "[0]: a cap is from 1 to 4294967295" | a cap is 0, or too large |
+| "[TRIES]: a cap takes a parameter of its machine, known when the file loads" | a cap names a parameter of its state, or a name that is not in sight |
+| "[TRIES]: a cap is a number from 1" | a cap names a value that is no number from 1, or that the run does not give |
+
+Arms and patterns:
+
+| What is said | When |
+| --- | --- |
+| "look can end with @fail(...), which no arm takes" | no arm takes an outcome of the step |
+| "work is data and can end with anything: it needs a * arm" | a state whose step is data has no `*` arm |
+| "@fail(1, ...) can never match: @fail as F above takes it" | the arms above take all that the arm could |
+| "@timeout can never match: look never ends with it" | the step never ends with what the arm names |
+| "look ends with @ok(Text, Text), of 2 values: @ok(LINES) names 1" | a pattern names more or fewer values than the outcome carries |
+| ""3" is text, and the value it stands for is a Number", "3 is a number, and the value it stands for is text" | a literal is not of the type of the value at its place |
+| "the shared arm @timeout is reached by no state of change" | no state of the machine can reach a shared arm |
+| "both sides of \| take the same names: LINES is on one side only" | the patterns of an arm take different names |
+| "LINES is already a value that fix sees: values never change, so a name is taken once" | a pattern takes a name that is in sight |
+| "LINES is taken twice in one pattern" | a pattern takes a name twice |
+| "one ... in a pattern's parentheses" | `...` stands twice, in any form but `[..., P, ...]` |
+
+Where arms lead:
+
+| What is said | When |
+| --- | --- |
+| "no state `comit` in implement" | an arm leads to a state that its machine does not have |
+| "fix takes 1 values", "LINES of fix is given twice", "fix needs LINES" | a state is given too many values, one twice, or not one that has no default |
+| "LINES of fix is a Number, and is given text" | a state is given a value of another type |
+| "a state takes values: fix(…)" | the parentheses after a state hold anything else |
+| "F is no outcome that this arm took" | an end names a value that the pattern did not take whole |
+| "^@fail(stuck): change does not list it" | an end gives an outcome that the header does not list |
+| "^F can end change with @fail(b), which change does not list" | an end can give an outcome that the header does not list |
+| "^F can end change with @exhausted: route it by name" | an end can give `@exhausted` or `@timeout` |
+| "change lists @fail(stuck), which no end gives" | no end gives an outcome that the header lists |
+| "todo can end with @fail(Number, Text, Text), which its header does not list" | the step of a machine of one step that is called can end with what its header does not list |
+| "todo is inside no machine: ^^ has no parent to end" | an end has more `^` than there are machines to end |
+
+### What `check` refuses
+
+| What is said | When |
+| --- | --- |
+| "no run ends from the state `look`" | no path leads from the state to an end |
+| "a loop through `look` can go round for ever: it passes no cap of a machine that keeps running all along it" | a loop passes no cap that bounds it |
+| "the cap of `look` leads round to capped states only, through their `@exhausted` arms" | once its cap is used up, a state leads back to itself through states that are used up too |
+
+- The machines that run side by side are checked too, each on its own.
+- A cap bounds a loop when the loop does not enter again the call that copied the capped state in: entering it again starts its counts from nothing.
+
+### A run, step by step
+
+- A position says where a run is: the state it is in, how many times it entered each state of the calls under way, the values that its states were given, where each machine side by side is, and the outcome it ended with, once it has.
+- A run starts in the first state, entered once.
+- At a position, a run waits for the work or the wait of the state it is in, with its values filled in. In a state that runs machines side by side, it waits for one of each machine that has not ended.
+- At a position that has ended, there is the state of the end and the outcome.
+- Once the work or the wait of a state has ended with an outcome, the run goes to its next position. That changes nothing: the next position is a new one.
+- The outcome first takes its new name, from the first that matches. Then the first arm that matches is followed: to a state, which is given its values, or to an end.
+- An outcome that no arm takes is refused, and so is the outcome of a state that the run is not in: "the run cannot take the outcome `…` of the state `…`".
+- Entering a state counts. When its cap is used up, the state does not run: its arms take `@exhausted`, and its new names are not tried.
+- Entering a call forgets the counts of every state under it.
+- A state that runs machines side by side starts each of them, with the values in sight. Once all have ended, it ends with the list of their outcomes, in the order written.
+
+### A whole run
+
+- A whole run goes from a position, such as the start, to the end of the machine. The caller does the work of each state and gives the outcome it ended with, and the caller answers each wait.
+- Machines side by side have their work and their waits done at the same time.
+- Before anything runs, a run is refused when a state is a machine that the run was not given, or uses a value that the run does not give.
+- A wait may have no answer yet. The run goes on with what else there is to do. Once nothing is left but waits without an answer, it stops, at a position from which a run goes on later.
+- An outcome that no arm takes stops the run, and is said.
+- Only a wait pauses a run.
+
+### Work as commands
+
+- A command line runs as `/bin/sh -c` and the line. An argument list runs its program with its arguments, and no shell.
+- A command has the environment of the run, and the values that its state sees.
+- A command reads nothing: its input is empty.
+- What a command writes is always kept, as the values of its outcome: `@ok(output, errors)` for exit status 0, and `@fail(status, output, errors)` otherwise. Bytes that are not text are replaced.
+- A program that a signal ended has the status that a shell gives it: 128 and the number of the signal.
+- A program that cannot start fails with 127, an empty output, and why as its errors.
+- Showing: unless it is turned off, what commands write, output and errors, goes to the standard error as it comes.
+- Logs: with a folder of logs, each run of each state's command writes its output and its errors in `<logs>/<state>/<number>.out` and `.err`, as `logs/verify/todo/look/1.out`. The number is the first one that is free in the folder of the state, from 1.
+- Logs that cannot be written are said, and the command runs.
+- A prefix is an argument list put before every command of a state. With `["time", "-p"]`, a command line runs as `time -p /bin/sh -c '…'`, and an argument list as `time -p` and its arguments. Nothing is pasted into shell code.
+- A command line can run before the work or the wait of each state, and another once it has ended. Each runs with `/bin/sh -c`.
+- These two find the state in `MACHINE_STATE`, and what it does in `MACHINE_WORK`: a command line as it is, an argument list or data as JSON, and for a wait what it is about.
+- The one that runs after finds the outcome in `MACHINE_OUTCOME`, as JSON: `{"kind":"@ok","values":["",""]}`.
+- They watch and change nothing: the outcome of the state is not theirs. One that fails is said on the standard error, and the run goes on.
+- What they write is shown as a command's is. With logs, what they write around work is kept as `<number>.before.out`, `<number>.after.out` and the same with `.err`. What they write around a wait is not kept.
+- The prefix is not put before these two, or before the command that answers waits.
+
+### Answers to waits
+
+- The command that runs a machine reads the answers on its input, one on each line: the state that waits, a space, and the answer.
+- An answer can come before its state waits. It is kept, and each time the state waits it takes the first one that is left.
+- A line with no space is said on the standard error, and passed over.
+- An answer command, when there is one, is asked each time a state waits and has no answer yet. It runs with `/bin/sh -c`, and reads nothing.
+- It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, text as it is and anything else as JSON, the limit in `MACHINE_LIMIT` when the wait has one, and the answers that the arms of the state name, separated by spaces, in `MACHINE_ANSWERS`.
+- The answers that the arms name are the literals of the arms that take a success of one literal: `yes` and `no` for `@ok(yes)` and `@ok(no)`.
+- The first line that it writes and that is not empty, without the spaces around it, is the answer, and the wait ends with `@ok` and that text.
+- When it writes nothing, it has asked elsewhere, and the answer comes later.
+- When it fails or cannot start, the wait ends with `@fail`.
+- When the limit passes while it runs, it is stopped, and the wait ends with `@timeout`.
+- A wait takes, in this order: an answer that came before it; `@timeout`, when its limit has passed already; what the answer command says; then the answer on the input.
+- A wait for the input ends with `@timeout` when its limit passes, or once the input has ended.
+- The command before a state runs when its wait starts, and the command after once the wait has its outcome.
+
+### A run that saves itself
+
+- A run that is given a file to save itself in waits for no answer that is not there.
+- It reads all its input first, unless the input is a terminal. Then it runs, and each wait takes an answer that was read, or what the answer command says.
+- Once nothing is left to do but waits without an answer, it writes the file and stops. A run that ends writes the file too.
+- The file is JSON. It holds the flat machine, the answer command, how commands run, and where the run is: its position with its values, and since when each wait waits, and until when.
+- Once the run has ended, the file holds the state and the outcome it ended with instead.
+- The file is written under another name, with `.new`, and then renamed, so that it is replaced in one step.
+- A run does not start over a file that is there: "… holds a run already: resume it, or remove it".
+- A resume takes such a file and goes on with its run in the same way, with the machine, the answer command and the way commands run that the file holds, and the answers on its input.
+- A wait that a resume goes on with keeps its limit from when it started: one whose limit has passed ends with `@timeout`. The command before it does not run again.
+- A resume writes the file again: where the run waits now, or how it ended.
+- A resume of a run that has ended says how it ended again.
+- A lock, in a file of the same name with `.lock`, keeps two runs from going on with one file at once: the second waits for the first.
+
+### Exploring
+
+- Exploring takes the paths that a run can take, and does no work. For each state it tries one outcome for each arm, and for each kind or name of outcome that reaches the arm, within the caps.
+- It tells, for each end of the machine, how many paths lead to it, the shortest and the longest.
+- A path is its moves. A move is a state and the arm that its outcome took, as it is written: `look:@ok(LINES, *)`. The end is last.
+- States that work, wait or run machines side by side make moves. A state that only starts what it calls makes none.
+- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: the first outcome of each, then each other outcome of each machine in turn, the others keeping their first. One list is kept for each arm that such a list takes.
+- It tells the states and the ends that no path reaches, those of machines side by side included.
+- It tells the arms that no path takes, each as its state and how the arm is written. An arm that takes `@exhausted` only is never told: entering takes it, and no outcome does.
+- It tells the outcomes that no run can take, each as its state and the outcome.
+- When it stops before it has seen every path, it says that it was cut short.
+- A state that is open is tried in the same way, with outcomes of its type.
+
+### Drawing
+
+- The graph is in DOT, the language of Graphviz.
+- A point leads to the state where the machine starts.
+- A state that works is a box. A state that waits is a rounded box, with its limit, as `limit 1h`.
+- A state with a cap shows it, as `visits 3`.
+- An end is a double circle.
+- A state that starts what it calls is a circle, with a bold arrow to what it starts.
+- The states that a call copied in are in a rounded box of their own, labelled with the state that calls, the machine, and its item between parentheses: `verify: todo`.
+- A state that runs machines side by side is a bold box. It stands in a box that holds one dashed box for each of its machines, labelled with the machine and its item: `check (build)`.
+- A state that is open is a dashed box that says `open`.
+- An arm is an arrow, labelled with its pattern as written. The arrows of `*` and of patterns that start with `@exhausted` or `@timeout` are dashed.
+- The tooltip of a state holds its full name, then its work as written, with its values by their names, or what its wait is about.
+
+### The layout
+
+- A machine file has one layout. Writing a file in its layout changes nothing that it means, and doing it twice changes nothing more.
+- Two spaces for each level.
+- The `->` of all the arms of a machine, those of the machines inside it included, are in one column: 32 columns in, or one space after the longest pattern when one is longer.
+- One space around `->`, `|`, `=` and `&`, and after `,` and `:`.
+- A header or a call stays on one line when it fits in 100 columns. Otherwise it has one parameter or argument a line, one level deeper, and its closing parenthesis on a line of its own.
+- A list of machines that does not fit has one machine a line, each `&` at the start of a line.
+- An argument list that does not fit has one text a line, and its closing bracket on a line of its own.
+- The lines on which a step goes on are one level deeper than its machine of one step, or one level deeper than the arms of its state.
+- A blank line stands after the imports, around a machine with states, after the shared arms, and before a machine inside a machine. Elsewhere a blank line stays where the file has one, several become one, and none stays at the start of a level.
+- Comments stay where they stand. One alone on its line stays before the line that follows it, at the level of that line unless it is written deeper.
+- A comment after code stays at the end of its line, after two spaces. When that line would end with a command line, the comment goes on the line above.
+- A comment in a header or a call keeps it broken, one parameter or argument a line.
+- Commands, texts, numbers and lengths of time stay as written. Data stays on the lines it is written on, each indented by how deep in the data it is.
+- Spaces at the end of a line are removed.
+- A text that does not parse is refused, with its line.
+- A text whose layout would not parse to the same file is refused, and left as it is: "the layout would make this file mean something else: it is left as it is".
+
+A file in another layout, and the same file once `fmt` has written it, from the README:
+
+```machine
+# tidy.machine
+use checks: todo
+# Publishes a note once it holds no TODO.
+publish(NOTE,
+        # Who reads it.
+        READER="team")->@ok|@fail(stuck)|@fail(...)
+
+    @fail as F -> ^F
+    check[3]: todo
+        @ok -> send
+        @fail(found, LINES) -> fix(LINES)
+        @exhausted -> ^@fail(stuck)
+    fix(LINES):$ grep -v -F "$LINES" note.txt > fixed.txt; mv fixed.txt note.txt
+        @ok -> check
+    send: ["mail", "--subject", "{{NOTE}}, with every TODO fixed", "--attach", "{{NOTE}}.md", "{{READER}}"]
+        @ok -> ^@ok
+```
+
+```machine
+# tidy.machine
+use checks: todo
+
+# Publishes a note once it holds no TODO.
+publish(
+  NOTE,
+  # Who reads it.
+  READER = "team"
+) -> @ok | @fail(stuck) | @fail(...)
+  @fail as F                    -> ^F
+
+  check[3]: todo
+    @ok                         -> send
+    @fail(found, LINES)         -> fix(LINES)
+    @exhausted                  -> ^@fail(stuck)
+  fix(LINES): $ grep -v -F "$LINES" note.txt > fixed.txt; mv fixed.txt note.txt
+    @ok                         -> check
+  send: [
+      "mail",
+      "--subject",
+      "{{NOTE}}, with every TODO fixed",
+      "--attach",
+      "{{NOTE}}.md",
+      "{{READER}}"
+    ]
+    @ok                         -> ^@ok
+```
+
+## The library
+
+- `parse` reads the text of a machine file into its syntax tree, or gives the first thing wrong in it, with its line, as a `ParseError`.
+- The module `syntax` holds the syntax tree, so that a program builds machines in code: a `Module` with its `Use` lines and its `Definition`s, a `MachineDefinition` with its `Parameter`s and its `StateDefinition`s, each with its `Step` and its `Arm`s, and the `Pattern`, `Target`, `Term`, `Argument`, `TypeExpression` and `Head` that they are made of. Nothing in the tree is checked.
+- Two trees are equal when they say the same, whatever the lines they were written on.
+- `Program::load` loads an entry file and the modules that it imports, from the folder of the entry, then from each root that it is given, in their order.
+- `Program::of` loads a program that is built in code: its entry, and the modules that it may import, under the paths that their files would have from the folder of the entry, as `checks.machine`.
+- `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
+- Loading and flattening give `Refusals` when anything is wrong: the list of what is wrong, each with its file and line.
+- `Flat` is the flat machine. It is data, written and read as JSON. It gives its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `check` gives the list of what is wrong with the flat machine, which is empty when nothing is.
+- `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
+- `graph` gives the graph in DOT, as text.
+- A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
+- `run` does a whole run from a position. The caller gives it what does the work of a task, and what answers a wait or says that it has no answer yet. It tells how the run stopped, as `Ran`: ended, at a state and with an outcome, or waiting, at a position. It says why the run was `Stopped` otherwise.
+- `run` does the tasks of machines side by side at the same time, each on a thread of its own. A task that panics makes the run panic.
+- `shell_check` gives what keeps a flat machine from running with commands as its work: the states whose work is data.
+- `Running` says how work is done as commands: `show`, `logs`, `prefix`, `before` and `after`. Its `shell` does the work of a task as a command, between the commands before and after. Its `before` and `after` run those two around a wait. It is data too.
+- `answer` asks a shell command for the answer to a state that waits, for as long as a limit allows.
+- `format` gives the text of a machine file in its layout, or a `ParseError`.
+- `Val` is a value: text, a number, a list, a record or an outcome. `Val::outcome`, `Val::ok` and `Val::fail` make outcomes. `to_json` and `from_json` write and read a value as JSON, where an outcome is `{"kind": "@fail", "values": […]}` and a record `{"record": "Pr", "fields": {…}}`. `text` gives a value as the text that a command finds.
+- The flat machine is made of public parts that a program can read: `Pat` and `PatField` for patterns, `Reading` for a type that a pattern reads, `Bindings` for what a pattern took, `Expr`, `Piece` and `Scope` for the values that are worked out during a run, and `Data` for data with values to fill in.
+- The crate has one feature, `command`, which is on by default. It builds the `machine` command, and brings in the `clic` crate. Without it, the crate is the library alone.
+
+## The command
+
+`machine`, then a verb, then what the verb takes. `check`, `explore`, `flatten`, `graph` and `run` take a chain of TOML files and operations, which the `clic` crate reads. `fmt` and `resume` take files.
+
+```text
+machine check flow.toml
+machine explore flow.toml
+machine flatten flow.toml
+machine graph flow.toml
+machine run flow.toml arg.TICKET=LAN-42
+machine run flow.toml save=run.json
+machine resume run.json
+machine fmt flow.machine lib/
+```
+
+The keys of the chain:
+
+| Key | Type | When it is left out | What it says |
+| --- | --- | --- | --- |
+| `entry` | a path | it is an error | the file of the machine to start |
+| `start` | text | the entry's only machine starts | the machine of the entry to start |
+| `library` | a list of paths | no root is added | roots of module paths, after the folder of the entry |
+| `arg.<NAME>` | a whole number or text | the parameter takes its default, or misses its value | an argument of the machine that starts, by name |
+| `answer` | text | waits take their answers on the input | a command line that answers each wait |
+| `save` | a path | the run waits for its answers | a file where a run keeps itself |
+| `show` | `true` or `false` | `true` | whether what commands write goes to the standard error as it comes |
+| `logs` | a path | nothing is kept in files | a folder where each run of each state's command keeps what it writes |
+| `prefix` | a list of texts | commands run as they are | an argument list put before every command of a state |
+| `before` | text | nothing runs before | a command line run before the work or the wait of each state |
+| `after` | text | nothing runs after | a command line run once that work or wait has ended |
+
+- A key that is none of these is an error.
+- A path with no root starts at the folder of the file that names it, or at the working folder when an operation names it.
+- The variable `MACHINE_PATH` of the environment gives more roots, separated by `:`, after those of `library`.
+- An `arg` that is a whole number is given as a number, and one that is text as text. Any other value is given as the text of its JSON.
+- An operation replaces what a file says, as `arg.VERSION=1.3`, and `-arg.VERSION` takes it away.
+- The five verbs that take a chain read the same keys. `check`, `explore`, `flatten` and `graph` use `entry`, `start`, `library` and `arg` only.
+- These five load the files of the machine and flatten it first. What is wrong is said on the standard error, one thing on each line, after `machine: `, and the command ends with 1.
+- An entry or a module that cannot be read is something wrong with the machine, and ends with 1. A file of the chain that cannot be read ends with 125.
+
+The command ends with one of four codes:
+
+| Code | When |
+| --- | --- |
+| 0 | Nothing is wrong, the machine that ran ended with a success, or `fmt` changed nothing. |
+| 1 | Something is wrong with the machine, the run was refused or stopped, the machine that ran ended with anything but a success, or `fmt` changed a file. |
+| 75 | The run saved itself, to go on later. |
+| 125 | The command cannot read what it is given: no verb or another verb, a chain that cannot be read, no `entry`, a key that it does not have, a value of another type, a `save` file that is there already, a `resume` without its one file or with a file that cannot be read, or a `fmt` without files, with a folder that holds no machine file, or with a file that cannot be read or laid out. |
+
+### `check`
+
+- It says what is wrong with the flat machine, one thing on each line of the standard error.
+- It prints nothing, and ends with 0, when nothing is wrong.
+
+### `explore`
+
+- It prints a line of JSON for each end of the machine, with `end`, `paths`, `shortest` and `longest`: the name of the end, how many paths lead to it, and the shortest and the longest, each as its moves.
+- Then it prints `{"unreached": […]}`, the states and ends that no path reaches; `{"untaken": […]}`, the arms that no path takes, each as `state:arm`; and `{"refused": […]}`, the outcomes that no run can take, each as `state:outcome`. A line whose list is empty is left out.
+- It prints `"cut-short"` last when there were too many paths to see them all.
+- It does not run `check` first, and ends with 0.
+
+### `flatten`
+
+- It prints the flat machine as JSON, and ends with 0.
+
+### `graph`
+
+- It prints the flat machine as a graph in DOT, and ends with 0.
+
+### `run`
+
+- It runs the machine from its start, once it passes `check`, with each work as a command.
+- It refuses a machine with a state whose work is data: "… is data, which machine run does not do: a program that uses the library does".
+- It prints a line of JSON when the work of a state starts, as `{"start":"write"}`; when a state waits and what for, as `{"wait":"approve","about":"Release 1.2?"}`; when a state ends and with which outcome, as `{"state":"approve","outcome":"@ok(yes)"}`; and with the outcome of the machine, as `{"ended":"@ok"}`.
+- An outcome is printed as it is written in the language. A text that is a lowercase word is bare, and any other is between quotes: `@ok("TODO: say goodbye", "")`.
+- What the commands write goes to the standard error, unless `show` is `false`, and to `logs`.
+- It reads the answers to its waits on its input, and asks `answer` when there is one.
+- With `save`, it writes the file once nothing is left to do but waits without an answer, and ends with 75.
+- It ends with 0 when the machine ended with a success, and with 1 when it ended with anything else, when the run was refused, or when it stopped on an outcome that no arm takes.
+
+### `resume`
+
+- It takes the file that a run saved, alone, in place of a chain.
+- It goes on with the run as `run` does, prints the same lines, and writes the file again.
+- For a run that has ended, it prints how it ended again, and ends as that run did.
+
+### `fmt`
+
+- It takes machine files and folders in place of a chain, and writes each file in its layout.
+- A folder gives the files whose name ends with `.machine`, in it and in the folders that it holds, in the order of their names. A link to a folder is not followed.
+- It prints the name of each file that it changed.
+- Each file is laid out before any is written.
+- It does not load the program: a file that parses is laid out even when it would not load.
+- A file that cannot be read or laid out is left as it is, and a folder that holds no machine file is wrong. Each is said on the standard error, the other files are written, and the command ends with 125.
+- Otherwise it ends with 1 when it changed a file, so that a check can tell a file out of its layout, and with 0 when it changed none.
+
+## Requirements and limits
+
+- `/bin/sh`, for work that is a command line, for the command that answers waits, and for the commands before and after a state.
+- A Unix system: the status of a program that a signal ended is read as Unix gives it.
+- A number is written from 0 to 9223372036854775807: no negative number can be written.
+- One step of a run makes 100000 moves at most, through calls and ends. More is refused as a circle of calls and ends, which no machine that passed `check` comes near.
+- Exploring makes 1000000 moves at most, follows a path for 2000 moves at most, and tries a state that runs machines side by side with 256 lists at most.
+- Exploring can tell as not reached a state or an end that a run reaches, when an outcome that is passed on whole is told apart further on by its values.
+- The command gives whole numbers and text as arguments. A parameter of the machine that starts whose type is a record or a list cannot be given by the command.
+- The work of a machine of one step that uses a value that the run does not give is not refused: it runs, with `{{NAME}}` written where the value would be.
+- The header of a machine of one step is not checked when its step runs machines, or when it is the machine that starts. An outcome that such a header lists and that nothing gives is not refused.
+- A machine of one step that runs machines side by side cannot be the machine that starts: `check` says that no run ends from it.
+- A state that is given a value under a name that it does not have is not refused: the value is passed over.
+- Two modules imported whole under one name are not refused: the second takes the name.
+- The patterns of an arm joined by `|` are compared by the names that they take, not by the types of what they take.
+- An answer on the input for a state that never waits is kept and never used.
+
+## Files
+
+- `README.md`: the scope of the crate, the language in a table, the command, and the examples.
+- `src/lib.rs`: the flat machine as data, its states, a position, and a run step by step. Its documentation is the README.
+- `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
+- `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.
+- `src/load.rs`: loading: the entry file, every module it imports, found under the roots, and the standard library, each read once; and the names that each file sees, with what is wrong in them.
+- `src/expand.rs`: expanding: from the start machine of a program, the one flat machine that it is once every call is copied in where it is made, with its names resolved and its types known, and what is wrong said with its file and line.
+- `src/types.rs`: types: of values and of outcomes, what fits what, and what a pattern can match, takes surely, and leaves to the arms after it.
+- `src/value.rs`: values during a run: what outcomes carry and states are given, the patterns that arms match them against, and the expressions that make new values.
+- `src/check.rs`: what a flat machine must be before it runs: every state can reach an end, and no loop is left once every cap that bounds it is used up.
+- `src/explore.rs`: exploring a flat machine without running anything.
+- `src/graph.rs`: drawing: the graph of a flat machine in DOT.
+- `src/layout.rs`: formatting: the text of a machine file in its one layout, with its comments where they stand, and what it means unchanged.
+- `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
+- `src/main.rs`: the `machine` command.
+- `src/std.machine`: the standard library, `all` and `any`.
+- `tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
+
+## Tests
+
+- The examples in code of the README run as the documentation of the library. Nothing runs the files and the commands that the README shows, so no test runs the command. One test did until 6 December 2026: the decisions say why it is gone.
+- Parsing, in `tests/parse.rs`: every file of the complete example and the standard library is read; the tree holds the states, the caps, the arms and the machines inside a machine; patterns are read with every kind of place; headers, types and parameters are read with their types and defaults; calls are read with their arguments, items, machines written in place and new names, on lines that go on; and what cannot be read is said with its line.
+- The language, in `tests/language.rs`, where the work is done by the test and no command runs:
+  - the complete example loads, passes `check`, names its states by their place, and has the values that are known filled in;
+  - each refusal is one change to the example, and is said with its file and line;
+  - values reach states through arms, and callers through ends;
+  - a cap counts for each call, and the cap of the machine that keeps running bounds a loop;
+  - machines side by side give a list that `all` and `any` join, and items run once each;
+  - a wait ends with the answer that its arms read, new names turn outcomes into others, and a machine inside a machine ends its parent with `^^`;
+  - a run stops at waits without an answer, at a position that is data, and goes on later from it with the values it was given.
+- The layout, in `tests/layout.rs`: the files of the example and the standard library are in their layout already, and come back to it from another indentation and from arrows out of their column; comments stay where they stand, in lines that break or join; and laying out twice changes nothing.
+
+## Decisions
+
+- The crate is frozen. On 26 November 2026 the owner wrote: "those libraries should be stable from now on. do not make a change to those libraries without my approval (bug fixing, adding feature, etc)". Nothing in it changes without the owner's yes: what is wrong or missing is said, with what the change would be.
+- Explicit is a hard limit. On 28 November 2026 a proposal let a success go on to the next state by itself, and the owner answered: "no, I don't like it. I told you it needs to be explicit." Every arm and every outcome is on the page: no arm that is not written, no failure that goes up by itself, no end that follows from the order of the states. What the notation is stays the owner's call, case by case.
+- A change is never judged by the lines it saves. On 28 November 2026 the owner said: "shortening the code for the sake of shortening is not your goal, so stop this." A change is judged by what machines can do with it, and by how clearly they read.
+- A language of its own, 28 November 2026. The owner found machines described in TOML hard to read and hard to combine: "loading the implement machine has to have an implement defined somewhere".
+- The owner's yes to build it, 28 November 2026: "build all of it, don't stop until you're done with building machine, the loader and machine fmt".
+- Symbols, not English words (28 November 2026).
+- Everything is known before a run: no machine is built during a run (28 November 2026).
+- "What we need is a good type system and good match mechanism" (the owner, 28 November 2026). From it:
+  - types as in Rust: records, each a type of its own, named outcome types, `Text`, `Number` and lists;
+  - outcomes are typed values, and the header of a machine lists them;
+  - a command, or an argument list, is a machine of type `@ok(Text, Text) | @fail(Number, Text, Text)`;
+  - labels are values: in a pattern a lowercase word is that text, a name in capitals takes the value, `*` is one value, `...` is any number of values at any place, and `@ok` alone takes any success;
+  - arms are match arms: the first that matches wins, an arm that can never be reached is refused, and the arms of a state cover all that it can end with;
+  - `@exhausted` and `@timeout` sit under `@fail`, and `@fail` alone takes them;
+  - a pattern reads JSON into a type, as `@ok(PR: Pr, *)`, and the next arm is tried when it does not fit;
+  - a command sees only text: the fields of a record are given one by one.
+- `*` takes any other outcome, and `@` any standard one. Both are allowed in new names (28 November 2026).
+- The standard outcomes are marked, `@ok`, `@fail`, `@exhausted` and `@timeout`, and are spelt so in every output (28 November 2026).
+- States are functions: an arm gives a state its values. States, and machines inside a machine, see the parameters of the machine around them, since values never change once set. The owner first said no to this, and reversed it (28 November 2026).
+- A machine can be written inside a machine, `^` ends it and `^^` ends its parent too, in the same file. One level is the advice, and more is allowed (28 November 2026).
+- Calls take Python's rules: arguments by position, then by name, and a parameter with a default can be left out (28 November 2026).
+- Machines side by side give the list of their outcomes. `all` and `any` are written in the language itself, and are not built in (28 November 2026).
+- Even `@ok` has its arm. One kind of definition. Items are joined by `&` and `,`. Lists nest. A machine given as an argument has no hidden value (28 November 2026).
+- Namespaces come from folders, as in Python, and an import can change a name. The four forms of import stay (28 November 2026).
+- The roots come from the folder of the entry, from `library`, and from `MACHINE_PATH` (28 November 2026).
+- The name of a machine file ends with `.machine` (28 November 2026).
+- An import that is never used, a parameter that is never used, and an outcome that a header lists and nothing gives are errors (28 November 2026).
+- A command may be an argument list, run with no shell. The command line for the shell stays the default (28 November 2026).
+- Values reach a command line through its environment. `{{!NAME}}` pastes on purpose and is kept, `{{NAME}}` alone is refused in a command line, a file is parsed first and filled once, and the names of the system are refused (28 November 2026).
+- A line goes on where it can, after or before an operator, and never inside quoted text (28 November 2026). The decision also said that a line that goes on is indented deeper, and that a command line never goes on. As built, a line that ends with an operator goes on at any indentation, and a command line goes on when it ends with `\`.
+- A cap counts for each call, each call from nothing, and only the caps of a machine that the loop keeps running bound it (28 November 2026).
+- A cap can be given as an argument, known when the files load (28 November 2026).
+- Two arguments with items run every combination (28 November 2026).
+- `^` alone is kept, next to `as` (28 November 2026).
+- An arm runs no work: a command between two states is a state of its own (28 November 2026).
+- Data is data: what it is for is not a question for the language (28 November 2026).
+- The standard library holds `all` and `any` only, for now (28 November 2026).
+- The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)".
+- The library keeps a model that a program can build in code (28 November 2026).
+- The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).
+- How commands run, `show`, `logs`, `prefix`, `before` and `after`, is the owner's request. The owner said "ok" to their form, with a prefix that is an argument list and two commands that watch and change nothing (28 November 2026).
+- The formatter is wanted with the language, and aligns the `->` of arms (28 November 2026).
+- `fmt` takes files, and not a chain: "fmt should be able to format multiple files" (29 November 2026). It takes folders too: the owner's "yes" (29 November 2026).
+- What the crate says names no other component: its README, its comments, its messages and its examples (the owner, 25 and 29 November 2026).
+- A repository of its own, and no `test-support`. On 5 December 2026 the owner wrote of the libraries: "I'm thinking about moving the libraries to their own individual repo, to make sure they are developped independently, with their initial spec." On 6 December 2026: "move machine (with its spec and proposal) to a new repo. remove all test-support dependencies (it might be ok to remove what depends on it)". `test-support` is a crate of the repository that this crate came from. One test used it: it typed the commands that the README shows, with the command of the crate, and compared what they print. That test is removed, and nothing takes its place.
+
+Not confirmed by the owner:
+
+The owner left no comment on these on 28 November 2026, so they stand unless the owner says otherwise.
+
+- In a type, `@ok` alone is a success with no value, and `@fail(...)` a failure with any values. In a pattern, `@ok` alone takes any success.
+- Between the parentheses of an outcome in a type stand types or literals, which patterns take by position.
+- A value parameter is `Text` unless it says its type, and so is a parameter of a state.
+- Names by case: a type has a capital first and holds lowercase, a value is all capitals, and machines, states and outcomes of a machine's own are lowercase.
+- What reaches an arm is what the arms above it left, and a name takes that type.
+- The arms of a state are checked against what the state runs, as it is known where it is used.
+- Shared arms are written before the states and tried after a state's own. One that no state can reach is refused, and one that some states cannot reach is not.
+- A list inside a list of the same kind is taken into it. Machines one after the other run while each ends with `@ok`, and end with the outcome of the last one that ran.
+- The standard library is the module `std`, always found, and imported like any other.
+- No name is taken twice: a parameter of a state, a name that a pattern takes, or a parameter of a machine written in place cannot be a name that is in sight.
+- The output and the errors of a command lose their last line break, a literal matches the whole output, and a number matches a `Number`.
+- The environment of a command holds the text, the numbers and the lists that its state sees, and no record.
+- A machine inside a machine is called only by the states of its parent, the parent's header lists what its `^^` gives, and it sees the parent's parameters and not those of the state that calls it.
+- A state whose step is data has a `*` arm, and the names that its patterns take are read with their types during the run.
+- A wait ends with `@ok(Text)`, with `@fail` and no value, or with `@timeout`. Its answers are those that its arms name.
+- A record comes from JSON in a pattern, or is made with its type's name.
+- The type of a machine parameter lists the types of the values it is given.
+- A state with parameters and a cap writes the parameters first.
+- New names are written at a call, as arms among its arguments.
+- The names of the flat machine: a machine that is called adds its name, its states add theirs, and a parameter adds nothing.
+- A machine written as an argument serves a parameter that needs fewer or other values than its type names.
+- The command that answers waits finds the answers that the arms name in `MACHINE_ANSWERS`.
+- `check` only refuses: it has no warning.
+- The parameter says what an argument is: a value, items, a machine or a list of machines.
+- `@exhausted` and `@timeout` never leave their machine.
+- In a machine inside a machine inside a machine, three `^` end all three.
+- The layout puts one space around `|`.
+- The layout puts the arrows 32 columns in, or one space after the longest pattern.
+- The layout keeps the blank lines that a file has, several as one, but at the start of a level.
+- The layout does not force machines of one step apart.
+- A comment in a header or a call keeps it broken, and a comment that would follow a command line goes above it.
+- Data keeps its lines, each indented by how deep it is.
+- A folder that holds no machine file is wrong for `fmt`.
+
+## Not built
+
+- One machine run for each element of a list that a run finds, as one state. The owner answered that it is not for now (28 November 2026).
+- More of the standard library, such as machines that try again or that try another machine. The owner said only `all` and `any` for now (28 November 2026). They would need types of outcomes that pass on whatever else a machine ends with.
+- Roots on the command line as one text, separated by `:`, as `MACHINE_PATH` has them. It was in the draft of the language of 28 November 2026, and the owner chose that roots can be given on the command line (28 November 2026). An operation gives `library` as a list.
+- Log files numbered by the entries of their state in its call. It was in the draft of the language of 28 November 2026, and the owner said "ok" to the form of the logs that the draft gave. The number is the first that is free in the folder of the state.
+- A word or a number that takes the type that its place expects, so that `108` given to a `Text` parameter is text. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
+- `()` given to a parameter that is called with values. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
+- A check of a machine whose cap names an argument that the run does not give. It was in the draft of the language of 28 November 2026. The owner approved caps given as arguments (28 November 2026), and was not asked about this part.
+- A check of each definition alone, before the machine that starts is known. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
+- A check that the patterns of an arm joined by `|` take their names with the same types. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
+
+## Open
+
+- A machine inside a machine. The owner's words were "only allowed if in same file". They were read as nesting that is written in the file, a machine inside the text of another, which is what is built. The owner was asked whether something else was meant, as a machine that is called from another file of its own, and did not answer. The pick is the reading that is built.
+- Six changes to the crate are proposed in `PROPOSAL.md`. The file is a draft, and says that nothing in the crate changes until it is approved.

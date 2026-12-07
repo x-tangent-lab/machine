@@ -5,6 +5,16 @@ edition = "2024"
 publish = false
 description = "Describe state machines, combine them, check them, explore every path they can take, and run them."
 
+# The crate is alone in its repository.
+[workspace]
+
+# The one place for the version of each dependency.
+[workspace.dependencies]
+clic = { git = "ssh://git@github.com/gleize-genesis-ai/clic.git", tag = "v0.1.0", default-features = false }
+humantime-serde = "1.1.1"
+serde = "1.0.229"
+serde_json = "1.0.154"
+
 [features]
 default = ["command"]
 # The `machine` command, which does what its chain of files and operations
@@ -17,15 +27,8 @@ required-features = ["command"]
 # The documentation of the crate is that of its library.
 doc = false
 
-[[test]]
-name = "readme"
-required-features = ["command"]
-
 [dependencies]
 clic = { workspace = true, features = ["chain"], optional = true }
 humantime-serde = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-test-support = { path = "../test-support" }
