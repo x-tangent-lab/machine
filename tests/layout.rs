@@ -5,8 +5,14 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use machine::format;
+use machine::syntax::{
+    Arm, Body, Definition, Ending, Head, MachineDefinition, Module, Pattern, Place,
+    StateDefinition, States, Step, Target, Term, TypeExpression,
+};
+use machine::{format, format_module, parse};
+use serde_json::json;
 
 /// The machine files of the example, and the standard library.
 fn files() -> Vec<(PathBuf, String)> {
@@ -119,4 +125,125 @@ fn comments_stay_where_they_stand() {
         assert_eq!(format(written).unwrap(), laid, "{written}");
         assert_eq!(format(laid).unwrap(), laid, "{laid}");
     }
+}
+
+/// Every file of the complete example and `std.machine` round-trips cleanly
+/// through `format_module`, in canonical layout, and programmatic modules
+/// with special escapes, compound durations, and nested terms format cleanly
+/// while invalid trees are refused.
+#[test]
+fn format_module_round_trips_and_refuses_invalid_trees() {
+    for (path, text) in files() {
+        let parsed = parse(&text).unwrap();
+        let printed =
+            format_module(&parsed).unwrap_or_else(|wrong| panic!("{}: {wrong}", path.display()));
+        assert_eq!(
+            parse(&printed).unwrap(),
+            parsed,
+            "{} AST changed after format_module",
+            path.display()
+        );
+        assert_eq!(
+            format(&printed).unwrap(),
+            printed,
+            "{} not in canonical layout",
+            path.display()
+        );
+        assert_eq!(
+            format_module(&parse(&printed).unwrap()).unwrap(),
+            printed,
+            "{} not idempotent",
+            path.display()
+        );
+    }
+
+    // Programmatic module with escapes, compound duration, and nested sequence.
+    let built = Module {
+        uses: Vec::new(),
+        definitions: vec![Definition::Machine(MachineDefinition {
+            name: "demo".into(),
+            parameters: Vec::new(),
+            ends: Some(TypeExpression::Outcome {
+                head: Head::Ok,
+                fields: None,
+            }),
+            body: Body::States(States {
+                shared: Vec::new(),
+                states: vec![
+                    StateDefinition {
+                        name: "ask".into(),
+                        parameters: Vec::new(),
+                        cap: None,
+                        step: Step::Wait {
+                            about: json!("Line 1\n\"quoted\" and \\slash\\"),
+                            limit: Some(Duration::from_millis(5_400_500)),
+                        },
+                        arms: vec![Arm {
+                            patterns: vec![Pattern::Anything { bind: None }],
+                            target: Target::State {
+                                name: "run".into(),
+                                arguments: Vec::new(),
+                            },
+                            place: Place::default(),
+                        }],
+                        place: Place::default(),
+                    },
+                    StateDefinition {
+                        name: "run".into(),
+                        parameters: Vec::new(),
+                        cap: None,
+                        step: Step::Run(Term::Side(vec![
+                            Term::Sequence(vec![Term::Unit, Term::Unit]),
+                            Term::Unit,
+                        ])),
+                        arms: vec![Arm {
+                            patterns: vec![Pattern::Anything { bind: None }],
+                            target: Target::End {
+                                levels: 1,
+                                ending: Some(Ending::Outcome {
+                                    head: Head::Ok,
+                                    values: Vec::new(),
+                                }),
+                            },
+                            place: Place::default(),
+                        }],
+                        place: Place::default(),
+                    },
+                ],
+                inner: Vec::new(),
+            }),
+            place: Place::default(),
+        })],
+    };
+    let formatted = format_module(&built).unwrap();
+    assert!(formatted.contains("1h30m500ms"), "{formatted}");
+    assert!(formatted.contains("((), ()) & ()"), "{formatted}");
+    assert_eq!(parse(&formatted).unwrap(), built);
+    assert_eq!(format(&formatted).unwrap(), formatted);
+
+    // Invalid programmatic module (uppercase machine name) is refused.
+    let invalid = Module {
+        uses: Vec::new(),
+        definitions: vec![Definition::Machine(MachineDefinition {
+            name: "INVALID".into(),
+            parameters: Vec::new(),
+            ends: None,
+            body: Body::Step(Step::Command("true".into())),
+            place: Place::default(),
+        })],
+    };
+    assert!(format_module(&invalid).is_err());
+
+    // Invalid command ending in `\` with no next line is refused.
+    let dangling = Module {
+        uses: Vec::new(),
+        definitions: vec![Definition::Machine(MachineDefinition {
+            name: "bad".into(),
+            parameters: Vec::new(),
+            ends: None,
+            body: Body::Step(Step::Command("echo hi \\".into())),
+            place: Place::default(),
+        })],
+    };
+    assert!(format_module(&dangling).is_err());
 }
