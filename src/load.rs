@@ -612,6 +612,11 @@ fn type_names(ty: &TypeExpression, used: &mut BTreeSet<String>) {
 }
 
 fn machine_names(machine: &MachineDefinition, used: &mut BTreeSet<String>) {
+    for tp in &machine.type_parameters {
+        if let Some(bound) = &tp.bound {
+            type_names(bound, used);
+        }
+    }
     parameter_names(&machine.parameters, used);
     if let Some(ends) = &machine.ends {
         type_names(ends, used);

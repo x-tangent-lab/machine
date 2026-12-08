@@ -85,10 +85,20 @@ pub struct Field {
     pub ty: TypeExpression,
 }
 
+/// An outcome type parameter of a machine header: `Out`, `Ok: @ok(...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeParameter {
+    pub name: String,
+    /// Upper bound on outcomes; `None` means any outcome (`*`).
+    pub bound: Option<TypeExpression>,
+    pub place: Place,
+}
+
 /// A machine: its header, then one step, or states.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineDefinition {
     pub name: String,
+    pub type_parameters: Vec<TypeParameter>,
     pub parameters: Vec<Parameter>,
     /// The outcomes after `->`, which a one-step machine may leave out.
     pub ends: Option<TypeExpression>,
