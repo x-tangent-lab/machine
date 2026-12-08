@@ -1,0 +1,718 @@
+{
+  "name": "for-each-dynamic-fan-out-and-early-exit",
+  "source": "use std: fail-fast\n\ndiscover -> @ok([Text]) | @fail(Text)\n  list: {\"op\": \"discover\"}\n    @ok(TARGETS: [Text])        -> ^@ok(TARGETS)\n    *                           -> ^@fail(discover)\n\nwork(ITEM) -> @ok(Text) | @fail(Text)\n  run: {\"item\": \"{{ITEM}}\"}\n    @ok                         -> ^@ok(ITEM)\n    *                           -> ^@fail(ITEM)\n\ntop -> @ok([@ok(Text)]) | @fail(Text)\n  find: discover\n    @ok(TARGETS)                -> fan(TARGETS)\n    @fail(WHY)                  -> ^@fail(WHY)\n  fan(TARGETS: [Text]): fail-fast(work(T) for T in TARGETS)\n    @ok(OKS)                    -> ^@ok(OKS)\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 1,
+    "machine": "top",
+    "start": "find",
+    "states": {
+      "^@fail(WHO)": {
+        "end": {}
+      },
+      "^@fail(WHY)": {
+        "end": {}
+      },
+      "^@ok(OKS)": {
+        "end": {}
+      },
+      "fan": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "fan/fail-fast"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "OKS"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(OKS)",
+            "to": {
+              "end": {
+                "state": "^@ok(OKS)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "OKS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHO"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHO)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHO)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHO"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "fan/fail-fast": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "fan/fail-fast/run"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "fan",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "fan/fail-fast/run": {
+        "for-each": {
+          "items": {
+            "slot": "fan:TARGETS"
+          },
+          "slot": "@for:T",
+          "body": {
+            "machine": "work",
+            "item": "T",
+            "start": "work",
+            "states": {
+              "^": {
+                "end": {}
+              },
+              "work": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "work/run"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "work/run": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "item",
+                        {
+                          "value": {
+                            "slot": "@for:T"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "work",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "slot": "@for:T"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "work",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@fail",
+                            "values": [
+                              {
+                                "slot": "@for:T"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "",
+                    "machine": "work"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "arms": [
+          {
+            "early": true,
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@fail",
+                          "bind": "F"
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "![..., @fail as F, ...]",
+            "to": {
+              "feed": {
+                "state": "fan/fail-fast",
+                "outcome": {
+                  "bound": "F"
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest"
+                  ],
+                  "bind": "OKS"
+                }
+              }
+            ],
+            "written": "[...] as OKS",
+            "to": {
+              "feed": {
+                "state": "fan/fail-fast",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "OKS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "fan",
+            "machine": "fail-fast"
+          }
+        ]
+      },
+      "find": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "find/discover"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "TARGETS"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(TARGETS)",
+            "to": {
+              "enter": {
+                "state": "fan",
+                "binds": [
+                  [
+                    "fan:TARGETS",
+                    {
+                      "bound": "TARGETS"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHY"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHY)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHY)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHY"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "find/discover": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "find/discover/list"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "find",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "find/discover/list": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "op",
+                {
+                  "text": [
+                    {
+                      "text": "discover"
+                    }
+                  ]
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "TARGETS",
+                        "reading": {
+                          "list": "text"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(TARGETS: [Text])",
+            "to": {
+              "feed": {
+                "state": "find/discover",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "TARGETS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "find/discover",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "discover"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "find",
+            "machine": "discover"
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": [
+              "[\"x\"]"
+            ]
+          },
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "empty-list-ends-immediately",
+      "initial_pending": [
+        {
+          "state": "find/discover/list",
+          "doing": {
+            "data": {
+              "op": "discover"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "find/discover/list",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              []
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(OKS)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                []
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "two-elements-complete-out-of-order",
+      "initial_pending": [
+        {
+          "state": "find/discover/list",
+          "doing": {
+            "data": {
+              "op": "discover"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "find/discover/list",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [
+                "api",
+                "web"
+              ]
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fan/fail-fast/run/0/work/run",
+              "doing": {
+                "data": {
+                  "item": "api"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "fan/fail-fast/run/1/work/run",
+              "doing": {
+                "data": {
+                  "item": "web"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fan/fail-fast/run/1/work/run",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "fan/fail-fast/run/0/work/run",
+              "doing": {
+                "data": {
+                  "item": "api"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fan/fail-fast/run/0/work/run",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@ok(OKS)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "api"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "web"
+                    ]
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "early-exit-on-second-element-failure",
+      "initial_pending": [
+        {
+          "state": "find/discover/list",
+          "doing": {
+            "data": {
+              "op": "discover"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "find/discover/list",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [
+                "api",
+                "web"
+              ]
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fan/fail-fast/run/0/work/run",
+              "doing": {
+                "data": {
+                  "item": "api"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "fan/fail-fast/run/1/work/run",
+              "doing": {
+                "data": {
+                  "item": "web"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fan/fail-fast/run/1/work/run",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(WHO)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "web"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

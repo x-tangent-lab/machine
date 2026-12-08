@@ -226,6 +226,30 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
     assert_eq!(parse(&formatted).unwrap(), built);
     assert_eq!(format(&formatted).unwrap(), formatted);
 
+    // Dynamic `for X in XS` comprehensions round-trip cleanly through both `format` and `format_module`.
+    let for_src = r#"use std: all
+
+type Env = (name: Text, services: [Text])
+
+deploy(E, S) = $ echo "$E:$S"
+check(T) = $ echo "$T"
+
+rollout(ENVS: [Env], TARGETS: [Text]) -> @ok(...) | @fail(...)
+  one: all(check(T) for T in TARGETS)
+    @ok                         -> two
+    @fail as F                  -> ^F
+  two: (check(T), check(T)) for T in TARGETS
+    [...]                       -> grid
+  grid: all(all(deploy(E.name, S) for S in E.services) for E in ENVS)
+    *                           -> ^@ok
+"#;
+    let for_parsed = parse(for_src).unwrap();
+    let for_formatted = format(for_src).unwrap();
+    assert_eq!(for_formatted, for_src);
+    let for_printed = format_module(&for_parsed).unwrap();
+    assert_eq!(parse(&for_printed).unwrap(), for_parsed);
+    assert_eq!(format(&for_printed).unwrap(), for_printed);
+
     // Invalid programmatic module (uppercase machine name) is refused.
     let invalid = Module {
         uses: Vec::new(),

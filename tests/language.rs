@@ -3090,3 +3090,645 @@ broken -> @ok
         "no arm takes",
     );
 }
+
+#[test]
+fn dynamic_fan_out_for_in_composes_explores_draws_and_refuses() {
+    // 1. Runtime-discovered `[Target]` fan-out with `[]` empty-list arm,
+    //    single-element, multi-element, and failure paths.
+    let deploy_src = r#"
+type Target = (name: Text, region: Text)
+
+discover -> @ok([Target]) | @fail(Text)
+  list: {"op": "discover"}
+    @ok(TARGETS: [Target])      -> ^@ok(TARGETS)
+    *                           -> ^@fail(discover)
+
+deploy-one(RELEASE, TARGET: Target) -> @ok(Text) | @fail(Text)
+  work: {"release": "{{RELEASE}}", "target": "{{TARGET.name}}", "region": "{{TARGET.region}}"}
+    @ok                         -> ^@ok(TARGET.name)
+    *                           -> ^@fail(TARGET.name)
+
+rollout(RELEASE) -> @ok([@ok(Text)]) | no-targets | @fail(Text)
+  find: discover
+    @ok(TARGETS)                -> fan-out(TARGETS)
+    @fail(WHY)                  -> ^@fail(WHY)
+  fan-out(TARGETS: [Target]): deploy-one(RELEASE, T) for T in TARGETS
+    []                          -> ^no-targets
+    [..., @fail as F, ...]      -> ^F
+    [...] as OKS                -> ^@ok(OKS)
+"#;
+    let flat = loaded(
+        deploy_src,
+        "rollout",
+        &[("RELEASE", Val::Text("v2".into()))],
+    );
+    assert!(flat.check().is_empty());
+    // Modular `Program::check` also passes cleanly.
+    let prog = Program::of(machine::parse(deploy_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    assert!(
+        prog.check(
+            Some("rollout"),
+            &BTreeMap::from([("RELEASE".into(), Val::Text("v2".into()))])
+        )
+        .is_empty()
+    );
+
+    // 1a. Empty list discovered at runtime -> `[]` arm -> `^no-targets`.
+    let start = flat.start().unwrap();
+    let empty = Val::outcome(Head::Ok, vec![Val::List(Vec::new())]);
+    let pos = flat.next(&start, "find/discover/list", &empty).unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^no-targets",
+            &Val::outcome(Head::Named("no-targets".into()), Vec::new())
+        )
+    );
+
+    // 1b. Two targets discovered at runtime -> dynamic `fan-out/0/...` & `fan-out/1/...`.
+    let target = |name: &str, region: &str| Val::Record {
+        ty: "Target".into(),
+        fields: BTreeMap::from([
+            ("name".into(), Val::Text(name.into())),
+            ("region".into(), Val::Text(region.into())),
+        ]),
+    };
+    let two = Val::outcome(
+        Head::Ok,
+        vec![Val::List(vec![target("api", "us"), target("web", "eu")])],
+    );
+    let pos = flat.next(&start, "find/discover/list", &two).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("expected pending fan-out tasks");
+    };
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].state, "fan-out/0/deploy-one/work");
+    assert_eq!(tasks[1].state, "fan-out/1/deploy-one/work");
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"release": "v2", "target": "api", "region": "us"}))
+    );
+    assert_eq!(
+        tasks[1].doing,
+        Doing::Data(serde_json::json!({"release": "v2", "target": "web", "region": "eu"}))
+    );
+    // Out-of-order completion still yields outcomes in element order.
+    let pos1 = flat
+        .next(&pos, "fan-out/1/deploy-one/work", &Val::ok())
+        .unwrap();
+    let pos2 = flat
+        .next(&pos1, "fan-out/0/deploy-one/work", &Val::ok())
+        .unwrap();
+    assert_eq!(
+        flat.at(&pos2),
+        At::End(
+            "^@ok(OKS)",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::List(vec![
+                    Val::outcome(Head::Ok, vec![Val::Text("api".into())]),
+                    Val::outcome(Head::Ok, vec![Val::Text("web".into())]),
+                ])]
+            )
+        )
+    );
+    // Element 1 fails -> `[..., @fail as F, ...]` returns `@fail("web")`.
+    let pos_ok = flat
+        .next(&pos, "fan-out/0/deploy-one/work", &Val::ok())
+        .unwrap();
+    let pos_fail = flat
+        .next(
+            &pos_ok,
+            "fan-out/1/deploy-one/work",
+            &Val::outcome(Head::Fail, Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        flat.at(&pos_fail),
+        At::End(
+            "^F",
+            &Val::outcome(Head::Fail, vec![Val::Text("web".into())])
+        )
+    );
+
+    // Explore reaches `^no-targets`, `^@ok(OKS)`, `^F`, and `^@fail(WHY)` finitely!
+    let found = flat.explore();
+    assert!(found.ends.contains_key("^no-targets"), "{found:?}");
+    assert!(found.ends.contains_key("^@ok(OKS)"), "{found:?}");
+    assert!(found.ends.contains_key("^F"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(WHY)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+    assert!(!found.cut_short, "{found:?}");
+
+    // DOT graph includes the dashed cluster for `for T in {{TARGETS}}`.
+    let dot = flat.graph();
+    assert!(dot.contains("for T in {{TARGETS}}: deploy-one"), "{dot}");
+
+    // `shell_check` recurses into `Does::ForEach` bodies to catch `Work::Data`.
+    let shell_err = flat.shell_check();
+    assert!(
+        shell_err.iter().any(|m| m.contains("deploy-one/work")),
+        "{shell_err:?}"
+    );
+
+    // 2. Direct composition with `std: all`, `any`, `fail-fast`, `race`,
+    //    `retry`, `fallback`, `with-cleanup`, plus empty-list behavior.
+    let std_src = r#"
+use std: all, any, fail-fast, race, retry, fallback, with-cleanup
+
+check(ITEM) -> @ok(Text) | @fail(Text)
+  work: {"item": "{{ITEM}}"}
+    @ok                         -> ^@ok(ITEM)
+    *                           -> ^@fail(ITEM)
+
+backup -> @ok(Text) | @fail(Text)
+  run: {"backup": true}
+    @ok                         -> ^@ok(fallback)
+    *                           -> ^@fail(backup)
+
+clean = {"clean": true}
+
+run-ff(TARGETS: [Text]) -> @ok([@ok(Text)]) | @fail(Text)
+  run: fail-fast(check(T) for T in TARGETS)
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail(WHO)                  -> ^@fail(WHO)
+
+run-race(MIRRORS: [Text]) -> @ok(Text) | @fail([@fail(Text)])
+  run: race(check(M) for M in MIRRORS)
+    @ok(WIN)                    -> ^@ok(WIN)
+    @fail(ALL)                  -> ^@fail(ALL)
+
+run-combo(TARGETS: [Text]) -> @ok([@ok(Text)]) | @ok(Text) | @fail(Text)
+  run: with-cleanup(
+      fallback(
+        retry(fail-fast(check(T) for T in TARGETS), RETRIES = 1),
+        backup
+      ),
+      clean
+    )
+    @ok(OKS: [@ok(Text)])       -> ^@ok(OKS)
+    @ok(FB: Text)               -> ^@ok(FB)
+    @fail(WHO)                  -> ^@fail(WHO)
+
+run-all(TARGETS: [Text]) = all(check(T) for T in TARGETS)
+run-any(TARGETS: [Text]) = any(check(T) for T in TARGETS)
+"#;
+    let std_prog = Program::of(machine::parse(std_src).unwrap(), &BTreeMap::new()).unwrap();
+    let diags = std_prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
+
+    // 2a. `fail-fast` exits early when element 1 fails while element 0 is still pending!
+    let ff = std_prog
+        .flatten(
+            Some("run-ff"),
+            &BTreeMap::from([(
+                "TARGETS".into(),
+                Val::List(vec![Val::Text("a".into()), Val::Text("b".into())]),
+            )]),
+        )
+        .unwrap();
+    let start = ff.start().unwrap();
+    let At::Pending(tasks) = ff.at(&start) else {
+        panic!("pending");
+    };
+    assert_eq!(tasks.len(), 2);
+    let pos = ff
+        .next(
+            &start,
+            "run/fail-fast/run/1/check/work",
+            &Val::outcome(Head::Fail, Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        ff.at(&pos),
+        At::End(
+            "^@fail(WHO)",
+            &Val::outcome(Head::Fail, vec![Val::Text("b".into())])
+        )
+    );
+    // `fail-fast` on empty list ends immediately with `@ok([])`.
+    let ff_empty = std_prog
+        .flatten(
+            Some("run-ff"),
+            &BTreeMap::from([("TARGETS".into(), Val::List(Vec::new()))]),
+        )
+        .unwrap();
+    let pos = ff_empty.start().unwrap();
+    assert_eq!(
+        ff_empty.at(&pos),
+        At::End(
+            "^@ok(OKS)",
+            &Val::outcome(Head::Ok, vec![Val::List(Vec::new())])
+        )
+    );
+    // `explore()` works even when `TARGETS` is NOT passed (missing entry arg).
+    let ff_missing = std_prog.flatten(Some("run-ff"), &BTreeMap::new()).unwrap();
+    assert!(matches!(
+        ff_missing.check_runnable(),
+        Err(Stopped::Missing { ref value, .. }) if value == "TARGETS"
+    ));
+    let found = ff_missing.explore();
+    assert!(found.ends.contains_key("^@ok(OKS)"), "{found:?}");
+    assert!(found.ends.contains_key("^@fail(WHO)"), "{found:?}");
+    assert!(found.unreached.is_empty(), "{found:?}");
+    assert!(found.untaken.is_empty(), "{found:?}");
+    assert!(found.refused.is_empty(), "{found:?}");
+
+    // 2b. `race` exits early on first `@ok`, and returns `@fail([])` on empty list.
+    let rc = std_prog
+        .flatten(
+            Some("run-race"),
+            &BTreeMap::from([(
+                "MIRRORS".into(),
+                Val::List(vec![Val::Text("m1".into()), Val::Text("m2".into())]),
+            )]),
+        )
+        .unwrap();
+    let start = rc.start().unwrap();
+    let pos = rc
+        .next(&start, "run/race/run/1/check/work", &Val::ok())
+        .unwrap();
+    assert_eq!(
+        rc.at(&pos),
+        At::End(
+            "^@ok(WIN)",
+            &Val::outcome(Head::Ok, vec![Val::Text("m2".into())])
+        )
+    );
+    let rc_empty = std_prog
+        .flatten(
+            Some("run-race"),
+            &BTreeMap::from([("MIRRORS".into(), Val::List(Vec::new()))]),
+        )
+        .unwrap();
+    let pos = rc_empty.start().unwrap();
+    assert_eq!(
+        rc_empty.at(&pos),
+        At::End(
+            "^@fail(ALL)",
+            &Val::outcome(Head::Fail, vec![Val::List(Vec::new())])
+        )
+    );
+
+    // 2c. `with-cleanup(fallback(retry(fail-fast(...))))` checks and explores cleanly.
+    let combo = std_prog
+        .flatten(
+            Some("run-combo"),
+            &BTreeMap::from([("TARGETS".into(), Val::List(vec![Val::Text("x".into())]))]),
+        )
+        .unwrap();
+    assert!(combo.check().is_empty());
+    let combo_found = combo.explore();
+    assert!(combo_found.refused.is_empty(), "{combo_found:?}");
+
+    // 3. Jagged nested 2D fan-out (`for S in E.services` inside `for E in ENVS`),
+    //    sequence inside `for`, one-step wrapper, DAG `< dep`, and contextual `for`/`in`.
+    let nested_src = r#"
+use std: all
+
+type Env = (name: Text, services: [Text])
+
+deploy(ENV, SVC) -> @ok(Text) | @fail(Text)
+  work: {"env": "{{ENV}}", "svc": "{{SVC}}"}
+    @ok                         -> ^@ok("{{ENV}}:{{SVC}}")
+    *                           -> ^@fail("{{ENV}}:{{SVC}}")
+
+grid(ENVS: [Env]) -> @ok([@ok([@ok(Text)])]) | @fail(Text)
+  run: all(all(deploy(E.name, S) for S in E.services) for E in ENVS)
+    @ok(RES)                    -> ^@ok(RES)
+    @fail(WHY)                  -> ^@fail(WHY)
+"#;
+    let env_val = |name: &str, svcs: &[&str]| Val::Record {
+        ty: "Env".into(),
+        fields: BTreeMap::from([
+            ("name".into(), Val::Text(name.into())),
+            (
+                "services".into(),
+                Val::List(svcs.iter().map(|s| Val::Text((*s).into())).collect()),
+            ),
+        ]),
+    };
+    let grid = loaded(
+        nested_src,
+        "grid",
+        &[(
+            "ENVS",
+            Val::List(vec![
+                env_val("staging", &["api", "web"]),
+                env_val("prod", &[]),
+            ]),
+        )],
+    );
+    assert!(grid.check().is_empty());
+    let start = grid.start().unwrap();
+    // `prod` had `services: []`, so it already ended `@ok([])`; only `staging`'s 2 tasks are pending!
+    let At::Pending(tasks) = grid.at(&start) else {
+        panic!("expected pending 2D tasks");
+    };
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"env": "staging", "svc": "api"}))
+    );
+    assert_eq!(
+        tasks[1].doing,
+        Doing::Data(serde_json::json!({"env": "staging", "svc": "web"}))
+    );
+    let p1 = grid.next(&start, &tasks[0].state, &Val::ok()).unwrap();
+    let p2 = grid.next(&p1, &tasks[1].state, &Val::ok()).unwrap();
+    assert_eq!(
+        grid.at(&p2),
+        At::End(
+            "^@ok(RES)",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::List(vec![
+                    Val::outcome(
+                        Head::Ok,
+                        vec![Val::List(vec![
+                            Val::outcome(Head::Ok, vec![Val::Text("staging:api".into())]),
+                            Val::outcome(Head::Ok, vec![Val::Text("staging:web".into())]),
+                        ])]
+                    ),
+                    Val::outcome(Head::Ok, vec![Val::List(Vec::new())]),
+                ])]
+            )
+        )
+    );
+
+    // 4. Sequence inside `for`, DAG `< dep`, one-step wrapper, and mid-fan-out wait JSON round-trip.
+    let composed_src = r#"
+use std: all
+
+fetch(T) -> @ok | @fail(Text)
+  run: {"fetch": "{{T}}"}
+    @ok                         -> ^@ok
+    *                           -> ^@fail(T)
+
+ask(T) -> @ok(Text) | @fail(Text)
+  wait: ? "Approve {{T}}?"
+    @ok(ANS)                    -> ^@ok(ANS)
+    *                           -> ^@fail(T)
+
+build -> @ok | @fail(Text)
+  run: {"build": true}
+    @ok                         -> ^@ok
+    *                           -> ^@fail(build)
+
+notify -> @ok | @fail(Text)
+  run: {"notify": true}
+    @ok                         -> ^@ok
+    *                           -> ^@fail(notify)
+
+fan(TARGETS: [Text]) = (fetch(T), ask(T)) for T in TARGETS
+
+pipeline(TARGETS: [Text]) -> @ok | @fail(Text)
+  run: all(build & rollout: all(fan(TARGETS)) < build & notify < rollout)
+    @ok                         -> ^@ok
+    @fail(WHY)                  -> ^@fail(WHY)
+"#;
+    let pipe = loaded(
+        composed_src,
+        "pipeline",
+        &[(
+            "TARGETS",
+            Val::List(vec![Val::Text("eu".into()), Val::Text("us".into())]),
+        )],
+    );
+    assert!(pipe.check().is_empty());
+    // JSON round-trip of `Flat` containing `Does::ForEach`.
+    let flat_json = serde_json::to_string(&pipe).unwrap();
+    let pipe_roundtrip: Flat = serde_json::from_str(&flat_json).unwrap();
+    assert_eq!(pipe, pipe_roundtrip);
+
+    let p0 = pipe.start().unwrap();
+    let At::Pending(t0) = pipe.at(&p0) else {
+        panic!("pending");
+    };
+    assert_eq!(t0.len(), 1);
+    assert_eq!(t0[0].doing, Doing::Data(serde_json::json!({"build": true})));
+    // Finish `build` -> `rollout` fans out `fetch(eu)` & `fetch(us)`.
+    let p1 = pipe.next(&p0, &t0[0].state, &Val::ok()).unwrap();
+    let At::Pending(t1) = pipe.at(&p1) else {
+        panic!("pending");
+    };
+    assert_eq!(t1.len(), 2);
+    // Finish both `fetch`es -> both move to `ask` waits.
+    let p2 = pipe.next(&p1, &t1[0].state, &Val::ok()).unwrap();
+    let p3 = pipe.next(&p2, &t1[1].state, &Val::ok()).unwrap();
+    let At::Pending(t3) = pipe.at(&p3) else {
+        panic!("pending");
+    };
+    assert_eq!(t3.len(), 2);
+    assert!(matches!(t3[0].doing, Doing::Wait { .. }));
+    assert!(matches!(t3[1].doing, Doing::Wait { .. }));
+    // Answer branch 0, serialize `Position` to JSON and deserialize back (save/resume).
+    let p4 = pipe
+        .next(
+            &p3,
+            &t3[0].state,
+            &Val::outcome(Head::Ok, vec![Val::Text("yes".into())]),
+        )
+        .unwrap();
+    let pos_json = serde_json::to_string(&p4).unwrap();
+    let p4_restored: machine::Position = serde_json::from_str(&pos_json).unwrap();
+    assert_eq!(p4, p4_restored);
+    let At::Pending(t4) = pipe_roundtrip.at(&p4_restored) else {
+        panic!("pending");
+    };
+    assert_eq!(t4.len(), 1);
+    assert_eq!(t4[0].state, t3[1].state);
+    // Answer branch 1 -> `notify` starts -> ends `@ok`.
+    let p5 = pipe_roundtrip
+        .next(
+            &p4_restored,
+            &t4[0].state,
+            &Val::outcome(Head::Ok, vec![Val::Text("yes".into())]),
+        )
+        .unwrap();
+    let At::Pending(t5) = pipe_roundtrip.at(&p5) else {
+        panic!("pending");
+    };
+    assert_eq!(t5.len(), 1);
+    assert_eq!(
+        t5[0].doing,
+        Doing::Data(serde_json::json!({"notify": true}))
+    );
+    let p6 = pipe_roundtrip.next(&p5, &t5[0].state, &Val::ok()).unwrap();
+    assert_eq!(pipe_roundtrip.at(&p6), At::End("^@ok", &Val::ok()));
+
+    // 5. Contextual `for` and `in` remain valid as machine, state, and field names.
+    let contextual_src = r#"
+type Bag = (in: [Text])
+
+for(ITEM) -> @ok | @fail
+  in: {"item": "{{ITEM}}"}
+    @ok                         -> ^@ok
+    *                           -> ^@fail
+
+top(BAG: Bag) -> @ok | @fail
+  for: for(T) for T in BAG.in
+    [..., @fail, ...]           -> ^@fail
+    [...]                       -> ^@ok
+"#;
+    let ctx = loaded(
+        contextual_src,
+        "top",
+        &[(
+            "BAG",
+            Val::Record {
+                ty: "Bag".into(),
+                fields: BTreeMap::from([("in".into(), Val::List(vec![Val::Text("x".into())]))]),
+            },
+        )],
+    );
+    assert!(ctx.check().is_empty());
+
+    // 6. Positional 3-element arm and always-fail + `[]` exhaustiveness.
+    let positional_src = r#"
+work(T) -> @ok | @fail
+  run: {"t": "{{T}}"}
+    @ok                         -> ^@ok
+    *                           -> ^@fail
+
+always-fail(T) -> @fail(bad)
+  run: {"t": "{{T}}"}
+    *                           -> ^@fail(bad)
+
+top(TARGETS: [Text]) -> @ok | @fail
+  run: work(T) for T in TARGETS
+    []                          -> ^@ok
+    [@ok, @ok, @ok]             -> ^@ok
+    [..., @fail, ...]           -> ^@fail
+    [...]                       -> ^@ok
+
+only-fail(TARGETS: [Text]) -> @ok | @fail
+  run: always-fail(T) for T in TARGETS
+    [..., @fail, ...]           -> ^@fail
+    []                          -> ^@ok
+"#;
+    let pos_prog = Program::of(machine::parse(positional_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(pos_prog.check_all(&BTreeMap::new()).is_empty());
+    let pos_flat = pos_prog.flatten(Some("top"), &BTreeMap::new()).unwrap();
+    let pos_found = pos_flat.explore();
+    assert!(pos_found.untaken.is_empty(), "{pos_found:?}");
+    assert!(pos_found.unreached.is_empty(), "{pos_found:?}");
+
+    // 7. Refusals (verified in BOTH modular `Program::check` and `Program::flatten`).
+    let refuse_both = |src: &str, needle: &str| {
+        let module = machine::parse(src).unwrap();
+        let program = Program::of(module, &BTreeMap::new()).unwrap();
+        let mod_diags = program.check(Some("top"), &BTreeMap::new());
+        assert!(
+            mod_diags.iter().any(|d| d.message.contains(needle)),
+            "modular check expected `{needle}` in {mod_diags:?}"
+        );
+        let flat_err = program.flatten(Some("top"), &BTreeMap::new()).unwrap_err();
+        assert!(
+            flat_err.0.iter().any(|d| d.message.contains(needle)),
+            "flatten expected `{needle}` in {flat_err}"
+        );
+    };
+
+    // Non-list after `in`.
+    refuse_both(
+        r#"
+work(T) = $ echo "$T"
+top(ONE: Text) -> @ok
+  run: work(T) for T in ONE
+    [...]                       -> ^@ok
+"#,
+        "`for` needs a list",
+    );
+    // Shadowed loop variable.
+    refuse_both(
+        r#"
+work(T) = $ echo "$T"
+top(T: Text, XS: [Text]) -> @ok
+  run: work(T) for T in XS
+    [...]                       -> ^@ok
+"#,
+        "already a value",
+    );
+    // System-named loop variable.
+    refuse_both(
+        r#"
+work(T) = $ echo "$T"
+top(XS: [Text]) -> @ok
+  run: work(PATH) for PATH in XS
+    [...]                       -> ^@ok
+"#,
+        "name the system uses",
+    );
+    // Unused loop variable.
+    refuse_both(
+        r#"
+work = $ true
+top(XS: [Text]) -> @ok
+  run: work for T in XS
+    [...]                       -> ^@ok
+"#,
+        "is never used",
+    );
+    // `for` directly inside a sequence.
+    refuse_both(
+        r#"
+a = $ true
+work(T) = $ echo "$T"
+top(XS: [Text]) -> @ok | @fail(...)
+  run: a, work(T) for T in XS
+    *                           -> ^@ok
+"#,
+        "a `for` list is not a success",
+    );
+    // Recursive call inside `for`.
+    refuse_both(
+        r#"
+top(XS: [Text]) = top(XS) for X in XS
+"#,
+        "top runs itself",
+    );
+    // Missing `[]` arm after `[..., @fail, ...]` on always-fail body.
+    refuse_both(
+        r#"
+always-fail(T) -> @fail(bad)
+  run: {"t": "{{T}}"}
+    *                           -> ^@fail(bad)
+
+top(XS: [Text]) -> @fail
+  run: always-fail(T) for T in XS
+    [..., @fail, ...]           -> ^@fail
+"#,
+        "can end with [], which no arm takes",
+    );
+    // Body outcome does not fit `all`.
+    refuse_both(
+        r#"
+use std: all
+odd(T) -> handed-over
+  run: {"t": "{{T}}"}
+    *                           -> ^handed-over
+top(XS: [Text]) -> @ok | @fail(...)
+  run: all(odd(T) for T in XS)
+    *                           -> ^@ok
+"#,
+        "handed-over",
+    );
+
+    // 8. Parse refusals for malformed `for`.
+    assert!(
+        machine::parse("top(XS: [Text]) = work(t) for t in XS\n")
+            .unwrap_err()
+            .message
+            .contains("capitals")
+    );
+    assert!(
+        machine::parse("top(XS: [Text]) = work(T) for T XS\n")
+            .unwrap_err()
+            .message
+            .contains("expected `in`")
+    );
+}

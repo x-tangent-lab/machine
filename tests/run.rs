@@ -1106,4 +1106,125 @@ ask -> @ok | @fail
             "{out:?}"
         );
     }
+
+    /// Dynamic `for X in XS` fan-out runs concurrently with `concurrency`
+    /// throttling, cancels remaining dynamic process groups on `fail-fast`,
+    /// retries cleanly with distinct visit keys, and saves/resumes waits.
+    #[test]
+    fn cli_dynamic_fan_out_concurrency_early_exit_retry_and_resume() {
+        let dir = scratch("cli-for-each");
+
+        // 1. Real shell concurrency throttling + early-exit cancellation + retry.
+        let flaky_file = dir.join("flaky.count");
+        let slow_file = dir.join("slow.count");
+        let fan_file = dir.join("fan.machine");
+        fs::write(
+            &fan_file,
+            format!(
+                r#"use std: fail-fast, retry
+
+work(ITEM) -> @ok(Text) | @fail(Text)
+  run: $ \
+    if [ "$ITEM" = "flaky" ]; then \
+      count=$(cat "{flaky}" 2>/dev/null || echo 0); \
+      next=$((count + 1)); \
+      echo "$next" > "{flaky}"; \
+      if [ "$next" -eq 1 ]; then sleep 0.1; exit 1; fi; \
+      echo "ok:$ITEM"; \
+    elif [ "$ITEM" = "slow" ]; then \
+      count=$(cat "{slow}" 2>/dev/null || echo 0); \
+      next=$((count + 1)); \
+      echo "$next" > "{slow}"; \
+      if [ "$next" -eq 1 ]; then sleep 30; fi; \
+      echo "ok:$ITEM"; \
+    else \
+      echo "ok:$ITEM"; \
+    fi
+    @ok(OUT, *)                 -> ^@ok(OUT)
+    @fail                       -> ^@fail(ITEM)
+
+top(TARGETS: [Text]) -> @ok([@ok(Text)]) | @fail(Text)
+  run: retry(fail-fast(work(T) for T in TARGETS), RETRIES = 1)
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail(WHO)                  -> ^@fail(WHO)
+"#,
+                flaky = flaky_file.display(),
+                slow = slow_file.display(),
+            ),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let entry = format!("entry={}", fan_file.display());
+        let out = machine_bin(
+            &[
+                "run",
+                &entry,
+                "start=top",
+                "arg.TARGETS=[\"flaky\",\"slow\",\"fast\"]",
+                "concurrency=2",
+                "show=false",
+            ],
+            None,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "fail-fast retry over dynamic fan-out should cancel slow sibling quickly: {elapsed:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(
+                r#"{"ended":"@ok([@ok(\"ok:flaky\"), @ok(\"ok:slow\"), @ok(\"ok:fast\")])"}"#
+            ),
+            "{stdout}"
+        );
+
+        // 2. Save & resume mid-fan-out waits discovered dynamically at runtime.
+        let wait_file = dir.join("wait_fan.machine");
+        fs::write(
+            &wait_file,
+            r#"use std: all
+
+discover -> @ok([Text]) | @fail
+  list: $ printf '["eu","us"]\n'
+    @ok(TARGETS: [Text], *)     -> ^@ok(TARGETS)
+    *                           -> ^@fail
+
+approve(REGION) -> @ok(Text) | @fail
+  ask: ? "Deploy {{REGION}}?"
+    @ok(ANS)                    -> ^@ok(ANS)
+    *                           -> ^@fail
+
+top -> @ok([@ok(Text)]) | @fail
+  find: discover
+    @ok(TARGETS)                -> fan(TARGETS)
+    @fail                       -> ^@fail
+  fan(TARGETS: [Text]): all(approve(R) for R in TARGETS)
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail                       -> ^@fail
+"#,
+        )
+        .unwrap();
+        let save = dir.join("fan-wait.json");
+        let entry = format!("entry={}", wait_file.display());
+        let save_arg = format!("save={}", save.display());
+        // Answer only the first dynamic wait (`fan/all/run/0/approve/ask`), leaving branch 1 paused.
+        let paused = machine_bin(
+            &["run", &entry, "start=top", &save_arg, "show=false"],
+            Some("fan/all/run/0/approve/ask yes-eu\n"),
+        );
+        assert_eq!(paused.status.code(), Some(75), "{paused:?}");
+        // Resume and answer the second dynamic wait (`fan/all/run/1/approve/ask`).
+        let resumed = machine_bin(
+            &["resume", save.to_str().unwrap()],
+            Some("fan/all/run/1/approve/ask yes-us\n"),
+        );
+        assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+        let stdout = String::from_utf8_lossy(&resumed.stdout);
+        assert!(
+            stdout.contains(r#"{"ended":"@ok([@ok(yes-eu), @ok(yes-us)])"}"#),
+            "{stdout}"
+        );
+    }
 }

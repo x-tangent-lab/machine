@@ -311,6 +311,7 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 | A wait | `? "Release {{VERSION}}?" 1h` | `@ok(Text)`, the answer; `@fail`, with no value; or `@timeout` |
 | A call | `head(PR.url)` | what the header of the machine lists, after the new names of the call |
 | Machines side by side | `rust-checks & doc-checks` | the list of their outcomes, in the order written |
+| Dynamic fan-out | `deploy(T) for T in TARGETS` | `[Out]`: the list of outcomes of running the body once per element of the runtime list side by side (`[]` when empty) |
 | Machines one after the other | `empty, todo` | the outcome of the last one that ran |
 | `()` | `()` | `@ok` |
 
@@ -328,7 +329,8 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 - When a pattern `[..., P, ...]` searches a DAG outcome list left-to-right (as `std: all` does with `[..., @fail as F, ...]`), `@blocked` is never reachable as the first match when every predecessor's non-`@ok` outcomes are already covered by `P`; positional patterns also prune DAG-inconsistent combinations (`[@ok, @blocked]`, `[@fail, @ok]`).
 - Machines separated by commas run one after the other, while each ends with `@ok`. The step ends with the outcome of the last one that ran: the first that is not a success, or that of the last machine.
 - `&` and `,` are not mixed without parentheses. A list inside a list of the same kind is taken into it: `all-checks = all(rust-checks & doc-checks)` gives `all` one list.
-- In a sequence, a list of machines side by side is refused, since a list is not a success: `all` or `any` of the standard library joins it first.
+- In a sequence, a list of machines side by side or a `for` fan-out is refused, since a list is not a success: `all`, `any`, `fail-fast` or `race` of the standard library joins it first.
+- `term for ITEM in LIST` runs `term` side by side once for each element of `LIST` evaluated at runtime (`[T]` or a list of outcomes), binding each element to `ITEM` (which cannot shadow an outer value, take a system name, or go unused). It ends with `[Out]` in element order, or `[]` when `LIST` is empty. `for` and `in` are parsed contextually and are not reserved keywords. It composes directly with `all`, `any`, `fail-fast`, `race`, `!` early-exit arms, waits, `save`/`resume`, nested `for`, and `&` / `<` DAGs.
 - `()` does nothing and ends with `@ok`.
 
 A machine whose step is data, from `tests/factory`. What data ends with is known only during the run, so each value is read with its type, and `*` takes the rest:
@@ -617,7 +619,7 @@ step     = "$" LINE
          | expr
 expr     = branch { "&" branch } | branch { "," branch }
 given    = branch { "&" branch }
-branch   = term [ "<" ( name | "(" name { "," name } ")" ) ]
+branch   = term { "for" VALUE "in" term } [ "<" ( name | "(" name { "," name } ")" ) ]
 term     = "(" ")" | "(" expr ")"
          | name ":" STRING
          | name ":" term
@@ -662,9 +664,10 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - Unnamed siblings that would share a name in a sequence or a parallel list are disambiguated in source order with `-1`, `-2`, … (skipping any name already taken by another sibling); anonymous sequences or `()` in a parallel list take `1`, `2`, …. Non-colliding sibling names are unchanged.
 - An end of the machine that starts is named `^` and what its arm writes after it: `^@ok`, `^@fail(given-up)`, `^F`.
 - Each machine that runs side by side is a flat machine of its own, held by the state that runs them. Its end is named after it, with `/^`.
+- A dynamic `for` state holds one body flat machine (`for-each`), its runtime list expression, and the slot key (`@for:<ITEM>`) bound per element. At runtime, tasks of element `i` (`0..N`) are named `<state>/<i>/<body-state>`.
 - Duplicate explicit labels in one sequence or parallel list, or two states that would still come to one name, are refused.
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
-- A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
+- A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; a dynamic `for` fan-out; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
 - With what it does, a state holds the new names of its outcomes, its arms as they are written (marking early-exit arms with `early`), its cap, its optional work time `limit`, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
 - A flat machine is data: it is written and read as versioned JSON (`schema_version = 1`), specified in `IR.md`.
 
@@ -821,6 +824,9 @@ Lists:
 | What is said | When |
 | --- | --- |
 | "in a sequence, a list side by side is not a success: join it with all or any" | machines side by side stand in a sequence |
+| "in a sequence, a `for` list is not a success: join it with all or any" | a `for` fan-out stands directly in a sequence |
+| "ONE is text, and `for` needs a list" | the expression after `in` is not a list |
+| "T in `for T in XS` is never used" | a `for` loop variable is never referenced in its body |
 | "a list side by side stands where one machine is expected: join it with all or any" | machines side by side stand where one machine is expected |
 | "a label cannot be placed on another label" | a label wraps another label directly |
 | "a label cannot be placed on a list side by side: label each machine or join them with all or any" | a label wraps a `&` list directly |
@@ -913,7 +919,7 @@ Where arms lead:
 - An outcome that no arm takes is refused, and so is the outcome of a state that the run is not in: "the run cannot take the outcome `…` of the state `…`".
 - Entering a state counts. When its cap is used up, the state does not run: its arms take `@exhausted`, and its new names are not tried.
 - Entering a call forgets the counts of every state under it.
-- A state that runs machines side by side starts each ready branch, with the values in sight. As branches finish (or on entry when an immediate branch finishes), any `!` early-exit arms are checked against the partial list of finished outcomes; if one matches, the parallel state transitions immediately without waiting for remaining branches. Otherwise, once all branches have ended or been blocked, it ends with the list of their outcomes, in the order written.
+- A state that runs machines side by side starts each ready branch, with the values in sight. A dynamic `for` state evaluates its list expression; if empty it immediately feeds `[]` to its arms, otherwise it spawns one active instance of its body flat machine per element with `slot` bound to that element (naming tasks `<state>/<i>/<body-state>`). As branches finish (or on entry when an immediate branch finishes), any `!` early-exit arms are checked against the partial list of finished outcomes; if one matches, the state transitions immediately without waiting for remaining branches. Otherwise, once all branches have ended or been blocked, it ends with the list of their outcomes, in their order.
 
 ### A whole run
 
@@ -981,7 +987,7 @@ Where arms lead:
 - It tells, for each end of the machine, how many paths lead to it, the shortest and the longest.
 - A path is its moves. A move is a state and the arm that its outcome took, as it is written: `look:@ok(LINES, *)`. The end is last.
 - States that work, wait or run machines side by side make moves. A state that only starts what it calls makes none.
-- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: first structural combinations (all-first, single-branch deviations, and all-same-head tuples), then arm-guided witness synthesis for any arm still uncovered, plus single-branch partial completions for `!` early-exit arms so every branch that can trigger an early exit is explored. One list is kept per arm (and per distinct forwarded outcome when an arm passes a bound outcome through whole, up to the cap).
+- A state that runs machines side by side is one move. Each of its machines is explored on its own, and the state is tried with lists of the outcomes they can end with: first structural combinations (all-first, single-branch deviations, and all-same-head tuples), then arm-guided witness synthesis for any arm still uncovered, plus single-branch partial completions for `!` early-exit arms so every branch that can trigger an early exit is explored. One list is kept per arm (and per distinct forwarded outcome when an arm passes a bound outcome through whole, up to the cap). A dynamic `for` state explores its body once and synthesizes finite representative joins over lengths `0` (`[]`), `1`, `2` (uniform and mixed pairs), any larger positional arity required by an arm, and partial tuples for `!` early-exit arms.
 - It tells the states and the ends that no path reaches, those of machines side by side included.
 - It tells the arms that no path takes, each as its state and how the arm is written. An arm that takes `@exhausted` only is never told: entering takes it, and no outcome does.
 - It tells the outcomes that no run can take, each as its state and the outcome.
@@ -997,7 +1003,7 @@ Where arms lead:
 - An end is a double circle.
 - A state that starts what it calls is a circle, with a bold arrow to what it starts.
 - The states that a call copied in are in a rounded box of their own, labelled with the state that calls, the machine, and its item between parentheses: `verify: todo`.
-- A state that runs machines side by side is a bold box. It stands in a box that holds one dashed box for each of its machines, labelled with the machine and its item: `check (build)`.
+- A state that runs machines side by side is a bold box. It stands in a box that holds one dashed box for each of its machines, labelled with the machine and its item: `check (build)`. A dynamic `for` state likewise stands in a box holding one dashed box for its body, labelled `for <ITEM> in <LIST>: <machine>`.
 - A state that is open is a dashed box that says `open`.
 - An arm is an arrow, labelled with its pattern as written. The arrows of `*` and of patterns that start with `@exhausted` or `@timeout` are dashed.
 - The tooltip of a state holds its full name, then its work as written, with its values by their names, or what its wait is about.
@@ -1341,7 +1347,6 @@ The owner left no comment on these on 28 November 2026, so they stand unless the
 
 ## Not built
 
-- One machine run for each element of a list that a run finds, as one state. The owner answered that it is not for now (28 November 2026).
 - Roots on the command line as one text, separated by `:`, as `MACHINE_PATH` has them. It was in the draft of the language of 28 November 2026, and the owner chose that roots can be given on the command line (28 November 2026). An operation gives `library` as a list.
 - Log files numbered by the entries of their state in its call. It was in the draft of the language of 28 November 2026, and the owner said "ok" to the form of the logs that the draft gave. The number is the first that is free in the folder of the state.
 - A word or a number that takes the type that its place expects, so that `108` given to a `Text` parameter is text. It was in the draft of the language of 28 November 2026. The owner did not comment on it.

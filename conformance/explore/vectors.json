@@ -143,5 +143,56 @@
       "refused": [],
       "cut_short": false
     }
+  },
+  {
+    "name": "for-each-fail-fast-and-empty-list",
+    "source": "use std: fail-fast\n\ndiscover -> @ok([Text]) | @fail(Text)\n  list: {\"op\": \"discover\"}\n    @ok(TARGETS: [Text])        -> ^@ok(TARGETS)\n    *                           -> ^@fail(discover)\n\nwork(ITEM) -> @ok(Text) | @fail(Text)\n  run: {\"item\": \"{{ITEM}}\"}\n    @ok                         -> ^@ok(ITEM)\n    *                           -> ^@fail(ITEM)\n\ntop -> @ok([@ok(Text)]) | @fail(Text)\n  find: discover\n    @ok(TARGETS)                -> fan(TARGETS)\n    @fail(WHY)                  -> ^@fail(WHY)\n  fan(TARGETS: [Text]): fail-fast(work(T) for T in TARGETS)\n    @ok(OKS)                    -> ^@ok(OKS)\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+    "start": "top",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@fail(WHO)": {
+          "paths": 1,
+          "shortest": [
+            "find/discover/list:@ok(TARGETS: [Text])",
+            "fan/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(WHO)"
+          ],
+          "longest": [
+            "find/discover/list:@ok(TARGETS: [Text])",
+            "fan/fail-fast/run:![..., @fail as F, ...]",
+            "^@fail(WHO)"
+          ]
+        },
+        "^@fail(WHY)": {
+          "paths": 3,
+          "shortest": [
+            "find/discover/list:*",
+            "^@fail(WHY)"
+          ],
+          "longest": [
+            "find/discover/list:*",
+            "^@fail(WHY)"
+          ]
+        },
+        "^@ok(OKS)": {
+          "paths": 1,
+          "shortest": [
+            "find/discover/list:@ok(TARGETS: [Text])",
+            "fan/fail-fast/run:[...] as OKS",
+            "^@ok(OKS)"
+          ],
+          "longest": [
+            "find/discover/list:@ok(TARGETS: [Text])",
+            "fan/fail-fast/run:[...] as OKS",
+            "^@ok(OKS)"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
   }
 ]

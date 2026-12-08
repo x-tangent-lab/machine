@@ -125,5 +125,25 @@
     "start": "bad",
     "ok": false,
     "contains": "does not list"
+  },
+  {
+    "name": "valid-dynamic-fan-out-for-in",
+    "source": "use std: fail-fast\n\ntype Target = (name: Text, region: Text)\n\ndeploy-one(T: Target) -> @ok(Text) | @fail(Text)\n  work: {\"name\": \"{{T.name}}\", \"region\": \"{{T.region}}\"}\n    @ok                         -> ^@ok(T.name)\n    *                           -> ^@fail(T.name)\n\ntop(TARGETS: [Target]) -> @ok([@ok(Text)]) | @fail(Text)\n  run: fail-fast(deploy-one(T) for T in TARGETS)\n    @ok(OKS)                    -> ^@ok(OKS)\n    @fail(WHO)                  -> ^@fail(WHO)\n",
+    "start": "top",
+    "ok": true
+  },
+  {
+    "name": "refuses-for-in-non-list",
+    "source": "work(T) = $ echo \"$T\"\n\ntop(ONE: Text) -> @ok\n  run: work(T) for T in ONE\n    [...]                       -> ^@ok\n",
+    "start": "top",
+    "ok": false,
+    "contains": "`for` needs a list"
+  },
+  {
+    "name": "refuses-for-in-unused-item",
+    "source": "work = $ true\n\ntop(XS: [Text]) -> @ok\n  run: work for T in XS\n    [...]                       -> ^@ok\n",
+    "start": "top",
+    "ok": false,
+    "contains": "is never used"
   }
 ]
