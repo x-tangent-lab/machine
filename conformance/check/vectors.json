@@ -112,5 +112,18 @@
     "start": "top",
     "ok": false,
     "contains": "must name the outcome"
+  },
+  {
+    "name": "valid-polymorphic-std-retry-fallback-cleanup",
+    "source": "use std: fallback, retry, with-cleanup\n\nprimary -> @ok(Text) | @fail(Number)\n  run: {\"step\": \"primary\"}\n    @ok(S: Text)                -> ^@ok(S)\n    *                           -> ^@fail(500)\n\nsecondary -> @ok(Text) | @fail(Text) | manual\n  run: {\"step\": \"secondary\"}\n    @ok(S: Text)                -> ^@ok(S)\n    manual                      -> ^manual\n    *                           -> ^@fail(err)\n\nclean = {\"step\": \"clean\"}\n\ntop -> @ok(Text) | @fail(Text) | manual\n  run: with-cleanup(retry(fallback(primary, secondary), RETRIES = 2), clean)\n    @ok(S)                      -> ^@ok(S)\n    manual                      -> ^manual\n    @fail(E)                    -> ^@fail(E)\n",
+    "start": "top",
+    "ok": true
+  },
+  {
+    "name": "refuses-polymorphic-concrete-return-for-type-var",
+    "source": "bad<Out>(job: Out) -> Out\n  run: job\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "does not list"
   }
 ]

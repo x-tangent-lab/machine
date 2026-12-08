@@ -21,7 +21,7 @@ use crate::syntax::{
     Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
     MachineDefinition, Module, ModulePath, Parameter, Pattern, PatternField, Place, Rename,
     StateDefinition, States, Step, Target, Term, TypeBody, TypeDefinition, TypeExpression,
-    TypeField, Use,
+    TypeField, TypeParameter, Use,
 };
 
 /// What is wrong in a file: the first thing found, and its line.
@@ -293,6 +293,7 @@ pub(crate) enum Token {
     Bar,
     Amp,
     Less,
+    Greater,
     Comma,
     Colon,
     Equals,
@@ -326,6 +327,7 @@ impl fmt::Display for Token {
             Token::Bar => "|".into(),
             Token::Amp => "&".into(),
             Token::Less => "<".into(),
+            Token::Greater => ">".into(),
             Token::Comma => ",".into(),
             Token::Colon => ":".into(),
             Token::Equals => "=".into(),
@@ -471,6 +473,10 @@ pub(crate) fn tokens(line: &Line) -> Result<Vec<Lexed>, Error> {
             '<' => {
                 at += 1;
                 Token::Less
+            }
+            '>' => {
+                at += 1;
+                Token::Greater
             }
             ',' => {
                 at += 1;
@@ -875,6 +881,48 @@ impl Cursor {
 
     // Headers and parameters.
 
+    fn type_parameters(&mut self) -> Read<Vec<TypeParameter>> {
+        let mut parameters = Vec::new();
+        if !self.take(&Token::Less) {
+            return Ok(parameters);
+        }
+        if self.take(&Token::Greater) {
+            return self.wrong("a type parameter is expected inside `<…>`");
+        }
+        loop {
+            let place = self.place();
+            let name = match self.next() {
+                Some(Token::Type(name)) => name,
+                Some(Token::Value(name)) => {
+                    return Err(Error {
+                        line: place.line,
+                        message: format!(
+                            "{name} is a value's name: a type parameter starts with a capital and holds lowercase, as {}",
+                            capitalized(&name)
+                        ),
+                    });
+                }
+                _ => {
+                    self.at -= 1;
+                    return self.wrong(format!(
+                        "a type parameter is expected, and {} stands here",
+                        self.here()
+                    ));
+                }
+            };
+            let bound = if self.take(&Token::Colon) {
+                Some(self.type_expression()?)
+            } else {
+                None
+            };
+            parameters.push(TypeParameter { name, bound, place });
+            if self.take(&Token::Greater) {
+                return Ok(parameters);
+            }
+            self.expect(&Token::Comma, "`,` or `>`")?;
+        }
+    }
+
     fn parameters(&mut self) -> Read<Vec<Parameter>> {
         let mut parameters = Vec::new();
         if !self.take(&Token::Open) {
@@ -897,7 +945,7 @@ impl Cursor {
         match self.next() {
             Some(Token::Value(name)) => {
                 let ty = if self.take(&Token::Colon) {
-                    Some(self.type_term()?)
+                    Some(self.type_expression()?)
                 } else {
                     None
                 };
@@ -1657,6 +1705,7 @@ impl Reading<'_> {
         let mut cursor = Cursor::new(line)?;
         let place = cursor.place();
         let name = cursor.name("the name of a machine")?;
+        let type_parameters = cursor.type_parameters()?;
         let parameters = cursor.parameters()?;
         let ends = if cursor.take(&Token::Arrow) {
             Some(cursor.type_expression()?)
@@ -1678,6 +1727,7 @@ impl Reading<'_> {
             }
             return Ok(MachineDefinition {
                 name,
+                type_parameters,
                 parameters,
                 ends,
                 body: Body::Step(step),
@@ -1741,6 +1791,7 @@ impl Reading<'_> {
         }
         Ok(MachineDefinition {
             name,
+            type_parameters,
             parameters,
             ends,
             body: Body::States(states),

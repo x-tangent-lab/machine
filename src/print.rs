@@ -101,6 +101,20 @@ fn write_typedef(ty: &TypeDefinition, out: &mut String) {
 fn write_machine(machine: &MachineDefinition, depth: usize, out: &mut String) {
     indent(depth, out);
     out.push_str(&machine.name);
+    if !machine.type_parameters.is_empty() {
+        out.push('<');
+        for (index, parameter) in machine.type_parameters.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&parameter.name);
+            if let Some(bound) = &parameter.bound {
+                out.push_str(": ");
+                out.push_str(&written_type(bound));
+            }
+        }
+        out.push('>');
+    }
     if !machine.parameters.is_empty() {
         out.push('(');
         write_parameters(&machine.parameters, out);

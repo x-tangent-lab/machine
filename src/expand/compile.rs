@@ -26,6 +26,7 @@ impl<'p> Expanding<'p> {
         &mut self,
         pattern: &Pattern,
         module: usize,
+        type_params: &BTreeMap<String, Space>,
         names: &mut BTreeSet<String>,
         typed: &mut BTreeMap<String, Ty>,
     ) -> Pat {
@@ -48,7 +49,9 @@ impl<'p> Expanding<'p> {
                 let fields = fields.as_ref().map(|fields| {
                     fields
                         .iter()
-                        .map(|field| self.pattern_field(field, module, names, typed, &mut wrong))
+                        .map(|field| {
+                            self.pattern_field(field, module, type_params, names, typed, &mut wrong)
+                        })
                         .collect()
                 });
                 Pat::Outcome {
@@ -66,7 +69,9 @@ impl<'p> Expanding<'p> {
             Pattern::List { fields, bind: name } => Pat::List {
                 fields: fields
                     .iter()
-                    .map(|field| self.pattern_field(field, module, names, typed, &mut wrong))
+                    .map(|field| {
+                        self.pattern_field(field, module, type_params, names, typed, &mut wrong)
+                    })
                     .collect(),
                 bind: bind(name, names, &mut wrong),
             },
@@ -105,6 +110,7 @@ impl<'p> Expanding<'p> {
         &mut self,
         field: &PatternField,
         module: usize,
+        type_params: &BTreeMap<String, Space>,
         names: &mut BTreeSet<String>,
         typed: &mut BTreeMap<String, Ty>,
         wrong: &mut Vec<String>,
@@ -116,7 +122,7 @@ impl<'p> Expanding<'p> {
                     wrong.push(format!("{name} is taken twice in one pattern"));
                 }
                 let reading = ty.as_ref().map(|ty| {
-                    let ty = self.value_type(ty, module);
+                    let ty = self.value_type(ty, module, type_params);
                     typed.insert(name.clone(), ty.clone());
                     self.reading(&ty)
                 });
@@ -128,7 +134,7 @@ impl<'p> Expanding<'p> {
             PatternField::Any => PatField::Any,
             PatternField::Rest => PatField::Rest,
             PatternField::Pattern(pattern) => {
-                PatField::Pattern(self.pattern(pattern, module, names, typed))
+                PatField::Pattern(self.pattern(pattern, module, type_params, names, typed))
             }
         }
     }
@@ -343,7 +349,7 @@ impl<'p> Expanding<'p> {
                     let (does, work_space, missing_limit) =
                         self.work(written, &run.scope, &machine.name, module, machine.place);
                     if let Some(header) = &machine.ends {
-                        let header = self.space(header, module);
+                        let header = self.space(header, module, &run.scope.declared_type_params);
                         if let Some(outside) = work_space.outside(&header).first() {
                             self.refuse(
                                 module,
@@ -366,8 +372,9 @@ impl<'p> Expanding<'p> {
                     (step, space)
                 }
                 Body::States(_) => {
+                    let concrete_type_params = run.scope.concrete_type_params.clone();
                     let header = match &machine.ends {
-                        Some(header) => self.space(header, module),
+                        Some(header) => self.space(header, module, &run.scope.declared_type_params),
                         None => {
                             self.refuse(
                                 module,
@@ -398,7 +405,7 @@ impl<'p> Expanding<'p> {
                         self.produced
                             .get(&key)
                             .filter(|space| !space.is_empty())
-                            .cloned()
+                            .map(|space| space.substitute(&concrete_type_params))
                             .unwrap_or(header_space)
                     } else {
                         header_space
@@ -440,6 +447,7 @@ impl<'p> Expanding<'p> {
     ) -> (Vec<Rule>, Space) {
         let mut rules = Vec::new();
         let mut left = space.clone();
+        let empty_tp = BTreeMap::new();
         for rename in renames {
             let compiled: Vec<(Pat, BTreeMap<String, Ty>)> = rename
                 .patterns
@@ -447,7 +455,7 @@ impl<'p> Expanding<'p> {
                 .map(|pattern| {
                     let mut names = BTreeSet::new();
                     let mut typed = BTreeMap::new();
-                    let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                    let pat = self.pattern(pattern, module, &empty_tp, &mut names, &mut typed);
                     (pat, typed)
                 })
                 .collect();
@@ -484,6 +492,8 @@ impl<'p> Expanding<'p> {
                     .collect(),
                 machines: BTreeMap::new(),
                 inner: BTreeMap::new(),
+                declared_type_params: BTreeMap::new(),
+                concrete_type_params: BTreeMap::new(),
             };
             let (expr, ty) = self.ending(&rename.to, &scope, place, &matched);
             let patterns: Vec<Pat> = compiled.iter().map(|(pat, _)| pat.clone()).collect();
@@ -908,7 +918,7 @@ impl<'p> Expanding<'p> {
                     );
                 }
                 let ty = match ty {
-                    Some(ty) => self.value_type(ty, module),
+                    Some(ty) => self.value_type(ty, module, &seen.declared_type_params),
                     None => Ty::Text,
                 };
                 let origin = (module, state.name.clone(), parameter.clone());
@@ -1108,7 +1118,13 @@ impl<'p> Expanding<'p> {
                 .map(|pattern| {
                     let mut names = BTreeSet::new();
                     let mut typed = BTreeMap::new();
-                    let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                    let pat = self.pattern(
+                        pattern,
+                        module,
+                        &scope.declared_type_params,
+                        &mut names,
+                        &mut typed,
+                    );
                     (pat, typed)
                 })
                 .collect();
@@ -1539,7 +1555,7 @@ impl<'p> Expanding<'p> {
                 continue;
             };
             let ty = match ty {
-                Some(ty) => self.value_type(ty, module),
+                Some(ty) => self.value_type(ty, module, &scope.declared_type_params),
                 None => Ty::Text,
             };
             let term = given.get(name).copied().or(default.as_ref());

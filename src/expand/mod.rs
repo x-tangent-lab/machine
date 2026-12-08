@@ -82,11 +82,11 @@ impl Program {
                 match &ty.body {
                     TypeBody::Record(fields) => {
                         for field in fields {
-                            let _ = type_check.value_type(&field.ty, self.entry);
+                            let _ = type_check.value_type(&field.ty, self.entry, &BTreeMap::new());
                         }
                     }
                     TypeBody::Outcomes(outcomes) => {
-                        let _ = type_check.space(outcomes, self.entry);
+                        let _ = type_check.space(outcomes, self.entry, &BTreeMap::new());
                     }
                 }
             }
@@ -152,7 +152,8 @@ struct Taken<'p> {
 }
 
 /// What a part sees: the file whose names it uses, its values, its machine
-/// parameters, and the machines written inside the machines around it.
+/// parameters, the machines written inside the machines around it, and any
+/// outcome type parameters in scope.
 #[derive(Clone)]
 struct Scope<'p> {
     module: usize,
@@ -161,6 +162,10 @@ struct Scope<'p> {
     values: BTreeMap<String, Known>,
     machines: BTreeMap<String, Taken<'p>>,
     inner: BTreeMap<String, Inner<'p>>,
+    /// Outcome type parameters in scope as their declared `Shape::Var`s.
+    declared_type_params: BTreeMap<String, Space>,
+    /// Concrete call-site instantiations of outcome type parameters.
+    concrete_type_params: BTreeMap<String, Space>,
 }
 
 /// A machine written inside another, with what the machine around it sees.
@@ -588,12 +593,15 @@ impl<'p> Expanding<'p> {
             )));
             return None;
         };
+        let declared_type_params = self.declared_type_params(entry, machine, None);
         let mut scope = Scope {
             module: entry,
             owner: machine.name.clone(),
             values: BTreeMap::new(),
             machines: BTreeMap::new(),
             inner: BTreeMap::new(),
+            declared_type_params,
+            concrete_type_params: BTreeMap::new(),
         };
         for parameter in &machine.parameters {
             match parameter {
@@ -606,7 +614,7 @@ impl<'p> Expanding<'p> {
                     self.here = *place;
                     self.value_name(entry, *place, name);
                     let ty = match ty {
-                        Some(ty) => self.value_type(ty, entry),
+                        Some(ty) => self.value_type(ty, entry, &scope.declared_type_params),
                         None => Ty::Text,
                     };
                     let origin = (entry, machine.name.clone(), name.clone());
@@ -649,9 +657,11 @@ impl<'p> Expanding<'p> {
                     place,
                 } => {
                     self.here = *place;
-                    let takes: Vec<Ty> =
-                        takes.iter().map(|ty| self.value_type(ty, entry)).collect();
-                    let ends = self.space(ends, entry);
+                    let takes: Vec<Ty> = takes
+                        .iter()
+                        .map(|ty| self.value_type(ty, entry, &scope.declared_type_params))
+                        .collect();
+                    let ends = self.space(ends, entry, &scope.declared_type_params);
                     let origin = (entry, machine.name.clone(), name.clone());
                     self.origins.insert(origin.clone(), *place);
                     let given = match default {
@@ -677,7 +687,7 @@ impl<'p> Expanding<'p> {
         let start = match &machine.body {
             Body::States(_) => {
                 let header = match &machine.ends {
-                    Some(ends) => self.space(ends, entry),
+                    Some(ends) => self.space(ends, entry, &scope.declared_type_params),
                     None => {
                         self.refuse(
                             entry,
@@ -722,7 +732,7 @@ impl<'p> Expanding<'p> {
                             unreachable!("a machine with states")
                         };
                         let header = match &called.ends {
-                            Some(ends) => self.space(ends, module),
+                            Some(ends) => self.space(ends, module, &run.scope.declared_type_params),
                             None => Space::default(),
                         };
                         self.machine_states(
@@ -869,43 +879,142 @@ impl<'p> Expanding<'p> {
         walk(self, module, index, &mut visiting)
     }
 
-    fn value_type(&mut self, ty: &TypeExpression, module: usize) -> Ty {
+    /// Resolves the outcome type parameters declared on `machine`, inheriting
+    /// any from `around` (for inner machines).
+    pub(super) fn declared_type_params(
+        &mut self,
+        module: usize,
+        machine: &MachineDefinition,
+        around: Option<&Scope<'p>>,
+    ) -> BTreeMap<String, Space> {
+        let mut params = around
+            .map(|scope| scope.declared_type_params.clone())
+            .unwrap_or_default();
+        if machine.type_parameters.is_empty() {
+            return params;
+        }
+        let empty = BTreeMap::new();
+        for tp in &machine.type_parameters {
+            self.here = tp.place;
+            if tp.name == "Text" || tp.name == "Number" {
+                self.refuse(
+                    module,
+                    tp.place,
+                    format!("`{}` is a built-in type, not a type parameter", tp.name),
+                );
+                continue;
+            }
+            if self.type_definition(&tp.name, module).is_some() {
+                self.refuse(
+                    module,
+                    tp.place,
+                    format!("`{}` is already a type in this file", tp.name),
+                );
+                continue;
+            }
+            if params.contains_key(&tp.name) {
+                self.refuse(
+                    module,
+                    tp.place,
+                    format!("`{}` is already a type parameter in sight", tp.name),
+                );
+                continue;
+            }
+            let bound = match &tp.bound {
+                Some(expr) => self.space(expr, module, &empty),
+                None => Space::anything(),
+            };
+            if !machine_uses_type_param(machine, &tp.name) {
+                self.refuse(
+                    module,
+                    tp.place,
+                    format!("{} of {} is never used", tp.name, machine.name),
+                );
+            }
+            params.insert(
+                tp.name.clone(),
+                Space::of(vec![Space::var(&tp.name, bound)]),
+            );
+        }
+        params
+    }
+
+    fn is_outcome_type(
+        &self,
+        ty: &TypeExpression,
+        module: usize,
+        type_params: &BTreeMap<String, Space>,
+    ) -> bool {
+        match ty {
+            TypeExpression::Text | TypeExpression::Number => false,
+            TypeExpression::Outcome { .. } | TypeExpression::Union(_) => true,
+            TypeExpression::Named(name) => {
+                type_params.contains_key(name)
+                    || matches!(
+                        self.type_definition(name, module),
+                        Some((_, _, def)) if matches!(def.body, TypeBody::Outcomes(_))
+                    )
+            }
+            TypeExpression::List(each) => {
+                each.len() != 1 || self.is_outcome_type(&each[0], module, type_params)
+            }
+        }
+    }
+
+    fn value_type(
+        &mut self,
+        ty: &TypeExpression,
+        module: usize,
+        type_params: &BTreeMap<String, Space>,
+    ) -> Ty {
         match ty {
             TypeExpression::Text => Ty::Text,
             TypeExpression::Number => Ty::Number,
-            TypeExpression::Named(name) => match self.type_definition(name, module) {
-                Some((theirs, at, def)) => match &def.body {
-                    TypeBody::Record(_) => {
-                        self.check_type_cycle(theirs, at);
-                        Ty::Record(RecordTy::defined(theirs, at, def.name.clone()))
-                    }
-                    TypeBody::Outcomes(outcomes) => {
-                        if self.check_type_cycle(theirs, at) {
-                            Ty::Any
-                        } else {
-                            Ty::Out(self.space(outcomes, theirs))
-                        }
-                    }
-                },
-                None => {
-                    self.refuse(module, self.here, format!("no type `{name}`"));
-                    Ty::Any
+            TypeExpression::Named(name) => {
+                if let Some(space) = type_params.get(name) {
+                    return Ty::Out(space.clone());
                 }
-            },
-            TypeExpression::List(each) if each.len() == 1 && is_value_type(&each[0]) => {
-                Ty::List(Box::new(self.value_type(&each[0], module)))
+                match self.type_definition(name, module) {
+                    Some((theirs, at, def)) => match &def.body {
+                        TypeBody::Record(_) => {
+                            self.check_type_cycle(theirs, at);
+                            Ty::Record(RecordTy::defined(theirs, at, def.name.clone()))
+                        }
+                        TypeBody::Outcomes(outcomes) => {
+                            if self.check_type_cycle(theirs, at) {
+                                Ty::Any
+                            } else {
+                                Ty::Out(self.space(outcomes, theirs, &BTreeMap::new()))
+                            }
+                        }
+                    },
+                    None => {
+                        self.refuse(module, self.here, format!("no type `{name}`"));
+                        Ty::Any
+                    }
+                }
             }
-            other => Ty::Out(self.space(other, module)),
+            TypeExpression::List(each)
+                if each.len() == 1 && !self.is_outcome_type(&each[0], module, type_params) =>
+            {
+                Ty::List(Box::new(self.value_type(&each[0], module, type_params)))
+            }
+            other => Ty::Out(self.space(other, module, type_params)),
         }
     }
 
     /// The outcomes that a type says.
-    fn space(&mut self, ty: &TypeExpression, module: usize) -> Space {
+    fn space(
+        &mut self,
+        ty: &TypeExpression,
+        module: usize,
+        type_params: &BTreeMap<String, Space>,
+    ) -> Space {
         let mut space = Space::default();
         match ty {
             TypeExpression::Union(each) => {
                 for ty in each {
-                    space.extend(self.space(ty, module));
+                    space.extend(self.space(ty, module, type_params));
                 }
             }
             TypeExpression::Outcome { head, fields } => {
@@ -916,7 +1025,9 @@ impl<'p> Expanding<'p> {
                         fields
                             .iter()
                             .map(|field| match field {
-                                TypeField::Type(ty) => FieldTy::Ty(self.value_type(ty, module)),
+                                TypeField::Type(ty) => {
+                                    FieldTy::Ty(self.value_type(ty, module, type_params))
+                                }
                                 TypeField::Literal(literal) => {
                                     FieldTy::Literal(literal_value(literal))
                                 }
@@ -931,7 +1042,10 @@ impl<'p> Expanding<'p> {
                 });
             }
             TypeExpression::List(each) => {
-                let each: Vec<Space> = each.iter().map(|ty| self.space(ty, module)).collect();
+                let each: Vec<Space> = each
+                    .iter()
+                    .map(|ty| self.space(ty, module, type_params))
+                    .collect();
                 if each.len() == 1 {
                     space.add(Shape::ListOf(Box::new(
                         each.into_iter().next().expect("one"),
@@ -943,29 +1057,35 @@ impl<'p> Expanding<'p> {
                     });
                 }
             }
-            TypeExpression::Named(name) => match self.type_definition(name, module) {
-                Some((theirs, at, def)) => match &def.body {
-                    TypeBody::Outcomes(outcomes) => {
-                        if !self.check_type_cycle(theirs, at) {
-                            space.extend(self.space(outcomes, theirs));
+            TypeExpression::Named(name) => {
+                if let Some(bound_var) = type_params.get(name) {
+                    space.extend(bound_var.clone());
+                    return space;
+                }
+                match self.type_definition(name, module) {
+                    Some((theirs, at, def)) => match &def.body {
+                        TypeBody::Outcomes(outcomes) => {
+                            if !self.check_type_cycle(theirs, at) {
+                                space.extend(self.space(outcomes, theirs, &BTreeMap::new()));
+                            }
                         }
-                    }
-                    TypeBody::Record(_) => {
+                        TypeBody::Record(_) => {
+                            self.refuse(
+                                module,
+                                self.here,
+                                format!("`{name}` is no type of outcomes"),
+                            );
+                        }
+                    },
+                    None => {
                         self.refuse(
                             module,
                             self.here,
                             format!("`{name}` is no type of outcomes"),
                         );
                     }
-                },
-                None => {
-                    self.refuse(
-                        module,
-                        self.here,
-                        format!("`{name}` is no type of outcomes"),
-                    );
                 }
-            },
+            }
             TypeExpression::Text | TypeExpression::Number => {
                 self.refuse(
                     module,
@@ -1020,7 +1140,12 @@ impl<'p> Expanding<'p> {
         }
         fields
             .iter()
-            .map(|field| (field.name.clone(), self.value_type(&field.ty, module)))
+            .map(|field| {
+                (
+                    field.name.clone(),
+                    self.value_type(&field.ty, module, &BTreeMap::new()),
+                )
+            })
             .collect()
     }
 
@@ -1664,14 +1789,38 @@ fn collect_type_refs(ty: &TypeExpression, into: &mut Vec<String>) {
     }
 }
 
-fn is_value_type(ty: &TypeExpression) -> bool {
-    matches!(
-        ty,
-        TypeExpression::Text
-            | TypeExpression::Number
-            | TypeExpression::Named(_)
-            | TypeExpression::List(_)
-    ) && !matches!(ty, TypeExpression::List(each) if each.len() != 1 || !is_value_type(&each[0]))
+fn machine_uses_type_param(machine: &MachineDefinition, name: &str) -> bool {
+    let mut refs = Vec::new();
+    for parameter in &machine.parameters {
+        match parameter {
+            Parameter::Value { ty: Some(ty), .. } => collect_type_refs(ty, &mut refs),
+            Parameter::Value { ty: None, .. } => {}
+            Parameter::Machine { takes, ends, .. } => {
+                for ty in takes {
+                    collect_type_refs(ty, &mut refs);
+                }
+                collect_type_refs(ends, &mut refs);
+            }
+        }
+    }
+    if let Some(ends) = &machine.ends {
+        collect_type_refs(ends, &mut refs);
+    }
+    if let Body::States(body) = &machine.body {
+        for state in &body.states {
+            for parameter in &state.parameters {
+                if let Parameter::Value { ty: Some(ty), .. } = parameter {
+                    collect_type_refs(ty, &mut refs);
+                }
+            }
+        }
+        for inner in &body.inner {
+            if machine_uses_type_param(inner, name) {
+                return true;
+            }
+        }
+    }
+    refs.iter().any(|r| r == name)
 }
 
 fn literal_value(literal: &Literal) -> Val {

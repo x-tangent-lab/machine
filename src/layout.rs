@@ -404,6 +404,8 @@ struct Layout<'a> {
     lexed: &'a [Lexed],
     /// Each token, as it is written.
     written: Vec<String>,
+    /// The `<…>` type-parameter span of a machine header, if any.
+    header_angles: Option<Range<usize>>,
     /// The groups that may have one item a line: where each opens, and
     /// where it closes.
     groups: BTreeMap<usize, usize>,
@@ -423,9 +425,25 @@ impl<'a> Layout<'a> {
         let closing = closing(lexed);
         let mut groups = BTreeMap::new();
         let mut joins = BTreeSet::new();
+        let mut header_angles = None;
         let headed = matches!(role.kind, Kind::Step | Kind::Machine | Kind::State);
-        if headed && matches!(lexed.get(1).map(|lexed| &lexed.token), Some(Token::Open)) {
-            groups.insert(1, closing[&1]);
+        if headed {
+            let params_at = if matches!(role.kind, Kind::Step | Kind::Machine)
+                && matches!(lexed.get(1).map(|lexed| &lexed.token), Some(Token::Less))
+                && let Some(close) = closing_angle(lexed, 1)
+            {
+                header_angles = Some(1..close + 1);
+                groups.insert(1, close);
+                close + 1
+            } else {
+                1
+            };
+            if matches!(
+                lexed.get(params_at).map(|lexed| &lexed.token),
+                Some(Token::Open)
+            ) {
+                groups.insert(params_at, closing[&params_at]);
+            }
         }
         // Where the machines that a line runs start: after the `=` of a
         // machine of one step, or the `:` of a state.
@@ -472,17 +490,31 @@ impl<'a> Layout<'a> {
         Layout {
             lexed,
             written,
+            header_angles,
             groups,
             joins,
             breaks,
         }
     }
 
+    /// Whether a space goes before token `at` inside this line.
+    fn spaced_at(&self, at: usize) -> bool {
+        if let Some(angles) = &self.header_angles
+            && (at == angles.start
+                || at == angles.start + 1
+                || at + 1 == angles.end
+                || (at == angles.end && self.lexed[at].token == Token::Open))
+        {
+            return false;
+        }
+        spaced(&self.lexed[at - 1].token, &self.lexed[at].token)
+    }
+
     /// The tokens of a range on one line.
     fn flat(&self, range: Range<usize>) -> String {
         let mut text = String::new();
         for at in range.clone() {
-            if at > range.start && spaced(&self.lexed[at - 1].token, &self.lexed[at].token) {
+            if at > range.start && self.spaced_at(at) {
                 text.push(' ');
             }
             text.push_str(&self.written[at]);
@@ -578,7 +610,19 @@ impl<'a> Layout<'a> {
     fn levels(&self, range: Range<usize>) -> Vec<isize> {
         let mut level = 0isize;
         let mut levels = Vec::with_capacity(range.len());
+        let angle_open = self.header_angles.as_ref().map(|r| r.start);
+        let angle_close = self.header_angles.as_ref().map(|r| r.end - 1);
         for at in range {
+            if Some(at) == angle_open {
+                levels.push(level);
+                level += 1;
+                continue;
+            }
+            if Some(at) == angle_close {
+                level -= 1;
+                levels.push(level);
+                continue;
+            }
             match self.lexed[at].token {
                 Token::Open | Token::OpenList => {
                     levels.push(level);
@@ -593,6 +637,20 @@ impl<'a> Layout<'a> {
         }
         levels
     }
+}
+
+/// Finds the matching `>` for a header `<` at `open`, tracking nested `()` and `[]`.
+fn closing_angle(lexed: &[Lexed], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, item) in lexed.iter().enumerate().skip(open + 1) {
+        match item.token {
+            Token::Open | Token::OpenList => depth += 1,
+            Token::Close | Token::CloseList => depth = depth.saturating_sub(1),
+            Token::Greater if depth == 0 => return Some(at),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where each bracket of a line that opens closes.

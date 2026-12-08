@@ -162,6 +162,7 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
         uses: Vec::new(),
         definitions: vec![Definition::Machine(MachineDefinition {
             name: "demo".into(),
+            type_parameters: Vec::new(),
             parameters: Vec::new(),
             ends: Some(TypeExpression::Outcome {
                 head: Head::Ok,
@@ -230,6 +231,7 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
         uses: Vec::new(),
         definitions: vec![Definition::Machine(MachineDefinition {
             name: "INVALID".into(),
+            type_parameters: Vec::new(),
             parameters: Vec::new(),
             ends: None,
             body: Body::Step(Step::Command("true".into())),
@@ -243,6 +245,7 @@ fn format_module_round_trips_and_refuses_invalid_trees() {
         uses: Vec::new(),
         definitions: vec![Definition::Machine(MachineDefinition {
             name: "bad".into(),
+            type_parameters: Vec::new(),
             parameters: Vec::new(),
             ends: None,
             body: Body::Step(Step::Command("echo hi \\".into())),
@@ -311,4 +314,27 @@ timed(MAX: Number = 2, LIMIT = 10m, WAIT = 1h) -> @ok | @fail(...)
     let reprinted = format_module(&parsed_timed).unwrap();
     assert_eq!(parse(&reprinted).unwrap(), parsed_timed);
     assert_eq!(format(&reprinted).unwrap(), reprinted);
+
+    // Polymorphic machine headers (including std.machine) round-trip cleanly.
+    let std_src = include_str!("../src/std.machine");
+    assert_eq!(format(std_src).unwrap(), std_src);
+    let std_ast = parse(std_src).unwrap();
+    let std_reprinted = format_module(&std_ast).unwrap();
+    assert_eq!(parse(&std_reprinted).unwrap(), std_ast);
+    assert_eq!(format(&std_reprinted).unwrap(), std_reprinted);
+
+    let poly = "\
+retry-with-cleanup<Out, Err: @fail(...)>(job: Out | Err, cleanup: @ok(...) | @fail(...)) -> Out | Err
+  run: job
+    * as R                      -> clean(R)
+  clean(RESULT: Out | Err): cleanup
+    @                           -> ^RESULT
+";
+    let formatted_poly = format(poly).unwrap();
+    assert_eq!(format(&formatted_poly).unwrap(), formatted_poly);
+    assert_eq!(parse(&formatted_poly).unwrap(), parse(poly).unwrap());
+    assert_eq!(
+        parse(&format_module(&parse(poly).unwrap()).unwrap()).unwrap(),
+        parse(poly).unwrap()
+    );
 }

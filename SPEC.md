@@ -135,7 +135,8 @@ todo -> @ok | @fail(found, Text) | @fail(...)
 
 ### Machines and their headers
 
-- A machine is a function. Its header names it, then its parameters between parentheses, then `->` and every outcome it ends with.
+- A machine is a function. Its header names it, then optional outcome type parameters between angle brackets (`<Out>`, `<Ok: @ok(...), Err: @fail(...)>`), then its parameters between parentheses, then `->` and every outcome it ends with.
+- An outcome type parameter starts with a capital letter and holds lowercase, like a type name. It may declare an upper bound after `:` (`Ok: @ok(...)`); omitting the bound allows any outcome (`*`). A type parameter cannot be `Text`, `Number`, a type defined or imported in the same file, or already in sight, and one that nothing uses is refused. At a call site, each type parameter is inferred from the arguments' outcomes (defaulting to empty when no argument produces a matching outcome) and substituted into the machine's return outcomes.
 - After the header comes `=` and one step, on the same line, or states, on the lines under it.
 - A machine with no parameter leaves the parentheses out.
 - A value parameter is a name in capitals. It is `Text` unless it says its type: `PR: Pr`, `NUMBER: Number`.
@@ -473,7 +474,7 @@ open-pr(BRANCH, TITLE) -> @ok(created, Pr) | @ok(exists, Pr) | @fail(...)
 
 ### The standard library
 
-The module `std` holds four machines, written in the language itself. This is the whole of `src/std.machine`:
+The module `std` holds seven machines, written in the language itself using bounded outcome polymorphism. This is the whole of `src/std.machine`:
 
 ```machine
 # std.machine, shipped with the command
@@ -481,7 +482,7 @@ The module `std` holds four machines, written in the language itself. This is th
 # Runs `jobs`, machines side by side. Succeeds with the list of their
 # outcomes when every one succeeds; otherwise ends with the first failure
 # in the order written, as it is.
-all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+all<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> @ok([Ok]) | Err
   run: jobs
     [..., @fail as F, ...]      -> ^F
     [...] as OKS                -> ^@ok(OKS)
@@ -489,7 +490,7 @@ all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
 # Runs `jobs` side by side. Ends with the first success in the order
 # written, as it is; fails with the list of every failure when none
 # succeeds.
-any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+any<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> Ok | @fail([Err])
   run: jobs
     [..., @ok as W, ...]        -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
@@ -497,23 +498,52 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 # Runs `jobs` side by side, cancelling the remaining branches as soon as any
 # branch fails. Succeeds with the list of their outcomes when every one
 # succeeds.
-fail-fast(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+fail-fast<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> @ok([Ok]) | Err
   run: jobs
     ![..., @fail as F, ...]     -> ^F
     [...] as OKS                -> ^@ok(OKS)
 
 # Runs `jobs` side by side, cancelling the remaining branches as soon as any
 # branch succeeds. Fails with the list of every failure when none succeeds.
-race(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+race<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> Ok | @fail([Err])
   run: jobs
     ![..., @ok as W, ...]       -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
+
+# Runs `job`, retrying on `@fail` up to `RETRIES` times (1 initial try plus
+# `RETRIES` retries). Preserves the exact non-`@fail` outcome or the last
+# failure once retries are exhausted.
+retry<Out>(job: Out, RETRIES: Number = 2) -> Out
+  try: job
+    @fail as F                  -> again(F)
+    * as R                      -> ^R
+  again(LAST: Out)[RETRIES]: ()
+    @ok                         -> try
+    @exhausted                  -> ^LAST
+
+# Runs `first`; if it fails, runs `second` instead. Preserves the exact
+# success outcomes of both and the non-success outcomes of `second`.
+fallback<Ok: @ok(...), Rest>(first: Ok | @fail(...), second: Ok | Rest) -> Ok | Rest
+  first: first
+    @ok as W                    -> ^W
+    @fail                       -> second
+  second: second
+    * as R                      -> ^R
+
+# Runs `body`, then always runs `cleanup` regardless of how `body` ended,
+# returning `body`'s exact outcome.
+with-cleanup<Out, Clean>(body: Out, cleanup: Clean) -> Out
+  run: body
+    * as R                      -> clean(R)
+  clean(RESULT: Out): cleanup
+    *                           -> ^RESULT
 ```
 
-- Nothing in the language is made for them: they use outcomes as values, list patterns with `...`, `!` early-exit arms, `as` for a whole outcome, and a machine parameter.
-- They are imported like any machine: `use std: all, fail-fast, race`.
+- Nothing in the language is made specifically for them: they use outcome type parameters, outcomes as values, list patterns with `...`, `!` early-exit arms, `as` for a whole outcome, caps, and machine parameters.
+- They are imported like any machine: `use std: all, fail-fast, race, retry, fallback, with-cleanup`.
 - `all` and `any` wait for every branch and pick the first failure or success in source order; `fail-fast` and `race` exit as soon as any branch fails or succeeds and cancel the remaining branches.
-- At each call, what `all`, `any`, `fail-fast` and `race` end with is worked out from the list they are given, and the arms of the calling state are checked against that.
+- `retry` retries `@fail` up to `RETRIES` times while returning non-`@fail` outcomes immediately and the last failure on exhaustion; `fallback` runs `second` when `first` fails and drops `first`'s failures from the return type; `with-cleanup` always runs `cleanup` and returns `body`'s exact outcome.
+- At each call, type parameters are inferred from the arguments (and further refined for fixed parallel tuples/DAGs), so callers match the exact instantiated outcomes.
 
 ### Lexical rules
 
@@ -530,7 +560,7 @@ race(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 | A command line | `$ cargo fmt` | `$` between spaces, outside brackets, then the rest of the line as it is |
 | Data | a JSON object | JSON, from `{` to the `}` that closes it |
 | Words of the language | `use`, `as`, `type` | no name is one of them |
-| Symbols | `->` `^` `\|` `&` `<` `,` `:` `=` `.` `*` `...` `?` `!` `(` `)` `[` `]` | |
+| Symbols | `->` `^` `\|` `&` `<` `>` `,` `:` `=` `.` `*` `...` `?` `!` `(` `)` `[` `]` | |
 
 - A lowercase name followed at once by a capital or `_` is refused: a name is lowercase, and a value's name is capitals.
 - What a place holds is told by its case: at the head of a pattern or of an end, a lowercase name is an outcome of a machine's own; between the parentheses of an outcome, it is a literal.
@@ -565,9 +595,11 @@ record   = "(" name ":" type { "," name ":" type } ")"
 
 machine  = header "=" step NL
          | header NL { arm } state { state } { machine }
-header   = name [ params ] [ "->" outcomes ]
+header   = name [ tparams ] [ params ] [ "->" outcomes ]
+tparams  = "<" tparam { "," tparam } ">"
+tparam   = Type [ ":" outcomes ]
 params   = "(" [ param { "," param } ] ")"
-param    = VALUE [ ":" type ] [ "=" given ]
+param    = VALUE [ ":" outcomes ] [ "=" given ]
          | name ":" [ "(" [ type { "," type } ] ")" "->" ] outcomes [ "=" given ]
 state    = name [ params ] [ "[" ( NUMBER | VALUE ) "]" ] [ DURATION | VALUE ] ":" step NL { arm }
 
@@ -1199,7 +1231,7 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - `src/print.rs`: printing: syntax trees as machine text, for canonical formatting of programmatic modules (`format_module`) and for diagnostics, graphs and exploration.
 - `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
 - `src/main.rs`: the `machine` command.
-- `src/std.machine`: the standard library, `all`, `any`, `fail-fast` and `race`.
+- `src/std.machine`: the standard library, `all`, `any`, `fail-fast`, `race`, `retry`, `fallback` and `with-cleanup`.
 - `conformance/`: language-neutral golden conformance vectors (`format/`, `check/`, `step/`, `explore/`) against `SPEC.md` and `IR.md`, executed by `tests/conformance.rs` under both default features and `--no-default-features`.
 - `tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
 
@@ -1258,7 +1290,7 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - `^` alone is kept, next to `as` (28 November 2026).
 - An arm runs no work: a command between two states is a state of its own (28 November 2026).
 - Data is data: what it is for is not a question for the language (28 November 2026).
-- The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions (sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts with variable duration limits, and `!` early-exit arms with `std: fail-fast` and `std: race`) and Phase 3 standardization (pure `wasm32`-ready core behind `run`/`command` features, strict `SCHEMA_VERSION = 1` JSON IR specified in `IR.md`, golden conformance suite in `conformance/`, and MIT licensing).
+- The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions (sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts with variable duration limits, and `!` early-exit arms with `std: fail-fast` and `std: race`) and Phase 3 standardization (pure `wasm32`-ready core behind `run`/`command` features, strict `SCHEMA_VERSION = 1` JSON IR specified in `IR.md`, golden conformance suite in `conformance/`, and MIT licensing). On 7 December 2026 the owner approved Phase 4 (upper-bounded outcome polymorphism with `std: retry`, `fallback`, and `with-cleanup`; separating modular type-checking from flattening while keeping `Flat` inlined and `SCHEMA_VERSION = 1` additive; and comprehension dynamic fan-out `term for X in XS`).
 - The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)". On 7 December 2026 the owner upgraded the CLI to `clic v1.1.0` with `overrides = "both"` (POSIX `--flag` and bare `key=value`, TOML and JSON config files via `-c`/`--config`, `--unset`), `no_env` (avoiding collisions with `MACHINE_PATH` and hook env vars), and standard `clic::exit` codes (`0`/`1`/`2`, plus `75` for saved runs).
 - The library keeps a model that a program can build in code (28 November 2026).
 - The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).
@@ -1309,7 +1341,6 @@ The owner left no comment on these on 28 November 2026, so they stand unless the
 ## Not built
 
 - One machine run for each element of a list that a run finds, as one state. The owner answered that it is not for now (28 November 2026).
-- More of the standard library, such as machines that try again or that try another machine, beyond `all`, `any`, `fail-fast` and `race`. They would need polymorphic outcome types that pass on whatever else a machine ends with.
 - Roots on the command line as one text, separated by `:`, as `MACHINE_PATH` has them. It was in the draft of the language of 28 November 2026, and the owner chose that roots can be given on the command line (28 November 2026). An operation gives `library` as a list.
 - Log files numbered by the entries of their state in its call. It was in the draft of the language of 28 November 2026, and the owner said "ok" to the form of the logs that the draft gave. The number is the first that is free in the folder of the state.
 - A word or a number that takes the type that its place expects, so that `108` given to a `Text` parameter is text. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
