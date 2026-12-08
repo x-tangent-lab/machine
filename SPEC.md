@@ -1095,7 +1095,7 @@ publish(
 - `Val` is a value: text, a number, a list, a record or an outcome. `Val::outcome`, `Val::ok` and `Val::fail` make outcomes. `to_json` and `from_json` write and read a value as JSON, where an outcome is `{"kind": "@fail", "values": […]}` and a record `{"record": "Pr", "fields": {…}}`. `text` gives a value as the text that a command finds.
 - The flat machine is made of public parts that a program can read: `Pat` and `PatField` for patterns, `Reading` for a type that a pattern reads, `Bindings` for what a pattern took, `Expr`, `Piece` and `Scope` for the values that are worked out during a run, and `Data` for data with values to fill in.
 - The crate has two features:
-  - With no features (`default-features = false`), it builds the pure, platform-independent core (`parse`, `syntax`, `Program::of`, `flatten`, `check_all`, `Flat`, `check`, `check_runnable`, `shell_check`, `explore`, `graph`, `start`/`at`/`next`, `format`, `format_module`, and `Val`), with zero OS, filesystem, thread, or shell dependencies; it compiles cleanly on `wasm32-unknown-unknown`.
+  - With no features (`default-features = false`), it builds the pure, platform-independent core (`parse`, `syntax`, `Program::of`, `Program::check`, `Program::check_all`, `flatten`, `Flat`, `check`, `check_runnable`, `shell_check`, `explore`, `graph`, `start`/`at`/`next`, `format`, `format_module`, and `Val`), with zero OS, filesystem, thread, or shell dependencies; it compiles cleanly on `wasm32-unknown-unknown`.
   - `run` adds filesystem module loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`, `RunOptions`, `Context`, `Cancel`, `Ran`), and shell command work/wait execution (`Running`, `ShellOptions`, `Stream`, `OutputHook`, `answer`, `answer_with`).
   - `command` (on by default, implies `run`) builds the `machine` command and brings in the `clic` crate.
 
@@ -1219,7 +1219,8 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
 - `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.
 - `src/load.rs`: loading: the entry file, every module it imports, found under the roots, and the standard library, each read once; and the names that each file sees, with what is wrong in them.
-- `src/expand/mod.rs`: expanding: entry expansion, call-cycle detection, type and value resolution, templating, and shared expansion state.
+- `src/typecheck.rs`: modular static checking (`Program::check`, `Program::check_all`): checks types, call-graph acyclicity, and each reachable machine once in post-order against callee signatures without inlining call trees.
+- `src/expand/mod.rs`: expanding: entry lowering, call-cycle detection, type and value resolution, templating, and shared expansion state.
 - `src/expand/plan.rs`: call planning: resolving machine names, binding arguments and items, checking machine-parameter fit, and deriving declared and specialized outcome spaces.
 - `src/expand/compile.rs`: compiling: turning planned calls, sequences, parallel lists, states, patterns, arms, renames and targets into states of a flat machine.
 - `src/types.rs`: types: of values and of outcomes, what fits what, and what a pattern can match, takes surely, and leaves to the arms after it.

@@ -151,8 +151,8 @@ fn dispatch(cli: &Cli) -> Result<u8, Box<dyn Error>> {
         .iter()
         .map(|(name, value)| (name.clone(), value.0.clone()))
         .collect();
-    if matches!(cli.command, Command::Check) && cli.start.is_none() {
-        return Ok(said(&program.check_all(&arguments)));
+    if matches!(cli.command, Command::Check) {
+        return Ok(said(&program.check(cli.start.as_deref(), &arguments)));
     }
     Ok(match program.flatten(cli.start.as_deref(), &arguments) {
         Ok(flat) => act(&cli.command, &flat, cli)?,

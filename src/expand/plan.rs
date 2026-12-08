@@ -8,10 +8,12 @@ use std::rc::Rc;
 use crate::load::Name;
 use crate::print::shown_term;
 use crate::syntax::{
-    Argument, Body, Definition, Head, MachineDefinition, Parameter, Place, Rename, Step as Written,
-    Target, Term,
+    Argument, Body, Cap, Definition, Head, Limit, MachineDefinition, Parameter, Place, Rename,
+    Step as Written, Target, Term,
 };
-use crate::types::{Shape, Space, Ty, TypedPat, infer_space, infer_ty, ty_fits, unify_ty};
+use crate::types::{
+    FieldTy, Fields, Shape, Space, Ty, TypedPat, infer_space, infer_ty, ty_fits, unify_ty,
+};
 use crate::value::{Expr, Pat, Val};
 
 use super::{
@@ -209,6 +211,9 @@ impl<'p> Expanding<'p> {
                             .or_insert(Some(added));
                     }
                 }
+                if self.modular {
+                    self.check_duplicate_labels(items.iter().map(|item| &item.plan), module);
+                }
                 Plan::Side(items)
             }
             Term::After {
@@ -229,6 +234,16 @@ impl<'p> Expanding<'p> {
                     match self.plan(term, scope, module, place) {
                         Plan::Sequence(inner) => plans.extend(inner),
                         plan => plans.push(plan),
+                    }
+                }
+                if self.modular {
+                    self.check_duplicate_labels(plans.iter(), module);
+                    if plans.iter().any(|plan| matches!(plan, Plan::Side(_))) {
+                        self.refuse(
+                            module,
+                            place,
+                            "in a sequence, a list side by side is not a success: join it with all or any",
+                        );
                     }
                 }
                 Plan::Sequence(plans)
@@ -299,6 +314,13 @@ impl<'p> Expanding<'p> {
             Resolved::Parameter(taken) => {
                 match &taken.given {
                     Given::Open { ends } => {
+                        let non_rename: Vec<Argument> = arguments
+                            .iter()
+                            .filter(|argument| !matches!(argument, Argument::Rename(_)))
+                            .cloned()
+                            .collect();
+                        let _ =
+                            self.positional_values(&non_rename, scope, &taken.takes, name, place);
                         let callee_scope = Scope {
                             module,
                             owner: name.to_owned(),
@@ -349,6 +371,7 @@ impl<'p> Expanding<'p> {
                                     *their_place,
                                 )
                             }
+                            Term::Unit => Plan::Unit,
                             term => {
                                 if !values.is_empty() {
                                     self.refuse(module, place, format!("{name} is given values, and what it stands for takes none"));
@@ -422,7 +445,7 @@ impl<'p> Expanding<'p> {
     /// the types the parameter names.
     fn positional_values(
         &mut self,
-        arguments: &'p [Argument],
+        arguments: &[Argument],
         scope: &Scope<'p>,
         takes: &[Ty],
         name: &str,
@@ -539,7 +562,9 @@ impl<'p> Expanding<'p> {
                         },
                     };
                     let origin = (theirs, machine.name.clone(), parameter.clone());
-                    self.origins.insert(origin.clone(), *place);
+                    if !self.modular {
+                        self.origins.insert(origin.clone(), *place);
+                    }
                     callee.values.insert(
                         parameter.clone(),
                         Known {
@@ -563,7 +588,9 @@ impl<'p> Expanding<'p> {
                         .collect();
                     let ends = self.space(ends, theirs, &callee.declared_type_params);
                     let origin = (theirs, machine.name.clone(), parameter.clone());
-                    self.origins.insert(origin.clone(), *place);
+                    if !self.modular {
+                        self.origins.insert(origin.clone(), *place);
+                    }
                     let taken = Given::Term {
                         term: default,
                         scope: Rc::new(callee.clone()),
@@ -748,11 +775,30 @@ impl<'p> Expanding<'p> {
         place: Place,
     ) -> Plan<'p> {
         if let Body::Step(Written::Run(term)) = &machine.body {
-            // A machine of one step that runs machines adds its name.
-            let inner = self.plan(term, &callee, module, machine.place);
             if !renames.is_empty() {
                 self.refuse(caller, place, format!("new names for {}, a machine of one step that runs machines: give them where it calls", machine.name));
             }
+            if self.modular
+                && around.is_none()
+                && !matches!(term, Term::Side(_))
+                && !has_machine_params(machine)
+                && let Some(cached) = self
+                    .modular_spaces
+                    .get(&(module, machine.name.clone()))
+                    .cloned()
+            {
+                return Plan::One(Box::new(Run {
+                    callee: Callee::Open { ends: cached },
+                    scope: callee,
+                    renames,
+                    name: called.to_owned(),
+                    item,
+                    module: caller,
+                    place,
+                }));
+            }
+            // A machine of one step that runs machines adds its name.
+            let inner = self.plan(term, &callee, module, machine.place);
             return match inner {
                 Plan::Side(items) => Plan::Side(
                     items
@@ -876,7 +922,9 @@ impl<'p> Expanding<'p> {
                         None => Ty::Text,
                     };
                     let origin = (module, machine.name.clone(), name.clone());
-                    self.origins.insert(origin.clone(), *defined);
+                    if !self.modular {
+                        self.origins.insert(origin.clone(), *defined);
+                    }
                     let expr = match given.get(name) {
                         Some(Argument::Given(term) | Argument::Named { given: term, .. }) => {
                             if let Some(each) = items_of(term) {
@@ -974,7 +1022,9 @@ impl<'p> Expanding<'p> {
                         .collect();
                     let ends = self.space(ends, module, &callee.declared_type_params);
                     let origin = (module, machine.name.clone(), name.clone());
-                    self.origins.insert(origin.clone(), *defined);
+                    if !self.modular {
+                        self.origins.insert(origin.clone(), *defined);
+                    }
                     let taken = match given.get(name) {
                         Some(Argument::Given(term) | Argument::Named { given: term, .. }) => {
                             Given::Term {
@@ -1027,7 +1077,68 @@ impl<'p> Expanding<'p> {
                 .concrete_type_params
                 .insert(tp.name.clone(), concrete);
         }
+        if self.modular {
+            self.check_callee_cap_and_limit_args(module, machine, callee, here, place);
+        }
         Some((items, renames))
+    }
+
+    fn check_duplicate_labels<'a>(
+        &mut self,
+        plans: impl IntoIterator<Item = &'a Plan<'p>>,
+        module: usize,
+    ) where
+        'p: 'a,
+    {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for plan in plans {
+            if let Plan::Named {
+                name,
+                explicit: true,
+                place,
+                ..
+            } = plan
+                && !seen.insert(name.as_str())
+            {
+                self.refuse(module, *place, format!("two steps are labeled `{name}`"));
+            }
+        }
+    }
+
+    /// In modular mode, validates concrete cap/limit arguments passed across a
+    /// call boundary without inlining the callee's body.
+    fn check_callee_cap_and_limit_args(
+        &mut self,
+        callee_module: usize,
+        machine: &'p MachineDefinition,
+        callee: &Scope<'p>,
+        caller_module: usize,
+        call_place: Place,
+    ) {
+        let mut caps = BTreeSet::new();
+        let mut limits = BTreeSet::new();
+        collect_machine_caps_and_limits(machine, &mut caps, &mut limits);
+        for name in caps {
+            if let Some(known) = callee.values.get(&name)
+                && let Expr::Known(val) = &known.expr
+            {
+                let valid = matches!(val, Val::Number(n) if *n > 0 && u32::try_from(*n).is_ok());
+                if !valid {
+                    self.refuse(
+                        caller_module,
+                        call_place,
+                        format!("[{name}]: a cap is a number from 1"),
+                    );
+                }
+            }
+        }
+        for name in limits {
+            if let Some(known) = callee.values.get(&name)
+                && matches!(known.expr, Expr::Known(_))
+            {
+                let _ = self.resolve_limit(&Limit::Value(name), callee, callee_module, call_place);
+            }
+        }
     }
 
     /// Checks that a machine given fits the parameter it is given for,
@@ -1136,6 +1247,29 @@ impl<'p> Expanding<'p> {
                     .map(|item| self.plan_space(&item.plan))
                     .collect();
                 let after: Vec<Vec<usize>> = items.iter().map(|item| item.after.clone()).collect();
+                if self.modular {
+                    let ok = Pat::Outcome {
+                        head: Head::Ok,
+                        fields: None,
+                        bind: None,
+                    };
+                    for (index, deps) in after.iter().enumerate() {
+                        for &dep in deps {
+                            if !spaces[dep].may(&ok) {
+                                let (branch_mod, branch_place) = plan_origin(&items[index].plan);
+                                self.refuse(
+                                    branch_mod,
+                                    branch_place,
+                                    format!(
+                                        "branch `{}` can never start because `{}` never ends with `@ok`",
+                                        plan_label(&items[index].plan),
+                                        plan_label(&items[dep].plan),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 Space::of(vec![Space::dag_list(spaces, after)])
             }
             Plan::Sequence(plans) => {
@@ -1161,7 +1295,7 @@ impl<'p> Expanding<'p> {
     /// Computes the specialized outcome space of a higher-order machine with
     /// states for a specific call's scope, without emitting states or altering
     /// usage tracking.
-    fn specialize_space(
+    pub(super) fn specialize_space(
         &mut self,
         module: usize,
         machine: &'p MachineDefinition,
@@ -1297,7 +1431,10 @@ impl<'p> Expanding<'p> {
         self.used = saved_used;
         self.origins = saved_origins;
         self.wrong = saved_wrong;
-        let produced = produced.substitute(&scope.concrete_type_params);
+        let mut produced = produced.substitute(&scope.concrete_type_params);
+        if !machine.type_parameters.is_empty() {
+            produced = collapse_outcome_lists(produced);
+        }
         (!produced.is_empty()).then_some(produced)
     }
 
@@ -1413,5 +1550,110 @@ fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) 
                 })
         }
         _ => false,
+    }
+}
+
+fn collect_machine_caps_and_limits(
+    machine: &MachineDefinition,
+    caps: &mut BTreeSet<String>,
+    limits: &mut BTreeSet<String>,
+) {
+    match &machine.body {
+        Body::Step(Written::Wait {
+            limit: Some(Limit::Value(name)),
+            ..
+        }) => {
+            limits.insert(name.clone());
+        }
+        Body::Step(_) => {}
+        Body::States(body) => {
+            for state in &body.states {
+                if let Some(Cap::Value(name)) = &state.cap {
+                    caps.insert(name.clone());
+                }
+                if let Some(Limit::Value(name)) = &state.limit {
+                    limits.insert(name.clone());
+                }
+                if let Written::Wait {
+                    limit: Some(Limit::Value(name)),
+                    ..
+                } = &state.step
+                {
+                    limits.insert(name.clone());
+                }
+            }
+            for inner in &body.inner {
+                collect_machine_caps_and_limits(inner, caps, limits);
+            }
+        }
+    }
+}
+
+/// Collapses fixed `Shape::List` fields inside outcome payloads of polymorphic
+/// combinators into `Shape::ListOf` so nested `all(m & m)` types stay linear.
+fn collapse_outcome_lists(space: Space) -> Space {
+    Space::of(
+        space
+            .0
+            .into_iter()
+            .map(|shape| match shape {
+                Shape::Outcome {
+                    head,
+                    fields: Fields::Exact(fields),
+                } => Shape::Outcome {
+                    head,
+                    fields: Fields::Exact(
+                        fields
+                            .into_iter()
+                            .map(|field| match field {
+                                FieldTy::Ty(Ty::Out(inner)) => {
+                                    let collapsed = Space::of(
+                                        inner
+                                            .0
+                                            .into_iter()
+                                            .map(|s| match s {
+                                                Shape::List { elements, .. } => {
+                                                    let mut union = Space::default();
+                                                    for elem in elements {
+                                                        union.extend(elem);
+                                                    }
+                                                    Shape::ListOf(Box::new(union))
+                                                }
+                                                other => other,
+                                            })
+                                            .collect(),
+                                    );
+                                    FieldTy::Ty(Ty::Out(collapsed))
+                                }
+                                other => other,
+                            })
+                            .collect(),
+                    ),
+                },
+                other => other,
+            })
+            .collect(),
+    )
+}
+
+fn plan_label<'a>(plan: &'a Plan<'_>) -> &'a str {
+    match plan {
+        Plan::Unit => "()",
+        Plan::One(run) => &run.name,
+        Plan::Named { name, .. } => name,
+        Plan::Side(_) => "&",
+        Plan::Sequence(plans) => plans.first().map_or("()", plan_label),
+    }
+}
+
+fn plan_origin(plan: &Plan<'_>) -> (usize, Place) {
+    match plan {
+        Plan::One(run) => (run.module, run.place),
+        Plan::Named { plan, place, .. } => (plan_origin(plan).0, *place),
+        Plan::Sequence(plans) => plans.first().map_or((0, Place::default()), plan_origin),
+        Plan::Side(items) => items
+            .first()
+            .map_or((0, Place::default()), |item| plan_origin(&item.plan)),
+        Plan::Unit => (0, Place::default()),
     }
 }
