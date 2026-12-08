@@ -45,15 +45,13 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
 
     // Exit 0 strips trailing newline while preserving internal newlines, sees
     // both task environment and prefix environment, and ignores failing `before`.
-    let ok_task = Task {
-        state: "build/step".into(),
-        doing: Doing::Command {
+    let ok_task = Task::new(
+        "build/step",
+        Doing::Command {
             line: "printf '%s\\n%s\\n' \"$GREET\" \"$PREFIX_MARK\"; printf 'warn\\n' >&2".into(),
             environment: vec![("GREET".into(), "hello".into())],
         },
-        entry: 1,
-        limit: None,
-    };
+    );
     let out = running.shell(&ok_task);
     assert_eq!(
         out,
@@ -90,15 +88,13 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
         show: false,
         ..Running::default()
     };
-    let fail_task = Task {
-        state: "fail".into(),
-        doing: Doing::Command {
+    let fail_task = Task::new(
+        "fail",
+        Doing::Command {
             line: "printf 'out'; printf 'err' >&2; exit 7".into(),
             environment: Vec::new(),
         },
-        entry: 1,
-        limit: None,
-    };
+    );
     assert_eq!(
         plain.shell(&fail_task),
         Val::outcome(
@@ -112,15 +108,13 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
     );
 
     // Signal termination uses shell convention `128 + signal` (SIGKILL = 9 -> 137).
-    let sig_task = Task {
-        state: "sig".into(),
-        doing: Doing::Command {
+    let sig_task = Task::new(
+        "sig",
+        Doing::Command {
             line: "kill -9 $$".into(),
             environment: Vec::new(),
         },
-        entry: 1,
-        limit: None,
-    };
+    );
     assert_eq!(
         plain.shell(&sig_task),
         Val::outcome(
@@ -134,15 +128,13 @@ fn running_shell_outcomes_prefix_hooks_and_logs() {
     );
 
     // Unstartable binary fails with exit status 127 and an error message.
-    let missing_bin = Task {
-        state: "missing".into(),
-        doing: Doing::Arguments {
+    let missing_bin = Task::new(
+        "missing",
+        Doing::Arguments {
             arguments: vec!["/nonexistent/machine-test-program".into()],
             environment: Vec::new(),
         },
-        entry: 1,
-        limit: None,
-    };
+    );
     let Val::Outcome {
         head: Head::Fail,
         values,
@@ -273,10 +265,7 @@ mixed -> @ok | @fail(...)
     let ran = flat
         .run_with(
             flat.start().unwrap(),
-            &RunOptions {
-                concurrency: Some(1),
-                cancel: None,
-            },
+            &RunOptions::new().concurrency(1),
             |_task, ctx| {
                 let now = active_work.fetch_add(1, Ordering::SeqCst) + 1;
                 max_work.fetch_max(now, Ordering::SeqCst);
@@ -317,15 +306,13 @@ mixed -> @ok | @fail(...)
         ]),
         ..Running::default()
     };
-    let task = Task {
-        state: "stream/test".into(),
-        doing: Doing::Command {
+    let task = Task::new(
+        "stream/test",
+        Doing::Command {
             line: "printf '%s\\n%s|%s' \"$(pwd -P)\" \"$BASE\" \"$OVERRIDE\"; printf 'err-line\\npartial' >&2".into(),
             environment: vec![("OVERRIDE".into(), "from-state".into())],
         },
-        entry: 1,
-        limit: None,
-    };
+    );
     let lines: Mutex<Vec<(String, Stream, String)>> = Mutex::new(Vec::new());
     let hook = |state: &str, stream: Stream, line: &str| {
         lines
@@ -333,14 +320,7 @@ mixed -> @ok | @fail(...)
             .unwrap()
             .push((state.to_owned(), stream, line.to_owned()));
     };
-    let out = running.shell_with(
-        &task,
-        &ShellOptions {
-            cancel: None,
-            tag: false,
-            on_output: Some(&hook),
-        },
-    );
+    let out = running.shell_with(&task, &ShellOptions::new().on_output(&hook));
     let canonical = fs::canonicalize(&workdir).unwrap();
     assert_eq!(
         out,
@@ -402,20 +382,8 @@ fn cancel_and_answer_timeout_kill_process_groups() {
     };
     let result = flat.run_with(
         flat.start().unwrap(),
-        &RunOptions {
-            concurrency: None,
-            cancel: Some(cancel),
-        },
-        |task, ctx| {
-            running.shell_with(
-                task,
-                &ShellOptions {
-                    cancel: Some(&ctx.cancel),
-                    tag: false,
-                    on_output: None,
-                },
-            )
-        },
+        &RunOptions::new().cancel(cancel),
+        |task, ctx| running.shell_with(task, &ShellOptions::new().cancel(&ctx.cancel)),
         |_, _| None,
     );
     let grandchild = handle.join().unwrap();
@@ -519,16 +487,7 @@ retry-ff -> @ok(exhausted) | @fail(...)
         flat.run_with(
             flat.start().unwrap(),
             &RunOptions::default(),
-            |task, ctx| {
-                running.shell_with(
-                    task,
-                    &ShellOptions {
-                        cancel: Some(&ctx.cancel),
-                        tag: false,
-                        on_output: None,
-                    },
-                )
-            },
+            |task, ctx| running.shell_with(task, &ShellOptions::new().cancel(&ctx.cancel)),
             |_, _| None,
         )
         .unwrap()
@@ -1226,5 +1185,131 @@ top -> @ok([@ok(Text)]) | @fail
             stdout.contains(r#"{"ended":"@ok([@ok(yes-eu), @ok(yes-us)])"}"#),
             "{stdout}"
         );
+    }
+
+    /// `machine fmt --check`, `machine check --json`, and checkpoint saving on
+    /// `SIGTERM` followed by `machine resume` (plus `Debug` on run types).
+    #[test]
+    fn cli_fmt_check_check_json_and_sigterm_checkpoint_resume() {
+        let dir = scratch("cli-v1-polish");
+
+        // Verify `Debug` impls on public run types.
+        let cancel = Cancel::new();
+        assert!(format!("{cancel:?}").contains("cancelled: false"));
+        let opts = RunOptions::new().concurrency(2).cancel(cancel.clone());
+        assert!(format!("{opts:?}").contains("concurrency: Some(2)"));
+        let sopts = ShellOptions::new().cancel(&cancel).tag(true);
+        assert!(format!("{sopts:?}").contains("tag: true"));
+
+        // 1. `machine fmt --check` checks layout without modifying the file.
+        let messy = dir.join("messy.machine");
+        let original = "top -> @ok\n    run:()\n        @ok -> ^@ok\n";
+        fs::write(&messy, original).unwrap();
+        let checked = machine_bin(&["fmt", "--check", messy.to_str().unwrap()], None);
+        assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+        assert!(
+            String::from_utf8_lossy(&checked.stdout).contains("messy.machine"),
+            "{checked:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&messy).unwrap(),
+            original,
+            "`fmt --check` must not modify files"
+        );
+        // Format in place, then `--check` exits 0 with no output.
+        let fixed = machine_bin(&["fmt", messy.to_str().unwrap()], None);
+        assert_eq!(fixed.status.code(), Some(1), "{fixed:?}");
+        let recheck = machine_bin(&["fmt", "--check", messy.to_str().unwrap()], None);
+        assert_eq!(recheck.status.code(), Some(0), "{recheck:?}");
+        assert!(recheck.stdout.is_empty(), "{recheck:?}");
+
+        // 2. `machine check --json` emits structured JSON for ok, check errors, and parse errors.
+        let entry_ok = format!("entry={}", messy.display());
+        let ok_json = machine_bin(&["check", "--json", &entry_ok], None);
+        assert_eq!(ok_json.status.code(), Some(0), "{ok_json:?}");
+        let parsed_ok: serde_json::Value = serde_json::from_slice(&ok_json.stdout).unwrap();
+        assert_eq!(parsed_ok, serde_json::json!([]));
+
+        let bad_type = dir.join("bad_type.machine");
+        fs::write(&bad_type, "top -> @ok\n  run: $ true\n    @ok -> ^@ok\n").unwrap();
+        let entry_bad = format!("entry={}", bad_type.display());
+        let bad_json = machine_bin(&["check", "--json", &entry_bad], None);
+        assert_eq!(bad_json.status.code(), Some(1), "{bad_json:?}");
+        let parsed_bad: Vec<machine::Diagnostic> =
+            serde_json::from_slice(&bad_json.stdout).unwrap();
+        assert_eq!(parsed_bad.len(), 1, "{parsed_bad:?}");
+        assert!(parsed_bad[0].message.contains("no arm takes"));
+        assert_eq!(parsed_bad[0].line, Some(2));
+
+        let bad_parse = dir.join("bad_parse.machine");
+        fs::write(&bad_parse, "top = (\n").unwrap();
+        let entry_parse = format!("entry={}", bad_parse.display());
+        let parse_json = machine_bin(&["check", "--json", &entry_parse], None);
+        assert_eq!(parse_json.status.code(), Some(1), "{parse_json:?}");
+        let parsed_err: Vec<machine::Diagnostic> =
+            serde_json::from_slice(&parse_json.stdout).unwrap();
+        assert_eq!(parsed_err.len(), 1, "{parsed_err:?}");
+        assert_eq!(parsed_err[0].line, Some(1));
+
+        // 3. `SIGTERM` on a saved run persists the last consistent position so
+        //    `machine resume` picks up at state 2 without re-running state 1.
+        #[cfg(unix)]
+        {
+            let step1_count = dir.join("step1.count");
+            let step2_pid = dir.join("step2.pid");
+            let step2_allow = dir.join("step2.allow");
+            let save = dir.join("interrupted.json");
+            let flow = dir.join("checkpoint.machine");
+            fs::write(
+                &flow,
+                format!(
+                    r#"flow -> @ok | @fail
+  first: $ count=$(cat "{c}" 2>/dev/null || echo 0); echo $((count + 1)) > "{c}"
+    @ok                         -> second
+    @fail                       -> ^@fail
+  second: $ if [ ! -f "{allow}" ]; then echo $$ > "{pid}"; sleep 30; fi
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+"#,
+                    c = step1_count.display(),
+                    allow = step2_allow.display(),
+                    pid = step2_pid.display(),
+                ),
+            )
+            .unwrap();
+            let entry = format!("entry={}", flow.display());
+            let save_arg = format!("save={}", save.display());
+            let child = Command::new(env!("CARGO_BIN_EXE_machine"))
+                .args(["run", &entry, &save_arg, "show=false"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _sub = wait_for_pid(&step2_pid);
+            let bin_pid = i32::try_from(child.id()).unwrap();
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                kill(bin_pid, 15);
+            }
+            let interrupted = child.wait_with_output().unwrap();
+            assert_eq!(interrupted.status.code(), Some(128 + 15), "{interrupted:?}");
+            assert!(
+                save.exists(),
+                "SIGTERM should persist checkpoint to {save:?}"
+            );
+
+            // Allow step 2 to succeed on resume; step 1 must NOT run a second time.
+            fs::write(&step2_allow, "go\n").unwrap();
+            let resumed = machine_bin(&["resume", save.to_str().unwrap()], None);
+            assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+            assert_eq!(fs::read_to_string(&step1_count).unwrap().trim(), "1");
+            assert!(
+                String::from_utf8_lossy(&resumed.stdout).contains(r#"{"ended":"@ok"}"#),
+                "{resumed:?}"
+            );
+        }
     }
 }

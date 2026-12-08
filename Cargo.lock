@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "clic"
-version = "1.1.0"
-source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
+version = "2.0.0"
+source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 dependencies = [
  "clic-derive",
  "toml",
@@ -13,8 +13,8 @@ dependencies = [
 
 [[package]]
 name = "clic-derive"
-version = "1.1.0"
-source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v1.1.0#950d0582ade30d2b79e226d8c74963ee783db533"
+version = "2.0.0"
+source = "git+ssh://git@github.com/gleize-genesis-ai/clic.git?tag=v2.0.0#2e0b839d38283c3588ec701ec6279f6776eb9c56"
 
 [[package]]
 name = "equivalent"
