@@ -11,7 +11,7 @@ use crate::syntax::{
     Argument, Body, Definition, Head, MachineDefinition, Parameter, Place, Rename, Step as Written,
     Target, Term,
 };
-use crate::types::{Shape, Space, Ty, TypedPat, ty_fits, unify_ty};
+use crate::types::{Shape, Space, Ty, TypedPat, infer_space, infer_ty, ty_fits, unify_ty};
 use crate::value::{Expr, Pat, Val};
 
 use super::{
@@ -305,6 +305,8 @@ impl<'p> Expanding<'p> {
                             values: BTreeMap::new(),
                             machines: BTreeMap::new(),
                             inner: BTreeMap::new(),
+                            declared_type_params: BTreeMap::new(),
+                            concrete_type_params: BTreeMap::new(),
                         };
                         let renames = arguments
                             .iter()
@@ -491,6 +493,7 @@ impl<'p> Expanding<'p> {
             }
         };
         let mut callee = self.callee_scope(theirs, machine, around);
+        let mut subst: BTreeMap<String, Space> = BTreeMap::new();
         let mut values = values.into_iter();
         for parameter in &machine.parameters {
             match parameter {
@@ -501,12 +504,12 @@ impl<'p> Expanding<'p> {
                     place,
                 } => {
                     let ty = match ty {
-                        Some(ty) => self.value_type(ty, theirs),
+                        Some(ty) => self.value_type(ty, theirs, &callee.declared_type_params),
                         None => Ty::Text,
                     };
                     let known = match values.next() {
                         Some(known) => {
-                            if !ty_fits(&known.ty, &ty) {
+                            if !infer_ty(&known.ty, &ty, &mut subst) {
                                 self.refuse(
                                     module,
                                     *place,
@@ -554,16 +557,18 @@ impl<'p> Expanding<'p> {
                     place,
                 } => {
                     self.here = *place;
-                    let takes: Vec<Ty> =
-                        takes.iter().map(|ty| self.value_type(ty, theirs)).collect();
-                    let ends = self.space(ends, theirs);
+                    let takes: Vec<Ty> = takes
+                        .iter()
+                        .map(|ty| self.value_type(ty, theirs, &callee.declared_type_params))
+                        .collect();
+                    let ends = self.space(ends, theirs, &callee.declared_type_params);
                     let origin = (theirs, machine.name.clone(), parameter.clone());
                     self.origins.insert(origin.clone(), *place);
                     let taken = Given::Term {
                         term: default,
                         scope: Rc::new(callee.clone()),
                     };
-                    self.fits(&taken, &takes, &ends, parameter, theirs, *place);
+                    self.fits(&taken, &takes, &ends, &mut subst, parameter, theirs, *place);
                     callee.machines.insert(
                         parameter.clone(),
                         Taken {
@@ -590,6 +595,12 @@ impl<'p> Expanding<'p> {
                 }
             }
         }
+        for tp in &machine.type_parameters {
+            let concrete = subst.remove(&tp.name).unwrap_or_default();
+            callee
+                .concrete_type_params
+                .insert(tp.name.clone(), concrete);
+        }
         self.plan_body(
             callee,
             theirs,
@@ -606,14 +617,16 @@ impl<'p> Expanding<'p> {
     /// The scope of a machine called: its file, and what the machine around
     /// it sees for one written inside another.
     fn callee_scope(
-        &self,
+        &mut self,
         module: usize,
         machine: &'p MachineDefinition,
         around: Option<Rc<Scope<'p>>>,
     ) -> Scope<'p> {
+        let declared_type_params = self.declared_type_params(module, machine, around.as_deref());
         match around {
             Some(around) => Scope {
                 owner: machine.name.clone(),
+                declared_type_params,
                 ..(*around).clone()
             },
             None => Scope {
@@ -622,6 +635,8 @@ impl<'p> Expanding<'p> {
                 values: BTreeMap::new(),
                 machines: BTreeMap::new(),
                 inner: BTreeMap::new(),
+                declared_type_params,
+                concrete_type_params: BTreeMap::new(),
             },
         }
     }
@@ -845,6 +860,7 @@ impl<'p> Expanding<'p> {
             }
         }
         let mut items = Vec::new();
+        let mut subst: BTreeMap<String, Space> = BTreeMap::new();
         for parameter in &machine.parameters {
             match parameter {
                 Parameter::Value {
@@ -856,7 +872,7 @@ impl<'p> Expanding<'p> {
                     self.here = *defined;
                     self.value_name(module, *defined, name);
                     let ty = match ty {
-                        Some(ty) => self.value_type(ty, module),
+                        Some(ty) => self.value_type(ty, module, &callee.declared_type_params),
                         None => Ty::Text,
                     };
                     let origin = (module, machine.name.clone(), name.clone());
@@ -883,7 +899,7 @@ impl<'p> Expanding<'p> {
                                 Expr::Missing(name.clone())
                             } else {
                                 let known = self.value(term, caller, place)?;
-                                if !ty_fits(&known.ty, &ty) {
+                                if !infer_ty(&known.ty, &ty, &mut subst) {
                                     let shown = shown_term(term);
                                     self.refuse(
                                         here,
@@ -952,9 +968,11 @@ impl<'p> Expanding<'p> {
                     place: defined,
                 } => {
                     self.here = *defined;
-                    let takes: Vec<Ty> =
-                        takes.iter().map(|ty| self.value_type(ty, module)).collect();
-                    let ends = self.space(ends, module);
+                    let takes: Vec<Ty> = takes
+                        .iter()
+                        .map(|ty| self.value_type(ty, module, &callee.declared_type_params))
+                        .collect();
+                    let ends = self.space(ends, module, &callee.declared_type_params);
                     let origin = (module, machine.name.clone(), name.clone());
                     self.origins.insert(origin.clone(), *defined);
                     let taken = match given.get(name) {
@@ -990,7 +1008,7 @@ impl<'p> Expanding<'p> {
                             }
                         },
                     };
-                    self.fits(&taken, &takes, &ends, name, here, place);
+                    self.fits(&taken, &takes, &ends, &mut subst, name, here, place);
                     callee.machines.insert(
                         name.clone(),
                         Taken {
@@ -1003,23 +1021,33 @@ impl<'p> Expanding<'p> {
                 }
             }
         }
+        for tp in &machine.type_parameters {
+            let concrete = subst.remove(&tp.name).unwrap_or_default();
+            callee
+                .concrete_type_params
+                .insert(tp.name.clone(), concrete);
+        }
         Some((items, renames))
     }
 
-    /// Checks that a machine given fits the parameter it is given for.
+    /// Checks that a machine given fits the parameter it is given for,
+    /// recording any inferred outcome type-variable bindings into `subst`.
+    #[allow(clippy::too_many_arguments)]
     fn fits(
         &mut self,
         given: &Given<'p>,
         takes: &[Ty],
         ends: &Space,
+        subst: &mut BTreeMap<String, Space>,
         name: &str,
         module: usize,
         place: Place,
     ) {
+        let effective_takes: Vec<Ty> = takes.iter().map(|ty| ty.substitute(subst)).collect();
         let (space, shown) = match given {
             Given::Term { term, scope } => {
                 let scope = (**scope).clone();
-                let values: Vec<Known> = takes
+                let values: Vec<Known> = effective_takes
                     .iter()
                     .map(|ty| Known {
                         expr: Expr::Missing("?".into()),
@@ -1045,8 +1073,8 @@ impl<'p> Expanding<'p> {
                 body,
                 scope,
             } => {
-                if parameters.len() != takes.len() {
-                    let types: Vec<String> = takes.iter().map(Ty::to_string).collect();
+                if parameters.len() != effective_takes.len() {
+                    let types: Vec<String> = effective_takes.iter().map(Ty::to_string).collect();
                     self.refuse(
                         module,
                         place,
@@ -1058,7 +1086,7 @@ impl<'p> Expanding<'p> {
                     );
                 }
                 let mut inside = (**scope).clone();
-                for (parameter, ty) in parameters.iter().zip(takes) {
+                for (parameter, ty) in parameters.iter().zip(&effective_takes) {
                     inside.values.insert(
                         parameter.clone(),
                         Known {
@@ -1073,7 +1101,7 @@ impl<'p> Expanding<'p> {
             }
             Given::Open { .. } => return,
         };
-        if let Some(outside) = space.outside(ends).first() {
+        if let Some(outside) = infer_space(&space, ends, subst).first() {
             self.refuse(
                 module,
                 place,
@@ -1152,7 +1180,7 @@ impl<'p> Expanding<'p> {
             for parameter in &state.parameters {
                 if let Parameter::Value { name, ty, .. } = parameter {
                     let ty = match ty {
-                        Some(ty) => self.value_type(ty, module),
+                        Some(ty) => self.value_type(ty, module, &scope.declared_type_params),
                         None => Ty::Text,
                     };
                     seen.values.insert(
@@ -1194,7 +1222,13 @@ impl<'p> Expanding<'p> {
                     .map(|pattern| {
                         let mut names = BTreeSet::new();
                         let mut typed = BTreeMap::new();
-                        let pat = self.pattern(pattern, module, &mut names, &mut typed);
+                        let pat = self.pattern(
+                            pattern,
+                            module,
+                            &scope.declared_type_params,
+                            &mut names,
+                            &mut typed,
+                        );
                         (pat, typed)
                     })
                     .collect();
@@ -1263,6 +1297,7 @@ impl<'p> Expanding<'p> {
         self.used = saved_used;
         self.origins = saved_origins;
         self.wrong = saved_wrong;
+        let produced = produced.substitute(&scope.concrete_type_params);
         (!produced.is_empty()).then_some(produced)
     }
 
@@ -1273,7 +1308,9 @@ impl<'p> Expanding<'p> {
             Callee::Machine {
                 module, machine, ..
             } => match (&machine.ends, &machine.body) {
-                (Some(ends), _) => self.space(ends, *module),
+                (Some(ends), _) => self
+                    .space(ends, *module, &run.scope.declared_type_params)
+                    .substitute(&run.scope.concrete_type_params),
                 (None, Body::Step(Written::Command(_) | Written::Arguments(_))) => Space::command(),
                 (None, Body::Step(Written::Wait { .. })) => Space::wait(),
                 (None, Body::Step(Written::Data(_))) => Space::of(vec![Shape::Anything]),

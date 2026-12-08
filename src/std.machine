@@ -3,7 +3,7 @@
 # Runs `jobs`, machines side by side. Succeeds with the list of their
 # outcomes when every one succeeds; otherwise ends with the first failure
 # in the order written, as it is.
-all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+all<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> @ok([Ok]) | Err
   run: jobs
     [..., @fail as F, ...]      -> ^F
     [...] as OKS                -> ^@ok(OKS)
@@ -11,7 +11,7 @@ all(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
 # Runs `jobs` side by side. Ends with the first success in the order
 # written, as it is; fails with the list of every failure when none
 # succeeds.
-any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+any<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> Ok | @fail([Err])
   run: jobs
     [..., @ok as W, ...]        -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
@@ -19,14 +19,42 @@ any(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
 # Runs `jobs` side by side, cancelling the remaining branches as soon as any
 # branch fails. Succeeds with the list of their outcomes when every one
 # succeeds.
-fail-fast(jobs: [@ok(...) | @fail(...)]) -> @ok([@ok(...)]) | @fail(...)
+fail-fast<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> @ok([Ok]) | Err
   run: jobs
     ![..., @fail as F, ...]     -> ^F
     [...] as OKS                -> ^@ok(OKS)
 
 # Runs `jobs` side by side, cancelling the remaining branches as soon as any
 # branch succeeds. Fails with the list of every failure when none succeeds.
-race(jobs: [@ok(...) | @fail(...)]) -> @ok(...) | @fail([@fail(...)])
+race<Ok: @ok(...), Err: @fail(...)>(jobs: [Ok | Err]) -> Ok | @fail([Err])
   run: jobs
     ![..., @ok as W, ...]       -> ^W
     [...] as FAILS              -> ^@fail(FAILS)
+
+# Runs `job`, retrying on `@fail` up to `RETRIES` times (1 initial try plus
+# `RETRIES` retries). Preserves the exact non-`@fail` outcome or the last
+# failure once retries are exhausted.
+retry<Out>(job: Out, RETRIES: Number = 2) -> Out
+  try: job
+    @fail as F                  -> again(F)
+    * as R                      -> ^R
+  again(LAST: Out)[RETRIES]: ()
+    @ok                         -> try
+    @exhausted                  -> ^LAST
+
+# Runs `first`; if it fails, runs `second` instead. Preserves the exact
+# success outcomes of both and the non-success outcomes of `second`.
+fallback<Ok: @ok(...), Rest>(first: Ok | @fail(...), second: Ok | Rest) -> Ok | Rest
+  first: first
+    @ok as W                    -> ^W
+    @fail                       -> second
+  second: second
+    * as R                      -> ^R
+
+# Runs `body`, then always runs `cleanup` regardless of how `body` ended,
+# returning `body`'s exact outcome.
+with-cleanup<Out, Clean>(body: Out, cleanup: Clean) -> Out
+  run: body
+    * as R                      -> clean(R)
+  clean(RESULT: Out): cleanup
+    *                           -> ^RESULT
