@@ -229,3 +229,83 @@ flow(TARGET) -> @ok(...) | @fail(Text)
         parse_err
     );
 }
+
+#[test]
+fn deserialized_corrupt_flat_and_position_never_panic() {
+    // 1. Missing `start` state in a hand-edited `Flat` JSON.
+    let missing_start: Flat = serde_json::from_value(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "machine": "broken",
+        "start": "ghost",
+        "states": {
+            "^@ok": { "end": {} }
+        }
+    }))
+    .unwrap();
+    let diags = missing_start.check();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("start state `ghost` does not exist")),
+        "{diags:?}"
+    );
+    assert!(missing_start.start().is_err());
+    let exp = missing_start.explore();
+    assert!(!exp.refused.is_empty(), "{exp:?}");
+    let _ = missing_start.graph();
+
+    // 2. Dangling arm target in a hand-edited `Flat` JSON.
+    let dangling_target: Flat = serde_json::from_value(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "machine": "dangling",
+        "start": "a",
+        "states": {
+            "a": {
+                "work": { "data": { "other": 1 } },
+                "arms": [{
+                    "patterns": [{ "anything": {} }],
+                    "written": "*",
+                    "to": { "enter": { "state": "missing-state" } }
+                }]
+            }
+        }
+    }))
+    .unwrap();
+    let diags = dangling_target.check();
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("refers to unknown state `missing-state`")),
+        "{diags:?}"
+    );
+    let pos = dangling_target.start().unwrap();
+    assert!(dangling_target.next(&pos, "a", &Val::ok()).is_err());
+
+    // 3. Mismatched `Position` state and mismatched `Parallel` branch count.
+    let src = "use std: all\na = $ true\nb = $ true\ntop = all(a & b)\n";
+    let flat = Program::of(parse(src).unwrap(), &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("top"), &BTreeMap::new())
+        .unwrap();
+
+    let bad_state_pos: Position = serde_json::from_value(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "state": "nonexistent"
+    }))
+    .unwrap();
+    assert!(flat.validate_position(&bad_state_pos).is_err());
+    assert_eq!(flat.at(&bad_state_pos), At::Pending(Vec::new()));
+    assert!(
+        flat.next(&bad_state_pos, "nonexistent", &Val::ok())
+            .is_err()
+    );
+
+    let bad_branches_pos: Position = serde_json::from_value(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "state": "run",
+        "branches": []
+    }))
+    .unwrap();
+    assert!(flat.validate_position(&bad_branches_pos).is_err());
+    assert!(flat.next(&bad_branches_pos, "run/a", &Val::ok()).is_err());
+}

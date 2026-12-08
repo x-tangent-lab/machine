@@ -48,6 +48,13 @@ jobs:
       - name: Check the pure core on wasm32
         run: cargo check --locked --no-default-features --target wasm32-unknown-unknown
 
+      - name: Check rustdoc with warnings refused
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --locked --no-deps
+          cargo doc --locked --no-deps --no-default-features
+
       - name: Run the tests, with the examples in code of the README
         run: |
           cargo test --locked

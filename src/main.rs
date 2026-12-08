@@ -78,7 +78,11 @@ struct Cli {
 #[derive(Clic)]
 enum Command {
     /// Check the flat machine (or every top-level machine and type when `start` is omitted).
-    Check,
+    Check {
+        /// Print diagnostics as a JSON array on standard output.
+        #[clic(default)]
+        json: bool,
+    },
     /// Explore every path of the flat machine and print JSON lines.
     Explore,
     /// Print the flat machine as versioned JSON (`schema_version = 1`).
@@ -94,9 +98,12 @@ enum Command {
         #[clic(positional)]
         file: PathBuf,
     },
-    /// Format machine files and folders in place.
+    /// Format machine files and folders in place (or verify layout with `--check`).
     #[clic(no_config)]
     Fmt {
+        /// Check layout without rewriting files; exit 1 if any file would change.
+        #[clic(default)]
+        check: bool,
         /// Machine files or folders to format.
         #[clic(positional, non_empty)]
         files: Vec<PathBuf>,
@@ -122,10 +129,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let status = match &cli.command {
         Command::Resume { file } => resume(file),
-        Command::Fmt { files } => formatted(files),
-        Command::Check | Command::Explore | Command::Flatten | Command::Graph | Command::Run => {
-            dispatch(&cli)
-        }
+        Command::Fmt { check, files } => formatted(files, *check),
+        Command::Check { .. }
+        | Command::Explore
+        | Command::Flatten
+        | Command::Graph
+        | Command::Run => dispatch(&cli),
     };
     ExitCode::from(status.unwrap_or_else(|error: Box<dyn Error>| {
         eprintln!("machine: {error}");
@@ -142,17 +151,29 @@ fn dispatch(cli: &Cli) -> Result<u8, Box<dyn Error>> {
     if let Some(path) = env::var_os("MACHINE_PATH") {
         roots.extend(env::split_paths(&path));
     }
+    let check_json = matches!(cli.command, Command::Check { json: true });
     let program = match Program::load(entry, &roots) {
         Ok(program) => program,
-        Err(wrong) => return Ok(said(&wrong.0)),
+        Err(wrong) => {
+            return if check_json {
+                report_json(&wrong.0)
+            } else {
+                Ok(said(&wrong.0))
+            };
+        }
     };
     let arguments: BTreeMap<String, Val> = cli
         .arg
         .iter()
         .map(|(name, value)| (name.clone(), value.0.clone()))
         .collect();
-    if matches!(cli.command, Command::Check) {
-        return Ok(said(&program.check(cli.start.as_deref(), &arguments)));
+    if let Command::Check { json } = cli.command {
+        let diagnostics = program.check(cli.start.as_deref(), &arguments);
+        return if json {
+            report_json(&diagnostics)
+        } else {
+            Ok(said(&diagnostics))
+        };
     }
     Ok(match program.flatten(cli.start.as_deref(), &arguments) {
         Ok(flat) => act(&cli.command, &flat, cli)?,
@@ -160,12 +181,20 @@ fn dispatch(cli: &Cli) -> Result<u8, Box<dyn Error>> {
     })
 }
 
+fn report_json(diagnostics: &[machine::Diagnostic]) -> Result<u8, Box<dyn Error>> {
+    let mut printed = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut printed, diagnostics)?;
+    writeln!(printed)?;
+    Ok(u8::from(!diagnostics.is_empty()))
+}
+
 /// Writes each machine file it is given, or that a folder it is given
-/// holds, in its layout, and prints the name of each one it changed. Each
-/// file is laid out before any is written, and one that cannot be read or
-/// laid out is said with its name, and left as it is. It ends with 1 when
-/// it changed a file, so that a check can tell a file out of its layout.
-fn formatted(given: &[PathBuf]) -> Result<u8, Box<dyn Error>> {
+/// holds, in its layout, and prints the name of each one it changed (or,
+/// with `check_only`, checks layout without rewriting files). Each file is
+/// laid out before any is written, and one that cannot be read or laid out
+/// is said with its name, and left as it is. It ends with 1 when any file
+/// changed (or would change) or failed.
+fn formatted(given: &[PathBuf], check_only: bool) -> Result<u8, Box<dyn Error>> {
     let mut files = Vec::new();
     let mut wrong = Vec::new();
     for given in given.iter().map(PathBuf::as_path) {
@@ -204,7 +233,9 @@ fn formatted(given: &[PathBuf]) -> Result<u8, Box<dyn Error>> {
         }
     }
     for (file, written) in &laid {
-        fs::write(file, written)?;
+        if !check_only {
+            fs::write(file, written)?;
+        }
         println!("{}", file.display());
     }
     if !wrong.is_empty() {
@@ -351,7 +382,7 @@ fn argument(value: &Value) -> Val {
 /// end with.
 fn act(command: &Command, flat: &Flat, cli: &Cli) -> Result<u8, Box<dyn Error>> {
     match command {
-        Command::Check => Ok(said(&flat.check())),
+        Command::Check { .. } => Ok(said(&flat.check())),
         Command::Explore => {
             let found = flat.explore();
             #[derive(Serialize)]
@@ -592,10 +623,8 @@ fn go(
     let wake_answers = Arc::clone(&answers);
     let sig_guard =
         signals::Guard::install(cancel.clone(), Arc::new(move || wake_answers.cancel()));
-    let options = RunOptions {
-        concurrency,
-        cancel: Some(cancel),
-    };
+    let mut options = RunOptions::new().cancel(cancel);
+    options.concurrency = concurrency;
     let waits = Mutex::new(waits);
     let timeout = || Val::outcome(Head::Timeout, Vec::new());
     // A reader that has left misses what it would have read: the run goes
@@ -608,11 +637,7 @@ fn go(
             let _ = print(&json!({ "start": state }));
             let outcome = running.shell_with(
                 task,
-                &ShellOptions {
-                    cancel: Some(&ctx.cancel),
-                    tag: ctx.concurrent,
-                    on_output: None,
-                },
+                &ShellOptions::new().cancel(&ctx.cancel).tag(ctx.concurrent),
             );
             if !ctx.cancel.is_cancelled() {
                 let _ = print(&Done {
@@ -672,7 +697,21 @@ fn go(
     // or an answer that no arm takes, is said as what is wrong.
     let ran = match ran {
         Ok(ran) => ran,
-        Err(Stopped::Cancelled(_)) => {
+        Err(Stopped::Cancelled(position)) => {
+            if let Some(kept) = kept {
+                let waits = waits.into_inner().unwrap_or_else(PoisonError::into_inner);
+                kept.keep(&Saved {
+                    schema_version: machine::SCHEMA_VERSION,
+                    machine: flat.clone(),
+                    answer: answer.map(str::to_owned),
+                    running: running.clone(),
+                    concurrency,
+                    run: Progress::Waiting {
+                        position: *position,
+                        waits,
+                    },
+                })?;
+            }
             let code = caught_signal.map_or(1, |sig| (128 + sig) as u8);
             return Ok(code);
         }
@@ -688,6 +727,7 @@ fn go(
             let waits = waits.into_inner().unwrap_or_else(PoisonError::into_inner);
             (Progress::Waiting { position, waits }, SAVED)
         }
+        other => return Err(format!("unexpected run outcome: {other:?}").into()),
     };
     if let Some(kept) = kept {
         let machine = flat.clone();
