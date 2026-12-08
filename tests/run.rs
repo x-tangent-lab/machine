@@ -963,7 +963,10 @@ url = "https://example.test/7"
         assert_eq!(help.status.code(), Some(0), "{help:?}");
         let ver = machine_bin(&["--version"], None);
         assert_eq!(ver.status.code(), Some(0), "{ver:?}");
-        assert!(String::from_utf8_lossy(&ver.stdout).contains("machine 0.2.0"));
+        assert!(
+            String::from_utf8_lossy(&ver.stdout)
+                .contains(concat!("machine ", env!("CARGO_PKG_VERSION")))
+        );
         let missing_entry = machine_bin(&["check"], None);
         assert_eq!(missing_entry.status.code(), Some(2), "{missing_entry:?}");
         let bad_flag = machine_bin(&["run", "--not-a-flag"], None);
