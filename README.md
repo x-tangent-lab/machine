@@ -6,8 +6,8 @@ Describe state machines in a language of their own, load them into one flat mach
 
 - Write machines in files of the machine language. A file is a module and a folder a namespace: a file imports machines and types by name, renamed or not, or a module whole. Modules are found from the folder of the entry, then under roots, and the standard library ships with the command.
 - A machine is a function: its header names its parameters, values or machines with their types, and every outcome it ends with. Then comes one step, or states. A state is a function too: it sees its machine's parameters and its own, and an arm that leads to it gives it its own. A machine can be written inside another, and `^^` ends both.
-- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with an optional limit, a call of a machine, machines side by side (optionally with `<` static DAG dependencies and explicit `label: expr` names), machines one after the other, items that run a machine once for each, or `()`.
-- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side end with the list of their outcomes, which `all`, `any`, `fail-fast` and `race` of the standard library join.
+- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with an optional limit, a call of a machine, machines side by side (optionally with `<` static DAG dependencies and explicit `label: expr` names), dynamic fan-out over a runtime list (`term for X in XS`), machines one after the other, items that run a machine once for each, or `()`.
+- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side and `for` fan-outs end with the list of their outcomes, which polymorphic combinators (`all`, `any`, `fail-fast`, `race`) of the standard library join alongside `retry`, `fallback` and `with-cleanup`.
 - Arms match outcomes against patterns, and the first that matches wins: literals, names that take values, `*` for any one value, `...` for any number, names with a type that read JSON, `as` for a whole outcome, lists, `!` early-exit arms on parallel states, and alternatives.
 - Types: text, signed 64-bit numbers, lists, records, named outcome types, and the types of machines. A call takes its arguments as Python does: by position, then by name, with defaults.
 - Give values to work: a command finds them in its environment, `{{!NAME}}` pastes one into a command line on purpose, and `{{NAME}}` fills text, argument lists, data (emitting native JSON types for standalone `"{{NAME}}"` slots) and what a wait is about.
@@ -44,7 +44,7 @@ See [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) f
 ## What it does not do
 
 - Know what data means, or what a wait is for. Both are for the caller.
-- Build a machine during a run. Every state and arm is known when the files load: a list that a run finds never becomes items.
+- Build arbitrary new machines during a run. Every state graph and arm is known and verified when the files load (dynamic fan-out instantiates a statically checked body per element of a runtime list).
 - Let machines side by side tell each other anything.
 
 ## The language
@@ -60,6 +60,7 @@ A file holds imports, then types and machines:
 | `ask(TITLE)[5]: ? "Create {{TICKET}}?" 7d` | a state with a parameter and a cap: a wait of seven days at most |
 | `run[3] TIMEOUT: $ cargo test` | a work state with a visit cap and a time limit (literal `10m` or parameter `TIMEOUT`) |
 | `a & b & c < a & e2e: run < (a, b)` | a static DAG in a parallel list (`c` waits for `a`, `e2e` waits for `a` and `b`) |
+| `fail-fast(deploy(T) for T in TARGETS)` | dynamic parallel fan-out over a runtime list (`[]` when empty), composable with `std` combinators |
 | `![..., @fail as F, ...] -> ^F` | an early-exit arm on a parallel state: exits as soon as any branch fails and cancels the rest |
 | `@fail(3, NOTES, *) -> address(NOTES)` | an arm: what a failure with exit status 3 printed, given to a state |
 | `@ok(PR: Pr, *) -> ^@ok(exists, PR)` | an arm that reads JSON into a record, and ends the machine with it |

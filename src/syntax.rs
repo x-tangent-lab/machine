@@ -271,6 +271,14 @@ pub enum Term {
         after: Vec<String>,
         place: Place,
     },
+    /// `deploy(T) for T in TARGETS`: runs `body` once per element of `list`
+    /// side by side, binding each element to `item`, ending with `[Out]`.
+    ForEach {
+        body: Box<Term>,
+        item: String,
+        list: Box<Term>,
+        place: Place,
+    },
     /// `PR`, `PR.number`: a value, or one of its fields.
     Value {
         name: String,

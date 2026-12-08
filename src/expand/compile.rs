@@ -14,9 +14,10 @@ use crate::types::{FieldTy, Fields, Shape, Space, Ty, TypedPat, ty_fits, unify_t
 use crate::value::{Expr, Pat, PatField, Val};
 use crate::{Branch, Call, Does, Flat, Rule, To, WHOLE};
 
+use super::plan::plan_label;
 use super::{
-    Callee, Expanding, Inner, Known, Level, Plan, Run, Scope, Then, a_ty, has_machine_params,
-    literal_value, parameter_name, plain,
+    Callee, Expanding, ForEachPlan, Inner, Known, Level, Plan, Run, Scope, Then, a_ty,
+    has_machine_params, literal_value, parameter_name, plain,
 };
 
 impl<'p> Expanding<'p> {
@@ -232,6 +233,10 @@ impl<'p> Expanding<'p> {
                     run.name = name;
                     self.compile_run(*run, prefix, then, within, ends)
                 }
+                Plan::ForEach(fe) => {
+                    let state_name = format!("{prefix}{name}");
+                    self.compile_for_each(fe, &state_name, then, within, module, label_place, ends)
+                }
                 Plan::Named {
                     explicit: false,
                     plan: inner,
@@ -265,6 +270,14 @@ impl<'p> Expanding<'p> {
                         self.refuse(module, place, "in a sequence, a list side by side is not a success: join it with all or any");
                         continue;
                     }
+                    if matches!(plan, Plan::ForEach(_)) {
+                        self.refuse(
+                            module,
+                            place,
+                            "in a sequence, a `for` list is not a success: join it with all or any",
+                        );
+                        continue;
+                    }
                     let then = match &next {
                         None => then.clone(),
                         Some(ok) => Then::Next {
@@ -295,7 +308,88 @@ impl<'p> Expanding<'p> {
                 self.refuse(module, place, "a list side by side stands where one machine is expected: join it with all or any");
                 (then.to(Expr::Known(Val::ok()), ends), Space::default())
             }
+            Plan::ForEach(fe) => {
+                let state_name = format!("{prefix}for-{}", fe.item);
+                let for_place = fe.place;
+                self.compile_for_each(fe, &state_name, then, within, module, for_place, ends)
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_for_each(
+        &mut self,
+        fe: ForEachPlan<'p>,
+        state_name: &str,
+        then: &Then,
+        within: &[Call],
+        module: usize,
+        place: Place,
+        ends: &mut BTreeSet<String>,
+    ) -> (To, Space) {
+        let (does, space) = self.for_each(fe, module, place);
+        let mut step = plain(does);
+        step.arms = then.arms(ends);
+        step.within = within.to_vec();
+        self.keep(state_name, step, module, place);
+        (
+            To::Enter {
+                state: state_name.to_owned(),
+                binds: Vec::new(),
+            },
+            space,
+        )
+    }
+
+    /// Compiles a dynamic `for` comprehension into a `Does::ForEach` state
+    /// body `Flat` and its `[BodySpace]` outcome space.
+    pub(super) fn for_each(
+        &mut self,
+        fe: ForEachPlan<'p>,
+        module: usize,
+        place: Place,
+    ) -> (Does, Space) {
+        let body_name = plan_label(&fe.body).to_owned();
+        self.flats.push(BTreeMap::new());
+        let mut ends = BTreeSet::new();
+        let then = Then::End("^".into());
+        let (start, body_space) = match *fe.body {
+            Plan::Side(_) => {
+                let (does, space) = self.parallel(*fe.body, "", module, place);
+                let mut step = plain(does);
+                step.arms = then.arms(&mut ends);
+                self.keep("parallel", step, module, place);
+                ("parallel".to_owned(), space)
+            }
+            body => {
+                let (to, space) = self.compile(body, "", &then, &[], module, place, &mut ends);
+                let start = match to {
+                    To::Enter { state, binds } if binds.is_empty() => state,
+                    to => {
+                        self.keep("body", plain(Does::Call { start: to }), module, place);
+                        "body".to_owned()
+                    }
+                };
+                (start, space)
+            }
+        };
+        for end in ends {
+            self.keep(&end, plain(Does::End {}), module, place);
+        }
+        let states = self.flats.pop().expect("a for-each body under way");
+        (
+            Does::ForEach(Box::new(crate::ForEach {
+                items: fe.items,
+                slot: fe.slot,
+                body: Flat {
+                    machine: body_name,
+                    item: Some(fe.item),
+                    start,
+                    states,
+                },
+            })),
+            Space::of(vec![Shape::ListOf(Box::new(body_space))]),
+        )
     }
 
     /// Compiles one call: the state that holds where its outcome goes, and
@@ -962,6 +1056,7 @@ impl<'p> Expanding<'p> {
                 let step_prefix = format!("{name}/");
                 let (does, space) = match plan {
                     Plan::Side(_) => self.parallel(plan, &step_prefix, module, state.place),
+                    Plan::ForEach(fe) => self.for_each(fe, module, state.place),
                     plan => {
                         let (start, space) = self.compile(
                             plan,
@@ -1064,7 +1159,7 @@ impl<'p> Expanding<'p> {
             space.add(Space::outcome(Head::Exhausted, Vec::new()));
             reach.add(Space::outcome(Head::Exhausted, Vec::new()));
         }
-        let is_parallel = matches!(does, Does::Parallel(_)) || reach.is_list();
+        let is_parallel = matches!(does, Does::Parallel(_) | Does::ForEach(_)) || reach.is_list();
         let arms = self.arms(
             module,
             machine,
@@ -1666,7 +1761,7 @@ fn sibling_key(plan: &Plan<'_>) -> Option<String> {
                 Some(seg)
             }
         }
-        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => None,
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => None,
     }
 }
 
@@ -1674,7 +1769,7 @@ fn root_segment<'a>(plan: &'a Plan<'_>) -> Option<&'a str> {
     match plan {
         Plan::One(run) => Some(&run.name),
         Plan::Named { name, .. } => Some(name),
-        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => None,
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => None,
     }
 }
 
@@ -1755,7 +1850,7 @@ fn branch_meta(plan: &Plan<'_>, prefix: &str) -> (String, Option<String>, String
                 )
             }
         }
-        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) => {
+        Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => {
             unreachable!("anonymous branches are named before compiling")
         }
     }

@@ -42,6 +42,7 @@ impl Flat {
             Does::Parallel(branches) => branches
                 .iter()
                 .any(|branch| !branch.after.is_empty() || branch.flat.has_dag_edges()),
+            Does::ForEach(for_each) => for_each.body.has_dag_edges(),
             _ => false,
         })
     }
@@ -133,6 +134,16 @@ impl Flat {
             }
             Does::End {} => "shape=doublecircle",
             Does::Parallel(_) => "shape=box style=bold",
+            Does::ForEach(for_each) => {
+                let item = for_each
+                    .body
+                    .item
+                    .as_deref()
+                    .or_else(|| for_each.slot.rsplit(':').next())
+                    .unwrap_or(&for_each.slot);
+                tooltip = format!("{tooltip}\nfor {item} in {}", written_expr(&for_each.items));
+                "shape=box style=bold"
+            }
             Does::Open {} => {
                 label = format!("{label}\nopen");
                 "shape=box style=dashed"
@@ -142,41 +153,70 @@ impl Flat {
         if let Some(visits) = step.visits {
             label = format!("{label}\nvisits {visits}");
         }
-        let Does::Parallel(branches) = &step.does else {
-            dot.push_str(&format!(
-                "{id} [label={} {shape} tooltip={}]\n",
-                quoted(&label),
-                quoted(&tooltip)
-            ));
-            return;
-        };
-        dot.push_str(&format!(
-            "subgraph cluster_{} {{\nlabel=\"\" style=solid\n{id} [label={} {shape} tooltip={}]\n",
-            next(ids),
-            quoted(&label),
-            quoted(&tooltip)
-        ));
-        let mut drawn: Vec<(usize, usize)> = Vec::with_capacity(branches.len());
-        for branch in branches {
-            let cluster = next(ids);
-            dot.push_str(&format!(
-                "subgraph cluster_{cluster} {{\nlabel={} style=dashed\n",
-                quoted(&named(&branch.flat.machine, &branch.flat.item))
-            ));
-            let anchor = branch.flat.draw(ids, dot);
-            dot.push_str("}\n");
-            drawn.push((cluster, anchor));
-        }
-        for (index, branch) in branches.iter().enumerate() {
-            let (to_cluster, to_anchor) = drawn[index];
-            for &dep in &branch.after {
-                let (from_cluster, from_anchor) = drawn[dep];
+        match &step.does {
+            Does::Parallel(branches) => {
                 dot.push_str(&format!(
-                    "{from_anchor} -> {to_anchor} [ltail=cluster_{from_cluster} lhead=cluster_{to_cluster} style=dotted label=\"@ok\"]\n"
+                    "subgraph cluster_{} {{\nlabel=\"\" style=solid\n{id} [label={} {shape} tooltip={}]\n",
+                    next(ids),
+                    quoted(&label),
+                    quoted(&tooltip)
+                ));
+                let mut drawn: Vec<(usize, usize)> = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    let cluster = next(ids);
+                    dot.push_str(&format!(
+                        "subgraph cluster_{cluster} {{\nlabel={} style=dashed\n",
+                        quoted(&named(&branch.flat.machine, &branch.flat.item))
+                    ));
+                    let anchor = branch.flat.draw(ids, dot);
+                    dot.push_str("}\n");
+                    drawn.push((cluster, anchor));
+                }
+                for (index, branch) in branches.iter().enumerate() {
+                    let (to_cluster, to_anchor) = drawn[index];
+                    for &dep in &branch.after {
+                        let (from_cluster, from_anchor) = drawn[dep];
+                        dot.push_str(&format!(
+                            "{from_anchor} -> {to_anchor} [ltail=cluster_{from_cluster} lhead=cluster_{to_cluster} style=dotted label=\"@ok\"]\n"
+                        ));
+                    }
+                }
+                dot.push_str("}\n");
+            }
+            Does::ForEach(for_each) => {
+                let item = for_each
+                    .body
+                    .item
+                    .as_deref()
+                    .or_else(|| for_each.slot.rsplit(':').next())
+                    .unwrap_or(&for_each.slot);
+                let cluster_label = format!(
+                    "for {item} in {}: {}",
+                    written_expr(&for_each.items),
+                    for_each.body.machine
+                );
+                dot.push_str(&format!(
+                    "subgraph cluster_{} {{\nlabel=\"\" style=solid\n{id} [label={} {shape} tooltip={}]\n",
+                    next(ids),
+                    quoted(&label),
+                    quoted(&tooltip)
+                ));
+                let inner_cluster = next(ids);
+                dot.push_str(&format!(
+                    "subgraph cluster_{inner_cluster} {{\nlabel={} style=dashed\n",
+                    quoted(&cluster_label)
+                ));
+                for_each.body.draw(ids, dot);
+                dot.push_str("}\n}\n");
+            }
+            _ => {
+                dot.push_str(&format!(
+                    "{id} [label={} {shape} tooltip={}]\n",
+                    quoted(&label),
+                    quoted(&tooltip)
                 ));
             }
         }
-        dot.push_str("}\n");
     }
 }
 

@@ -47,6 +47,9 @@ impl Flat {
                     wrong.extend(branch.flat.check());
                 }
             }
+            if let Does::ForEach(for_each) = &step.does {
+                wrong.extend(for_each.body.check());
+            }
         }
         // A cap bounds the loops through it that do not enter its call
         // again: it is cut away, its entries going where its `@exhausted`

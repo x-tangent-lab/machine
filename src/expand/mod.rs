@@ -203,6 +203,16 @@ struct SideItem<'p> {
     after: Vec<usize>,
 }
 
+/// A dynamic `for` comprehension plan: runtime list expression, slot key for
+/// each element, source loop variable name, and planned body.
+struct ForEachPlan<'p> {
+    items: Expr,
+    slot: String,
+    item: String,
+    body: Box<Plan<'p>>,
+    place: Place,
+}
+
 /// What a term runs, once parameters, machines written in place and
 /// machines of one step are seen through.
 enum Plan<'p> {
@@ -218,6 +228,7 @@ enum Plan<'p> {
         plan: Box<Plan<'p>>,
     },
     Side(Vec<SideItem<'p>>),
+    ForEach(ForEachPlan<'p>),
     Sequence(Vec<Plan<'p>>),
 }
 
@@ -410,6 +421,9 @@ impl<'p> Expanding<'p> {
                     }
                     Term::Labeled { term, .. } | Term::After { term, .. } => {
                         terms.push((term, via.clone()));
+                    }
+                    Term::ForEach { body, .. } => {
+                        terms.push((body, via.clone()));
                     }
                     Term::Name {
                         module: module_name,
@@ -783,6 +797,26 @@ impl<'p> Expanding<'p> {
                         if self.modular && !is_entry_start {
                             step.arms = then.arms(&mut ends);
                         }
+                        self.keep(&machine.name, step, entry, machine.place);
+                        (Some(machine.name.clone()), space)
+                    }
+                    Plan::ForEach(fe) => {
+                        let (does, space) = self.for_each(fe, entry, machine.place);
+                        if let Some(header) = &machine.ends {
+                            let header = self.space(header, entry, &scope.declared_type_params);
+                            if let Some(outside) = space.outside(&header).first() {
+                                self.refuse(
+                                    entry,
+                                    machine.place,
+                                    format!(
+                                        "{} can end with {outside}, which its header does not list",
+                                        machine.name
+                                    ),
+                                );
+                            }
+                        }
+                        let mut step = plain(does);
+                        step.arms = then.arms(&mut ends);
                         self.keep(&machine.name, step, entry, machine.place);
                         (Some(machine.name.clone()), space)
                     }
@@ -1819,6 +1853,7 @@ fn missing(does: &Does) -> BTreeSet<String> {
         }
         Does::Work(Work::Data(data)) => data.missing(&mut missing),
         Does::Wait(asking) => asking.about.missing(&mut missing),
+        Does::ForEach(for_each) => for_each.items.missing(&mut missing),
         _ => {}
     }
     missing

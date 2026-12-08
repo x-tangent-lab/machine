@@ -353,7 +353,9 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
         Term::Item { name, text } => format!("{name}: {}", quoted_text(text)),
         Term::Labeled { label, term, .. } => {
             let inner = match term.as_ref() {
-                Term::Side(_) | Term::Sequence(_) => format!("({})", written_term(term, false)),
+                Term::Side(_) | Term::Sequence(_) | Term::ForEach { .. } => {
+                    format!("({})", written_term(term, false))
+                }
                 _ => written_term(term, true),
             };
             format!("{label}: {inner}")
@@ -368,6 +370,19 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
             } else {
                 format!("{base} < ({})", after.join(", "))
             }
+        }
+        Term::ForEach {
+            body, item, list, ..
+        } => {
+            let inner = match body.as_ref() {
+                Term::Side(_)
+                | Term::Sequence(_)
+                | Term::ForEach { .. }
+                | Term::After { .. }
+                | Term::Labeled { .. } => format!("({})", written_term(body, false)),
+                _ => written_term(body, true),
+            };
+            format!("{inner} for {item} in {}", written_term(list, true))
         }
         Term::Value { name, field, .. } => match field {
             Some(field) => format!("{name}.{field}"),
@@ -405,6 +420,9 @@ pub(crate) fn shown_term(term: &Term) -> String {
                 format!("{} < ({})", shown_term(term), after.join(", "))
             }
         }
+        Term::ForEach {
+            body, item, list, ..
+        } => format!("{} for {item} in {}", shown_term(body), shown_term(list)),
         Term::Unit => "()".into(),
         Term::Side(each) => each.iter().map(shown_term).collect::<Vec<_>>().join(" & "),
         Term::Sequence(each) => format!(
