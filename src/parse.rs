@@ -1108,9 +1108,32 @@ impl Cursor {
         Ok(Term::Side(each))
     }
 
-    /// One term, optionally followed by `< dep` or `< (dep1, dep2)`.
+    /// One term, optionally followed by `for ITEM in LIST` and/or `< dep` or `< (dep1, dep2)`.
     fn branch(&mut self) -> Read<Term> {
-        let term = self.term()?;
+        let mut term = self.term()?;
+        while matches!(self.peek(), Some(Token::Name(word)) if word == "for") {
+            let place = self.place();
+            self.at += 1;
+            let item = self.value_name("a value name in capitals after `for`")?;
+            match self.peek() {
+                Some(Token::Name(word)) if word == "in" => {
+                    self.at += 1;
+                }
+                _ => {
+                    return self.wrong(format!(
+                        "expected `in` after `for {item}`, and {} stands here",
+                        self.here()
+                    ));
+                }
+            }
+            let list = self.term()?;
+            term = Term::ForEach {
+                body: Box::new(term),
+                item,
+                list: Box::new(list),
+                place,
+            };
+        }
         let place = self.place();
         if !self.take(&Token::Less) {
             return Ok(term);
