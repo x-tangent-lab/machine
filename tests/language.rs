@@ -763,6 +763,7 @@ fn line(doing: &Doing) -> String {
         Doing::Arguments { arguments, .. } => arguments.join(" "),
         Doing::Data(data) => data.to_string(),
         Doing::Wait { about, .. } => about.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -1710,6 +1711,7 @@ pipeline -> @ok | @fail(...)
                     pos = flat.next(&pos, &task.state, &Val::ok()).unwrap();
                 }
             }
+            _ => panic!("unexpected At variant"),
         }
     }
     // First retry fails once, succeeds on 2nd try; second retry fails twice -> @exhausted -> loops `retries`.
@@ -3730,5 +3732,57 @@ top(XS: [Text]) -> @ok | @fail(...)
             .unwrap_err()
             .message
             .contains("expected `in`")
+    );
+}
+
+#[test]
+fn unpassed_cap_parameters_flatten_check_graph_and_block_run() {
+    let src = r#"
+poll(TRIES: Number) -> @ok | @fail(done)
+  check[TRIES]: $ ./check-status
+    @ok                         -> ^@ok
+    @exhausted                  -> ^@fail(done)
+    @fail                       -> check
+"#;
+    let prog = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+
+    // Without TRIES: `flatten`, `check`, `graph`, and `explore` all succeed;
+    // `check_runnable` refuses until TRIES is provided.
+    let unpassed = prog.flatten(Some("poll"), &BTreeMap::new()).unwrap();
+    assert!(unpassed.check().is_empty());
+    assert!(unpassed.graph().contains("check"));
+    let explored = unpassed.explore();
+    assert!(explored.ends.contains_key("^@ok"), "{explored:?}");
+    assert!(explored.ends.contains_key("^@fail(done)"), "{explored:?}");
+    assert_eq!(
+        unpassed.check_runnable(),
+        Err(Stopped::Missing {
+            state: "check".into(),
+            value: "TRIES".into(),
+        })
+    );
+
+    // With concrete TRIES = 3: runnable and explores 3 retries.
+    let concrete = prog
+        .flatten(
+            Some("poll"),
+            &BTreeMap::from([("TRIES".into(), Val::Number(3))]),
+        )
+        .unwrap();
+    assert!(concrete.check().is_empty());
+    assert_eq!(concrete.check_runnable(), Ok(()));
+    assert_eq!(concrete.states()["check"].visits, Some(3));
+
+    // Overflowing i64 cap (> u32::MAX) is cleanly refused.
+    let huge = prog
+        .flatten(
+            Some("poll"),
+            &BTreeMap::from([("TRIES".into(), Val::Number(i64::from(u32::MAX) + 1))]),
+        )
+        .unwrap_err();
+    assert!(
+        huge.0.iter().any(|d| d.message.contains("1 to 4294967295")),
+        "{huge}"
     );
 }

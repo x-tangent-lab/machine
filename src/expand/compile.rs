@@ -1110,6 +1110,7 @@ impl<'p> Expanding<'p> {
                 }
             },
         };
+        let mut missing_cap: Option<String> = None;
         let visits = match &state.cap {
             None => None,
             Some(Cap::Number(number)) => match u32::try_from(*number) {
@@ -1127,12 +1128,25 @@ impl<'p> Expanding<'p> {
                 Some(Known {
                     expr: Expr::Known(Val::Number(number)),
                     ..
-                }) if number > 0 => u32::try_from(number).ok(),
+                }) if number > 0 => match u32::try_from(number) {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        self.refuse(
+                            module,
+                            state.place,
+                            format!("[{value}]: a cap is from 1 to 4294967295"),
+                        );
+                        None
+                    }
+                },
                 Some(Known {
-                    expr: Expr::Missing(_),
+                    expr: Expr::Missing(missing_name),
                     ty: Ty::Number,
                     ..
-                }) if self.modular => Some(1),
+                }) => {
+                    missing_cap = Some(missing_name);
+                    Some(1)
+                }
                 Some(Known {
                     expr: Expr::Slot(_),
                     ..
@@ -1177,6 +1191,9 @@ impl<'p> Expanding<'p> {
         );
         let mut step = plain(does);
         if let Some(missing_name) = missing_limit {
+            step.missing.insert(missing_name);
+        }
+        if let Some(missing_name) = missing_cap {
             step.missing.insert(missing_name);
         }
         if let Does::Wait(asking) = &mut step.does {
