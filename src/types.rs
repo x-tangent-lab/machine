@@ -1414,7 +1414,9 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                 .collect()
         }
         (Pat::List { fields, .. }, Shape::ListOf(each)) => {
-            if fields.iter().all(|field| *field == PatField::Rest) {
+            if fields.iter().all(|field| *field == PatField::Rest)
+                && (!fields.is_empty() || each.is_empty())
+            {
                 return Vec::new();
             }
             if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
@@ -1626,6 +1628,7 @@ impl fmt::Display for Shape {
                 let each: Vec<String> = elements.iter().map(Space::to_string).collect();
                 write!(formatter, "[{}]", each.join(", "))
             }
+            Shape::ListOf(each) if each.is_empty() => write!(formatter, "[]"),
             Shape::ListOf(each) => write!(formatter, "[{each}, ...]"),
             Shape::Var { name, .. } => write!(formatter, "{name}"),
             Shape::Anything => write!(formatter, "*"),
