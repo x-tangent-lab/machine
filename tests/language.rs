@@ -2641,3 +2641,301 @@ top -> @ok | @fail(...)
         "can never match",
     );
 }
+
+#[test]
+fn outcome_polymorphism_and_std_combinators() {
+    // 1. Standalone `check_all` on `src/std.machine` itself passes with zero diagnostics.
+    let std_module = machine::parse(include_str!("../src/std.machine")).unwrap();
+    let std_program = Program::of(std_module, &BTreeMap::new()).unwrap();
+    let std_diags = std_program.check_all(&BTreeMap::new());
+    assert!(
+        std_diags.is_empty(),
+        "std.machine diagnostics: {std_diags:?}"
+    );
+
+    // 2. `std: retry` retries on `@fail` up to `RETRIES` times, preserves custom
+    // non-`@fail` outcomes immediately, and returns the exact last failure on exhaustion.
+    let retry_flat = loaded(
+        r#"
+use std: retry
+
+push -> @ok(Text) | @fail(Number, Text) | skipped
+  upload: $ true
+    @ok("skip", *)              -> ^skipped
+    @ok(URL, *)                 -> ^@ok(URL)
+    @fail(CODE, *, ERR)         -> ^@fail(CODE, ERR)
+
+top -> @ok(Text) | @fail(Number, Text) | skipped
+  run: retry(push, RETRIES = 2)
+    @ok(URL)                    -> ^@ok(URL)
+    skipped                     -> ^skipped
+    @fail(CODE, ERR)            -> ^@fail(CODE, ERR)
+"#,
+        "top",
+        &[],
+    );
+    assert!(retry_flat.check().is_empty());
+
+    // Succeeds on 3rd attempt (1 initial try + 2 retries).
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let (out, visited) = ran(&retry_flat, |_, _, _| {
+        let turn = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if turn < 3 {
+            command("transient", turn as i64, "")
+        } else {
+            command("", 0, "https://ok.test")
+        }
+    });
+    assert_eq!(visited.len(), 3);
+    assert_eq!(
+        out,
+        Val::outcome(Head::Ok, vec![Val::Text("https://ok.test".into())])
+    );
+
+    // Exhausts retries after 3 attempts (1 + 2 retries) and returns the last failure.
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let (out, visited) = ran(&retry_flat, |_, _, _| {
+        let turn = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        command(&format!("err-{turn}"), 500 + turn as i64, "")
+    });
+    assert_eq!(visited.len(), 3);
+    assert_eq!(
+        out,
+        Val::outcome(
+            Head::Fail,
+            vec![Val::Number(503), Val::Text("err-3".into())]
+        )
+    );
+
+    // Custom non-`@fail` outcome exits immediately without retrying.
+    let (out, visited) = ran(&retry_flat, |_, _, _| command("", 0, "skip"));
+    assert_eq!(visited.len(), 1);
+    assert_eq!(out, Val::outcome(Head::Named("skipped".into()), Vec::new()));
+
+    // 3. `std: fallback` drops the first branch's `@fail` shapes from the result type,
+    // and `std: with-cleanup` always runs cleanup and preserves the body's exact outcome.
+    let composed = loaded(
+        r#"
+use std: fallback, with-cleanup
+
+primary -> @ok(Text) | @fail(Number)
+  fast: $ true
+    @ok(OUT, *)                 -> ^@ok(OUT)
+    @fail(CODE, *, *)           -> ^@fail(CODE)
+
+secondary -> @ok(Text) | @fail(Text) | manual
+  slow: $ true
+    @ok("manual", *)            -> ^manual
+    @ok(OUT, *)                 -> ^@ok(OUT)
+    @fail(*, *, ERR)            -> ^@fail(ERR)
+
+cleanup = $ true
+
+top -> @ok(Text) | @fail(Text) | manual
+  run: with-cleanup(fallback(primary, secondary), cleanup)
+    @ok(OUT)                    -> ^@ok(OUT)
+    manual                      -> ^manual
+    @fail(ERR)                  -> ^@fail(ERR)
+"#,
+        "top",
+        &[],
+    );
+    assert!(composed.check().is_empty());
+
+    // Primary fails -> secondary returns `manual` -> cleanup STILL runs -> top ends `manual`.
+    let (out, visited) = ran(&composed, |state, _, _| {
+        if state.ends_with("/fast") {
+            command("", 404, "")
+        } else if state.ends_with("/slow") {
+            command("", 0, "manual")
+        } else {
+            // Cleanup failing does not replace body's outcome.
+            command("ignored", 1, "")
+        }
+    });
+    assert_eq!(out, Val::outcome(Head::Named("manual".into()), Vec::new()));
+    assert!(
+        visited.iter().any(|(s, _)| s.ends_with("/cleanup")),
+        "{visited:?}"
+    );
+
+    // Primary succeeds -> secondary never runs -> cleanup runs -> top ends `@ok(fast-ok)`.
+    let (out, visited) = ran(&composed, |state, _, _| {
+        if state.ends_with("/fast") {
+            command("", 0, "fast-ok")
+        } else {
+            command("", 0, "")
+        }
+    });
+    assert_eq!(
+        out,
+        Val::outcome(Head::Ok, vec![Val::Text("fast-ok".into())])
+    );
+    assert!(
+        !visited.iter().any(|(s, _)| s.ends_with("/slow")),
+        "{visited:?}"
+    );
+    assert!(
+        visited.iter().any(|(s, _)| s.ends_with("/cleanup")),
+        "{visited:?}"
+    );
+
+    // 4. Higher-order polymorphic composition: a user polymorphic machine calling
+    // two other polymorphic machines (`with-cleanup` and `retry`) with its own `Out`.
+    let nested_poly = loaded(
+        r#"
+use std: retry, with-cleanup
+
+retry-clean<Out>(job: Out, cleanup: @ok(...) | @fail(...)) -> Out
+  run: with-cleanup(retry(job, RETRIES = 1), cleanup)
+    * as R                      -> ^R
+
+work -> @ok(Number) | @fail(Text) | deferred
+  step: $ true
+    @ok("defer", *)             -> ^deferred
+    @ok(*, *)                   -> ^@ok(42)
+    @fail(*, *, ERR)            -> ^@fail(ERR)
+
+teardown = $ true
+
+top -> @ok(Number) | @fail(Text) | deferred
+  run: retry-clean(work, teardown)
+    @ok(N)                      -> ^@ok(N)
+    deferred                    -> ^deferred
+    @fail(ERR)                  -> ^@fail(ERR)
+"#,
+        "top",
+        &[],
+    );
+    assert!(nested_poly.check().is_empty());
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let (out, visited) = ran(&nested_poly, |state, _, _| {
+        if state.ends_with("/teardown") {
+            command("", 0, "")
+        } else if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            command("boom", 1, "")
+        } else {
+            command("", 0, "ok")
+        }
+    });
+    assert_eq!(
+        visited.iter().filter(|(s, _)| s.ends_with("/step")).count(),
+        2,
+        "{visited:?}"
+    );
+    assert!(
+        visited.iter().any(|(s, _)| s.ends_with("/teardown")),
+        "{visited:?}"
+    );
+    assert_eq!(out, Val::outcome(Head::Ok, vec![Val::Number(42)]));
+
+    // 5. Static refusals for polymorphism edge cases.
+    let refuse = |src: &str, start: &str, needle: &str| {
+        let module = machine::parse(src).unwrap();
+        let err = Program::of(module, &BTreeMap::new())
+            .unwrap()
+            .flatten(Some(start), &BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            err.0.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in {err}"
+        );
+    };
+
+    // Passing a custom outcome to `all` violates `Ok: @ok(...) | Err: @fail(...)`.
+    refuse(
+        r#"
+use std: all
+
+weird -> @ok | manual
+  run: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^manual
+
+top -> @ok | @fail(...)
+  run: all(weird & ())
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+"#,
+        "top",
+        "manual",
+    );
+
+    // Returning a concrete `@ok` where an arbitrary type parameter `Out` is promised.
+    refuse(
+        r#"
+bad<Out>(job: Out) -> Out
+  run: job
+    *                           -> ^@ok
+"#,
+        "bad",
+        "does not list",
+    );
+
+    // Narrowing return type from unbounded `Out` to `@ok`.
+    refuse(
+        r#"
+bad<Out>(job: Out) -> @ok
+  run: job
+    * as R                      -> ^R
+"#,
+        "bad",
+        "does not list",
+    );
+
+    // Dead arm matching `@fail` on a variable bounded by `@ok(...)`.
+    refuse(
+        r#"
+bad<Ok: @ok(...)>(job: Ok) -> Ok
+  run: job
+    @ok as W                    -> ^W
+    @fail                       -> ^@ok
+"#,
+        "bad",
+        "can never match",
+    );
+
+    // Duplicate, shadowed, built-in, and unused type parameters.
+    refuse(
+        r#"
+bad<Out, Out>(job: Out) -> Out
+  run: job
+    * as R                      -> ^R
+"#,
+        "bad",
+        "already a type parameter",
+    );
+    refuse(
+        r#"
+bad<Text>(job: @ok) -> @ok
+  run: job
+    @ok                         -> ^@ok
+"#,
+        "bad",
+        "built-in type",
+    );
+    refuse(
+        r#"
+type Foo = @ok
+
+bad<Foo>(job: Foo) -> Foo
+  run: job
+    * as R                      -> ^R
+"#,
+        "bad",
+        "already a type in this file",
+    );
+    refuse(
+        r#"
+bad<Unused>(job: @ok) -> @ok
+  run: job
+    @ok                         -> ^@ok
+"#,
+        "bad",
+        "is never used",
+    );
+
+    // Parse refusals: empty `<>` and uppercase value name `<O>`.
+    assert!(machine::parse("bad<>(job: @ok) -> @ok\n  run: job\n    @ok -> ^@ok\n").is_err());
+    assert!(machine::parse("bad<O>(job: O) -> O\n  run: job\n    * as R -> ^R\n").is_err());
+}
