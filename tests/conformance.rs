@@ -125,14 +125,43 @@ fn conformance_check() {
                                 .into_iter()
                                 .map(|d| d.to_string())
                                 .collect(),
-                            Some(start) => match program.flatten(Some(start), &v.args) {
-                                Err(refusals) => {
-                                    refusals.0.into_iter().map(|d| d.to_string()).collect()
+                            Some(start) => {
+                                // Also assert modular `Program::check` agrees with
+                                // flattening + `Flat::check`.
+                                let mod_diags: Vec<String> = program
+                                    .check(Some(start), &v.args)
+                                    .into_iter()
+                                    .map(|d| d.to_string())
+                                    .collect();
+                                if v.ok {
+                                    assert!(
+                                        mod_diags.is_empty(),
+                                        "[{}] modular check failed unexpectedly: {mod_diags:?}",
+                                        v.name
+                                    );
+                                } else {
+                                    assert!(
+                                        !mod_diags.is_empty(),
+                                        "[{}] modular check passed unexpectedly",
+                                        v.name
+                                    );
+                                    if let Some(needle) = &v.contains {
+                                        assert!(
+                                            mod_diags.iter().any(|d| d.contains(needle)),
+                                            "[{}] modular check expected `{needle}` in {mod_diags:?}",
+                                            v.name
+                                        );
+                                    }
                                 }
-                                Ok(flat) => {
-                                    flat.check().into_iter().map(|d| d.to_string()).collect()
+                                match program.flatten(Some(start), &v.args) {
+                                    Err(refusals) => {
+                                        refusals.0.into_iter().map(|d| d.to_string()).collect()
+                                    }
+                                    Ok(flat) => {
+                                        flat.check().into_iter().map(|d| d.to_string()).collect()
+                                    }
                                 }
-                            },
+                            }
                         },
                     }
                 }

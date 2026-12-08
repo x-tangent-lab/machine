@@ -2939,3 +2939,154 @@ bad<Unused>(job: @ok) -> @ok
     assert!(machine::parse("bad<>(job: @ok) -> @ok\n  run: job\n    @ok -> ^@ok\n").is_err());
     assert!(machine::parse("bad<O>(job: O) -> O\n  run: job\n    * as R -> ^R\n").is_err());
 }
+
+#[test]
+fn modular_typecheck_is_linear_and_matches_flatten() {
+    // 1. A 25-level binary call tree (`m0..m25`, 2^25 = 33.5M flat states)
+    // checks in linear time via `Program::check_all` and `Program::check`.
+    let mut src = String::from("use std: all\n\nm0 = $ true\n");
+    for i in 1..=25 {
+        src.push_str(&format!("m{i} = all(m{} & m{})\n", i - 1, i - 1));
+    }
+    let module = machine::parse(&src).unwrap();
+    let program = Program::of(module, &BTreeMap::new()).unwrap();
+    let started = std::time::Instant::now();
+    assert!(program.check_all(&BTreeMap::new()).is_empty());
+    assert!(program.check(Some("m25"), &BTreeMap::new()).is_empty());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "modular check of 2^25 call tree took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 2. The full multi-file `tests/factory` fixture passes modular `check`
+    // and `check_all` with zero diagnostics.
+    let root = fixture();
+    let entry = root.join("factory/factory.machine");
+    let shared = root.join("shared");
+    let factory = Program::load(&entry, &[shared]).unwrap();
+    assert!(factory.check_all(&BTreeMap::new()).is_empty());
+    assert!(factory.check(Some("factory"), &BTreeMap::new()).is_empty());
+
+    // 3. Modular checking validates cap parameters without a default, cross-call
+    // invalid caps/limits, duplicate labels inside `all`, impossible DAG deps,
+    // and errors inside transitively imported library helpers.
+    let unpassed_cap = machine::parse(
+        r#"
+loop-n(N: Number) -> @ok | @fail
+  step[N]: $ true
+    @ok                         -> ^@ok
+    @exhausted                  -> ^@fail
+    @fail                       -> step
+"#,
+    )
+    .unwrap();
+    let prog = Program::of(unpassed_cap, &BTreeMap::new()).unwrap();
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+
+    let check_refuse = |src: &str, mods: &[(&str, &str)], start: Option<&str>, needle: &str| {
+        let entry = machine::parse(src).unwrap();
+        let mut modules = BTreeMap::new();
+        for (path, text) in mods {
+            modules.insert(PathBuf::from(path), machine::parse(text).unwrap());
+        }
+        let program = Program::of(entry, &modules).unwrap();
+        let diags = program.check(start, &BTreeMap::new());
+        assert!(
+            diags.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in {diags:?}"
+        );
+    };
+
+    // Invalid concrete cap (`0`) passed across a call boundary.
+    check_refuse(
+        r#"
+use lib: loop-n
+
+top = loop-n(0)
+"#,
+        &[(
+            "lib.machine",
+            r#"
+loop-n(N: Number) -> @ok | @fail
+  step[N]: $ true
+    @ok                         -> ^@ok
+    @exhausted                  -> ^@fail
+    @fail                       -> step
+"#,
+        )],
+        Some("top"),
+        "a cap is a number from 1",
+    );
+
+    // Invalid concrete limit (`0s`) passed across a call boundary.
+    check_refuse(
+        r#"
+use lib: timed
+
+top = timed("0s")
+"#,
+        &[(
+            "lib.machine",
+            r#"
+timed(LIMIT) -> @ok | @fail(...)
+  run LIMIT: $ true
+    @ok                         -> ^@ok
+    @timeout                    -> ^@fail(slow)
+    @fail as F                  -> ^F
+"#,
+        )],
+        Some("top"),
+        "greater than zero",
+    );
+
+    // Duplicate explicit labels inside `all(...)`.
+    check_refuse(
+        r#"
+use std: all
+
+a = $ true
+b = $ true
+top = all(one: a & one: b)
+"#,
+        &[],
+        Some("top"),
+        "two steps are labeled `one`",
+    );
+
+    // Impossible DAG dependency inside `all(...)`.
+    check_refuse(
+        r#"
+use std: all
+
+always-fail -> @fail(bad)
+  run: $ true
+    @                           -> ^@fail(bad)
+
+b = $ true
+top = all(always-fail & b < always-fail)
+"#,
+        &[],
+        Some("top"),
+        "can never start",
+    );
+
+    // Error inside a transitively called imported helper machine.
+    check_refuse(
+        r#"
+use lib: broken
+
+top = broken
+"#,
+        &[(
+            "lib.machine",
+            r#"
+broken -> @ok
+  run: $ true
+    @ok                         -> ^@ok
+"#,
+        )],
+        Some("top"),
+        "no arm takes",
+    );
+}
