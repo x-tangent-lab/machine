@@ -66,22 +66,48 @@ impl Flat {
             moves: 0,
         };
         for (name, step) in &self.states {
-            if let Does::Parallel(branches) = &step.does {
-                let mut ends = Vec::new();
-                for branch in branches {
-                    let (found, outcomes) = branch.flat.explored();
-                    exploring.found.unreached.extend(found.unreached);
-                    exploring.found.untaken.extend(found.untaken);
-                    exploring.refused.extend(found.refused);
-                    exploring.found.cut_short |= found.cut_short;
-                    ends.push(outcomes);
+            match &step.does {
+                Does::Parallel(branches) => {
+                    let mut ends = Vec::new();
+                    for branch in branches {
+                        let (found, outcomes) = branch.flat.explored();
+                        exploring.found.unreached.extend(found.unreached);
+                        exploring.found.untaken.extend(found.untaken);
+                        exploring.refused.extend(found.refused);
+                        exploring.found.cut_short |= found.cut_short;
+                        ends.push(outcomes);
+                    }
+                    exploring
+                        .joins
+                        .insert(name, joins(self, name, branches, &ends));
                 }
-                exploring
-                    .joins
-                    .insert(name, joins(self, name, branches, &ends));
+                Does::ForEach(for_each) => {
+                    let (found, outcomes) = for_each.body.explored();
+                    exploring
+                        .found
+                        .unreached
+                        .extend(found.unreached.into_iter().map(|s| format!("{name}/{s}")));
+                    exploring.found.untaken.extend(
+                        found
+                            .untaken
+                            .into_iter()
+                            .map(|(s, arm)| (format!("{name}/{s}"), arm)),
+                    );
+                    exploring.refused.extend(
+                        found
+                            .refused
+                            .into_iter()
+                            .map(|(s, out)| (format!("{name}/{s}"), out)),
+                    );
+                    exploring.found.cut_short |= found.cut_short;
+                    exploring
+                        .joins
+                        .insert(name, for_each_joins(self, name, &outcomes));
+                }
+                _ => {}
             }
         }
-        match self.start() {
+        match self.start_explore() {
             Ok(start) => exploring.walk(start, &mut Vec::new()),
             Err(refused) => {
                 exploring.refused.insert((refused.state, refused.outcome));
@@ -103,7 +129,11 @@ impl Flat {
         for (name, step) in &self.states {
             if !matches!(
                 step.does,
-                Does::Work(_) | Does::Wait(_) | Does::Open {} | Does::Parallel(_)
+                Does::Work(_)
+                    | Does::Wait(_)
+                    | Does::Open {}
+                    | Does::Parallel(_)
+                    | Does::ForEach(_)
             ) {
                 continue;
             }
@@ -414,6 +444,132 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
                 {
                     joins.push(JoinMove::Early(partial));
                 }
+            }
+        }
+    }
+    joins
+}
+
+/// Finite representative joins for a dynamic `for` state: empty list `[]`,
+/// single-element lists `[o]`, two-element uniform and mixed lists `[o1, o2]`,
+/// arm-guided witnesses at any larger positional arity required by an arm, and
+/// partial early-exit tuples for `!` arms.
+fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMove> {
+    let mut candidates: Vec<Vec<Val>> = vec![Vec::new()];
+    for outcome in elem_outcomes {
+        candidates.push(vec![outcome.clone()]);
+    }
+    for outcome in elem_outcomes {
+        candidates.push(vec![outcome.clone(), outcome.clone()]);
+    }
+    for first in elem_outcomes {
+        for second in elem_outcomes {
+            if first != second {
+                candidates.push(vec![first.clone(), second.clone()]);
+            }
+        }
+    }
+
+    let mut taken: BTreeSet<(usize, Option<String>)> = BTreeSet::new();
+    let mut covered_arms: BTreeSet<usize> = BTreeSet::new();
+    let mut joins = Vec::new();
+    for list in candidates {
+        if joins.len() >= JOINS {
+            break;
+        }
+        let list = Val::List(list);
+        if let Some((arm_index, arm, renamed)) = flat.matched_arm(state, &list) {
+            covered_arms.insert(arm_index);
+            if taken.insert(join_key(arm_index, arm, &renamed)) {
+                joins.push(JoinMove::Complete(list));
+            }
+        }
+    }
+
+    // For any uncovered non-early arm that requires a longer positional list
+    // pattern (e.g. `[@ok, @ok, @ok]`), synthesize a witness at that arity.
+    let step = &flat.states[state];
+    if !elem_outcomes.is_empty() {
+        let dummy_flat = || Flat {
+            machine: String::new(),
+            item: None,
+            start: String::new(),
+            states: BTreeMap::new(),
+        };
+        for (arm_index, arm) in step.arms.iter().enumerate() {
+            if joins.len() >= JOINS {
+                break;
+            }
+            if arm.early || covered_arms.contains(&arm_index) {
+                continue;
+            }
+            let mut arities: Vec<usize> = Vec::new();
+            for pattern in &arm.patterns {
+                if let Pat::List { fields, .. } = pattern {
+                    let min_len = fields.iter().filter(|f| **f != PatField::Rest).count();
+                    for len in [min_len, min_len.saturating_add(1)] {
+                        if (1..=8).contains(&len) && !arities.contains(&len) {
+                            arities.push(len);
+                        }
+                    }
+                }
+            }
+            for len in arities {
+                let branches: Vec<Branch> = (0..len)
+                    .map(|_| Branch {
+                        flat: dummy_flat(),
+                        after: Vec::new(),
+                    })
+                    .collect();
+                let ends: Vec<Vec<Val>> = vec![elem_outcomes.to_vec(); len];
+                if let Some(witness) =
+                    find_arm_witness(flat, state, &branches, &ends, arm_index, arm)
+                {
+                    let list = Val::List(witness);
+                    if let Some((matched, rule, renamed)) = flat.matched_arm(state, &list) {
+                        covered_arms.insert(matched);
+                        if taken.insert(join_key(matched, rule, &renamed)) {
+                            joins.push(JoinMove::Complete(list));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Early (`!`) arms: try partial tuples representing one (or two, when an
+    // early arm inspects multiple finished elements) completed instances while
+    // another instance is still running.
+    if step.arms.iter().any(|arm| arm.early) {
+        let mut partials: Vec<Vec<Option<Val>>> = Vec::new();
+        for outcome in elem_outcomes {
+            partials.push(vec![Some(outcome.clone()), None]);
+            partials.push(vec![None, Some(outcome.clone())]);
+        }
+        let multi_early = step.arms.iter().filter(|arm| arm.early).any(|arm| {
+            arm.patterns.iter().any(|pattern| match pattern {
+                Pat::List { fields, .. } => {
+                    fields.iter().filter(|f| **f != PatField::Rest).count() > 1
+                }
+                _ => false,
+            })
+        });
+        if multi_early {
+            for first in elem_outcomes {
+                for second in elem_outcomes {
+                    partials.push(vec![Some(first.clone()), Some(second.clone()), None]);
+                }
+            }
+        }
+        for partial in partials {
+            if joins.len() >= JOINS {
+                break;
+            }
+            if let Some((matched, rule, bound)) = flat.early_match_partial(state, &partial)
+                && taken.insert(early_join_key(matched, rule, &bound))
+            {
+                joins.push(JoinMove::Early(partial));
             }
         }
     }
@@ -850,7 +1006,7 @@ impl Exploring<'_> {
         }
         let state = position.state.clone();
         let step = &flat.states[&state];
-        if matches!(step.does, Does::Parallel(_)) {
+        if matches!(step.does, Does::Parallel(_) | Does::ForEach(_)) {
             let tries = self.joins.get(state.as_str()).cloned().unwrap_or_default();
             for item in tries {
                 self.moves += 1;
@@ -867,7 +1023,7 @@ impl Exploring<'_> {
                         };
                         let mut pos = position.clone();
                         pos.branches.clear();
-                        let next = flat.feed(pos, &state, outcome, &mut moves);
+                        let next = flat.feed_explore(pos, &state, outcome, &mut moves);
                         (arm, next)
                     }
                     JoinMove::Early(partial) => {
@@ -879,7 +1035,7 @@ impl Exploring<'_> {
                         let to = rule.to.clone();
                         let mut pos = position.clone();
                         pos.branches.clear();
-                        let next = flat.follow(pos, &to, &bound, &mut moves);
+                        let next = flat.follow_explore(pos, &to, &bound, &mut moves);
                         (arm, next)
                     }
                 };
@@ -909,7 +1065,7 @@ impl Exploring<'_> {
             };
             self.taken.insert((state.clone(), arm.clone()));
             let mut moves = 0;
-            match flat.feed(position.clone(), &state, outcome.clone(), &mut moves) {
+            match flat.feed_explore(position.clone(), &state, outcome.clone(), &mut moves) {
                 Ok(next) => {
                     path.push(format!("{state}:{arm}"));
                     self.walk(next, path);

@@ -251,6 +251,63 @@ impl<'de> Deserialize<'de> for Branch {
     }
 }
 
+/// Dynamic parallel fan-out: evaluates `items` at runtime to a list, binds
+/// each element into `slot`, and runs `body` once per element side by side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForEach {
+    pub items: Expr,
+    pub slot: String,
+    pub body: Flat,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FlatBody {
+    machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item: Option<String>,
+    start: String,
+    states: BTreeMap<String, Step>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ForEachWire {
+    items: Expr,
+    slot: String,
+    body: FlatBody,
+}
+
+impl Serialize for ForEach {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ForEachWire {
+            items: self.items.clone(),
+            slot: self.slot.clone(),
+            body: FlatBody {
+                machine: self.body.machine.clone(),
+                item: self.body.item.clone(),
+                start: self.body.start.clone(),
+                states: self.body.states.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ForEach {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ForEach, D::Error> {
+        let wire = ForEachWire::deserialize(deserializer)?;
+        Ok(ForEach {
+            items: wire.items,
+            slot: wire.slot,
+            body: Flat {
+                machine: wire.body.machine,
+                item: wire.body.item,
+                start: wire.body.start,
+                states: wire.body.states,
+            },
+        })
+    }
+}
+
 /// The phase of one branch inside a parallel state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchState {
@@ -337,6 +394,10 @@ pub enum Does {
     /// static dependencies on earlier branches. The state ends with the list
     /// of their outcomes once every branch has ended or been blocked.
     Parallel(Vec<Branch>),
+    /// Dynamic fan-out: runs one flat machine once per element of a runtime
+    /// list, side by side, ending with the list of their outcomes in element
+    /// order (or `[]` when the list is empty).
+    ForEach(Box<ForEach>),
     /// A call, a sequence or `()`: it starts this, and takes the outcome
     /// that the end of what it started gives it.
     Call {
@@ -604,6 +665,7 @@ impl Flat {
                 Does::Parallel(branches) => {
                     branches.iter().find_map(|branch| branch.flat.unrunnable())
                 }
+                Does::ForEach(for_each) => for_each.body.unrunnable(),
                 _ => None,
             }
         })
@@ -624,6 +686,7 @@ impl Flat {
                         .iter()
                         .flat_map(|branch| branch.flat.shell_check()),
                 ),
+                Does::ForEach(for_each) => wrong.extend(for_each.body.shell_check()),
                 _ => {}
             }
         }
@@ -632,12 +695,22 @@ impl Flat {
 
     /// Where a run starts: the start state, entered once.
     pub fn start(&self) -> Result<Position, Refused> {
-        self.start_with(BTreeMap::new())
+        self.start_with(BTreeMap::new(), false)
+    }
+
+    /// Where exploration starts: like [`Flat::start`], but leaves dynamic
+    /// `for` states paused so `explore` can drive them with abstract joins.
+    pub(crate) fn start_explore(&self) -> Result<Position, Refused> {
+        self.start_with(BTreeMap::new(), true)
     }
 
     /// Where a run starts with the values that it is given already: those a
     /// parallel state hands its branches.
-    fn start_with(&self, slots: BTreeMap<String, Val>) -> Result<Position, Refused> {
+    fn start_with(
+        &self,
+        slots: BTreeMap<String, Val>,
+        exploring: bool,
+    ) -> Result<Position, Refused> {
         let position = Position {
             state: self.start.clone(),
             visits: BTreeMap::new(),
@@ -646,7 +719,7 @@ impl Flat {
             ended: None,
         };
         let mut moves = 0;
-        self.enter(position, &self.start.clone(), &mut moves)
+        self.enter(position, &self.start.clone(), &mut moves, exploring)
     }
 
     /// What there is to do at a position.
@@ -675,6 +748,26 @@ impl Flat {
                     BranchState::Pending | BranchState::Blocked => Vec::new(),
                 })
                 .collect(),
+            Does::ForEach(for_each) => position
+                .branches
+                .iter()
+                .enumerate()
+                .flat_map(|(index, branch_state)| match branch_state {
+                    BranchState::Active(branch_position) => {
+                        let prefix = format!("{state}/{index}/");
+                        for_each
+                            .body
+                            .tasks(branch_position)
+                            .into_iter()
+                            .map(move |mut task| {
+                                task.state = format!("{prefix}{}", task.state);
+                                task
+                            })
+                            .collect()
+                    }
+                    BranchState::Pending | BranchState::Blocked => Vec::new(),
+                })
+                .collect(),
             Does::Work(work) => vec![Task {
                 state: state.clone(),
                 doing: work.filled(&position.slots),
@@ -697,7 +790,7 @@ impl Flat {
     #[cfg(feature = "run")]
     pub(crate) fn task_keys(&self, position: &Position) -> BTreeMap<String, VisitChain> {
         let mut keys = BTreeMap::new();
-        self.collect_task_keys(position, &mut Vec::new(), &mut keys);
+        self.collect_task_keys(position, "", &mut Vec::new(), &mut keys);
         keys
     }
 
@@ -705,6 +798,7 @@ impl Flat {
     fn collect_task_keys(
         &self,
         position: &Position,
+        prefix: &str,
         chain: &mut VisitChain,
         keys: &mut BTreeMap<String, VisitChain>,
     ) {
@@ -717,12 +811,27 @@ impl Flat {
             Does::Parallel(branches) => {
                 for (branch, state) in branches.iter().zip(&position.branches) {
                     if let BranchState::Active(branch_position) = state {
-                        branch.flat.collect_task_keys(branch_position, chain, keys);
+                        branch
+                            .flat
+                            .collect_task_keys(branch_position, prefix, chain, keys);
+                    }
+                }
+            }
+            Does::ForEach(for_each) => {
+                for (index, state) in position.branches.iter().enumerate() {
+                    if let BranchState::Active(branch_position) = state {
+                        let branch_prefix = format!("{prefix}{}/{index}/", position.state);
+                        for_each.body.collect_task_keys(
+                            branch_position,
+                            &branch_prefix,
+                            chain,
+                            keys,
+                        );
                     }
                 }
             }
             Does::Work(_) | Does::Wait(_) => {
-                keys.insert(position.state.clone(), chain.clone());
+                keys.insert(format!("{prefix}{}", position.state), chain.clone());
             }
             Does::Call { .. } | Does::End {} | Does::Open {} => {}
         }
@@ -768,10 +877,12 @@ impl Flat {
                     let Some(moved) = moved else { continue };
                     let mut position = position.clone();
                     position.branches[index] = BranchState::Active(moved);
-                    Self::settle_branches(branches, &mut position)?;
+                    Self::settle_branches(branches, &mut position, false)?;
                     let here = position.state.clone();
                     return match self.joined(&position) {
-                        Some(list) => self.feed(position, &here, list, &mut moves).map(Some),
+                        Some(list) => self
+                            .feed(position, &here, list, &mut moves, false)
+                            .map(Some),
                         None => {
                             let partial: Vec<Option<Val>> =
                                 position.branches.iter().map(BranchState::outcome).collect();
@@ -780,7 +891,8 @@ impl Flat {
                                 let to = arm.to.clone();
                                 position.state = here;
                                 position.branches.clear();
-                                self.follow(position, &to, &bound, &mut moves).map(Some)
+                                self.follow(position, &to, &bound, &mut moves, false)
+                                    .map(Some)
                             } else {
                                 Ok(Some(position))
                             }
@@ -789,21 +901,71 @@ impl Flat {
                 }
                 Ok(None)
             }
+            Does::ForEach(for_each) => {
+                let Some(rest) = state
+                    .strip_prefix(&position.state)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                else {
+                    return Ok(None);
+                };
+                let Some((index_str, inner_state)) = rest.split_once('/') else {
+                    return Ok(None);
+                };
+                let Ok(index) = index_str.parse::<usize>() else {
+                    return Ok(None);
+                };
+                let Some(BranchState::Active(branch_position)) = position.branches.get(index)
+                else {
+                    return Ok(None);
+                };
+                let Some(moved) = for_each
+                    .body
+                    .advance(branch_position, inner_state, outcome)?
+                else {
+                    return Ok(None);
+                };
+                let mut position = position.clone();
+                position.branches[index] = BranchState::Active(moved);
+                let here = position.state.clone();
+                match self.joined(&position) {
+                    Some(list) => self
+                        .feed(position, &here, list, &mut moves, false)
+                        .map(Some),
+                    None => {
+                        let partial: Vec<Option<Val>> =
+                            position.branches.iter().map(BranchState::outcome).collect();
+                        if let Some((_, arm, bound)) = self.early_match_partial(&here, &partial) {
+                            let to = arm.to.clone();
+                            position.state = here;
+                            position.branches.clear();
+                            self.follow(position, &to, &bound, &mut moves, false)
+                                .map(Some)
+                        } else {
+                            Ok(Some(position))
+                        }
+                    }
+                }
+            }
             Does::Work(_) | Does::Wait(_) if position.state == state => self
-                .feed(position.clone(), state, outcome.clone(), &mut moves)
+                .feed(position.clone(), state, outcome.clone(), &mut moves, false)
                 .map(Some),
             _ => Ok(None),
         }
     }
 
-    /// The outcome of a parallel state whose branches have all ended or been
-    /// blocked: the list of their outcomes, in their order.
+    /// The outcome of a parallel or dynamic `for` state whose branches have
+    /// all ended or been blocked: the list of their outcomes, in their order.
     fn joined(&self, position: &Position) -> Option<Val> {
-        let Does::Parallel(branches) = &self.states[&position.state].does else {
-            return None;
+        let count = match &self.states[&position.state].does {
+            Does::Parallel(branches) => branches.len(),
+            Does::ForEach(_) => position.branches.len(),
+            _ => return None,
         };
-        let mut outcomes = Vec::with_capacity(branches.len());
-        for (_, state) in branches.iter().zip(&position.branches) {
+        if position.branches.len() != count {
+            return None;
+        }
+        let mut outcomes = Vec::with_capacity(count);
+        for state in &position.branches {
             outcomes.push(state.outcome()?);
         }
         Some(Val::List(outcomes))
@@ -835,7 +997,11 @@ impl Flat {
     /// Computes the closure of pending DAG branches in topological order:
     /// starts any pending branch whose predecessors have all ended `@ok`, and
     /// marks blocked any pending branch with a non-`@ok` or blocked predecessor.
-    fn settle_branches(branches: &[Branch], position: &mut Position) -> Result<(), Refused> {
+    fn settle_branches(
+        branches: &[Branch],
+        position: &mut Position,
+        exploring: bool,
+    ) -> Result<(), Refused> {
         for (index, branch) in branches.iter().enumerate() {
             if !matches!(position.branches[index], BranchState::Pending) {
                 continue;
@@ -858,11 +1024,35 @@ impl Flat {
             if blocked {
                 position.branches[index] = BranchState::Blocked;
             } else if all_ok {
-                let started = branch.flat.start_with(position.slots.clone())?;
+                let started = branch.flat.start_with(position.slots.clone(), exploring)?;
                 position.branches[index] = BranchState::Active(started);
             }
         }
         Ok(())
+    }
+
+    /// Exploration entry point for `feed`: pauses upon entering dynamic `for`
+    /// states instead of evaluating concrete runtime lists.
+    pub(crate) fn feed_explore(
+        &self,
+        position: Position,
+        state: &str,
+        outcome: Val,
+        moves: &mut usize,
+    ) -> Result<Position, Refused> {
+        self.feed(position, state, outcome, moves, true)
+    }
+
+    /// Exploration entry point for `follow`: pauses upon entering dynamic `for`
+    /// states instead of evaluating concrete runtime lists.
+    pub(crate) fn follow_explore(
+        &self,
+        position: Position,
+        to: &To,
+        bound: &Bindings,
+        moves: &mut usize,
+    ) -> Result<Position, Refused> {
+        self.follow(position, to, bound, moves, true)
     }
 
     /// The position once a state has ended with an outcome: its new names
@@ -873,6 +1063,7 @@ impl Flat {
         state: &str,
         mut outcome: Val,
         moves: &mut usize,
+        exploring: bool,
     ) -> Result<Position, Refused> {
         let refused = |outcome: &Val| Refused {
             state: state.to_owned(),
@@ -894,7 +1085,7 @@ impl Flat {
             if let Some(bound) = first_match(&arm.patterns, &outcome) {
                 let bound = with_whole(bound, &outcome);
                 position.state = state.to_owned();
-                return self.follow(position, &arm.to, &bound, moves);
+                return self.follow(position, &arm.to, &bound, moves, exploring);
             }
         }
         Err(refused(&outcome))
@@ -907,6 +1098,7 @@ impl Flat {
         to: &To,
         bound: &Bindings,
         moves: &mut usize,
+        exploring: bool,
     ) -> Result<Position, Refused> {
         *moves += 1;
         if *moves > MOVES {
@@ -930,14 +1122,14 @@ impl Flat {
                     })
                     .collect();
                 position.slots.extend(given);
-                self.enter(position, state, moves)
+                self.enter(position, state, moves, exploring)
             }
             To::Feed { state, outcome } => {
                 let value = outcome.eval(&Scope {
                     slots: &position.slots,
                     bound,
                 });
-                self.feed(position, state, value, moves)
+                self.feed(position, state, value, moves, exploring)
             }
             To::End { state, outcome } => {
                 let value = outcome.eval(&Scope {
@@ -954,20 +1146,21 @@ impl Flat {
 
     /// Enters a state: once more, or, past its cap, not at all, by taking
     /// its arm for `@exhausted` instead. A call starts what it calls, with
-    /// the counts of its states from nothing. A parallel state starts its
-    /// branches, and ends at once if they all have.
+    /// the counts of its states from nothing. A parallel or dynamic `for`
+    /// state starts its branches, and ends at once if they all have.
     fn enter(
         &self,
         mut position: Position,
         state: &str,
         moves: &mut usize,
+        exploring: bool,
     ) -> Result<Position, Refused> {
         let step = &self.states[state];
         position.state = state.to_owned();
         let entered = position.visits.get(state).copied().unwrap_or(0);
         if step.visits.is_some_and(|cap| entered >= cap) {
             let exhausted = Val::outcome(syntax::Head::Exhausted, Vec::new());
-            return self.arms_only(position, state, exhausted, moves);
+            return self.arms_only(position, state, exhausted, moves, exploring);
         }
         if !matches!(step.does, Does::End {}) {
             position.visits.insert(state.to_owned(), entered + 1);
@@ -976,13 +1169,13 @@ impl Flat {
             Does::Call { start } => {
                 let inside = format!("{state}/");
                 position.visits.retain(|name, _| !name.starts_with(&inside));
-                self.follow(position, start, &Bindings::new(), moves)
+                self.follow(position, start, &Bindings::new(), moves, exploring)
             }
             Does::Parallel(branches) => {
                 position.branches = vec![BranchState::Pending; branches.len()];
-                Self::settle_branches(branches, &mut position)?;
+                Self::settle_branches(branches, &mut position, exploring)?;
                 match self.joined(&position) {
-                    Some(list) => self.feed(position, state, list, moves),
+                    Some(list) => self.feed(position, state, list, moves, exploring),
                     None => {
                         let partial: Vec<Option<Val>> =
                             position.branches.iter().map(BranchState::outcome).collect();
@@ -990,7 +1183,51 @@ impl Flat {
                             let to = arm.to.clone();
                             position.state = state.to_owned();
                             position.branches.clear();
-                            self.follow(position, &to, &bound, moves)
+                            self.follow(position, &to, &bound, moves, exploring)
+                        } else {
+                            Ok(position)
+                        }
+                    }
+                }
+            }
+            Does::ForEach(for_each) => {
+                if exploring {
+                    position.branches.clear();
+                    return Ok(position);
+                }
+                let none = Bindings::new();
+                let list = for_each.items.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                let Val::List(elements) = list else {
+                    return Err(Refused {
+                        state: state.to_owned(),
+                        outcome: list.to_string(),
+                    });
+                };
+                if elements.is_empty() {
+                    position.branches.clear();
+                    return self.feed(position, state, Val::List(Vec::new()), moves, false);
+                }
+                let mut branches = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let mut branch_slots = position.slots.clone();
+                    branch_slots.insert(for_each.slot.clone(), element);
+                    let started = for_each.body.start_with(branch_slots, false)?;
+                    branches.push(BranchState::Active(started));
+                }
+                position.branches = branches;
+                match self.joined(&position) {
+                    Some(list) => self.feed(position, state, list, moves, false),
+                    None => {
+                        let partial: Vec<Option<Val>> =
+                            position.branches.iter().map(BranchState::outcome).collect();
+                        if let Some((_, arm, bound)) = self.early_match_partial(state, &partial) {
+                            let to = arm.to.clone();
+                            position.state = state.to_owned();
+                            position.branches.clear();
+                            self.follow(position, &to, &bound, moves, false)
                         } else {
                             Ok(position)
                         }
@@ -1009,12 +1246,13 @@ impl Flat {
         state: &str,
         outcome: Val,
         moves: &mut usize,
+        exploring: bool,
     ) -> Result<Position, Refused> {
         for arm in &self.states[state].arms {
             if let Some(bound) = first_match(&arm.patterns, &outcome) {
                 let bound = with_whole(bound, &outcome);
                 position.state = state.to_owned();
-                return self.follow(position, &arm.to, &bound, moves);
+                return self.follow(position, &arm.to, &bound, moves, exploring);
             }
         }
         Err(Refused {
