@@ -21,6 +21,7 @@ const STD: &str = include_str!("std.machine");
 
 /// One problem found while loading, flattening, or checking a machine.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Diagnostic {
     /// Source file path when known (loading and flattening).
     #[serde(default, skip_serializing_if = "Option::is_none")]

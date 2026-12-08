@@ -58,6 +58,7 @@ pub struct Imported {
 
 /// A definition of a file: a type, or a machine.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Definition {
     Type(TypeDefinition),
     Machine(MachineDefinition),
@@ -73,6 +74,7 @@ pub struct TypeDefinition {
 
 /// What a type is: a record of named fields, or outcomes.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TypeBody {
     Record(Vec<Field>),
     Outcomes(TypeExpression),
@@ -108,6 +110,7 @@ pub struct MachineDefinition {
 
 /// The body of a machine.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Body {
     /// `= step`: a machine of one step.
     Step(Step),
@@ -125,6 +128,7 @@ pub struct States {
 
 /// A parameter of a machine, or of a state.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Parameter {
     /// `PR`, `PR: Pr`, `METHOD = squash`: a value, text unless typed.
     Value {
@@ -159,6 +163,7 @@ pub struct StateDefinition {
 /// How many times one run of a machine may enter a state: a number, or a
 /// parameter of the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Cap {
     Number(u64),
     Value(String),
@@ -167,6 +172,7 @@ pub enum Cap {
 /// How long a work step or wait may run at most: a duration literal, or a
 /// parameter of the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
     Duration(Duration),
     Value(String),
@@ -174,6 +180,7 @@ pub enum Limit {
 
 /// What a state does, or a machine of one step.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Step {
     /// `$ …`: a command line, which the shell runs, as it is written.
     Command(String),
@@ -190,6 +197,7 @@ pub enum Step {
 /// A type, of values or of outcomes, as it is written. What a name stands
 /// for, a record or outcomes, is known once names are resolved.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TypeExpression {
     Text,
     Number,
@@ -210,6 +218,7 @@ pub enum TypeExpression {
 
 /// A value an outcome carries, in a type: of a type, a literal, or `...`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TypeField {
     Type(TypeExpression),
     Literal(Literal),
@@ -219,6 +228,7 @@ pub enum TypeField {
 /// The head of an outcome: a kind, or a name of a machine's own, which is
 /// neither a success nor a failure.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Head {
     Ok,
     Fail,
@@ -230,6 +240,7 @@ pub enum Head {
 
 /// A literal: a lowercase word, a whole number, or quoted text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Literal {
     Word(String),
     Number(i64),
@@ -239,6 +250,7 @@ pub enum Literal {
 /// An expression whose meaning depends on where it goes: a machine, a list
 /// of machines, a value, or items. A parameter says which.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Term {
     /// `()`: nothing, which succeeds.
     Unit,
@@ -298,6 +310,7 @@ pub enum Term {
 
 /// An argument of a call.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Argument {
     /// By position.
     Given(Term),
@@ -333,6 +346,7 @@ pub struct Arm {
 
 /// A pattern, which an outcome matches or not, and which can take values.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Pattern {
     /// `@ok`, `@fail(3, NOTES, *)`, `handed-over`: an outcome by its head,
     /// and its values when it has parentheses.
@@ -354,6 +368,7 @@ pub enum Pattern {
 
 /// One place of a pattern.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PatternField {
     Literal(Literal),
     /// `NOTES`, `PR: Pr`: takes the value, when it reads as the type.
@@ -371,6 +386,7 @@ pub enum PatternField {
 
 /// Where an arm leads.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Target {
     /// A state of the same machine, given its parameters.
     State {
@@ -389,6 +405,7 @@ pub enum Target {
 /// The outcome a machine ends with: an outcome made of values, or a value
 /// that a pattern took whole.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Ending {
     Outcome { head: Head, values: Vec<Term> },
     Value(String),

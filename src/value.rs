@@ -14,6 +14,7 @@ use crate::syntax::Head;
 /// A value: text, a number, a list, a record, or an outcome with the values
 /// it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Val {
     Text(String),
     Number(i64),
@@ -230,6 +231,7 @@ pub fn under(head: &Head, pattern: &Head) -> bool {
 /// typed name takes is read as JSON when the type is not text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Reading {
     Text,
     Number,
@@ -308,6 +310,7 @@ impl Reading {
 /// A pattern, as a run matches it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Pat {
     Outcome {
         head: Head,
@@ -334,6 +337,7 @@ pub enum Pat {
 /// One place of a pattern, as a run matches it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum PatField {
     Literal(Val),
     Bind {
@@ -517,6 +521,7 @@ fn take_field(field: &PatField, value: &Val, taken: &mut Bindings) -> bool {
 /// sees and those an arm took.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Expr {
     /// A value known when the file loads.
     Known(Val),
@@ -544,6 +549,7 @@ pub enum Expr {
 /// A piece of text: as it is written, or a value filled in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Piece {
     Text(String),
     Fill(Expr),
@@ -551,6 +557,7 @@ pub enum Piece {
 
 /// What an expression is evaluated with: the values the run keeps, and
 /// those an arm took.
+#[derive(Debug, Clone, Copy)]
 pub struct Scope<'a> {
     pub slots: &'a BTreeMap<String, Val>,
     pub bound: &'a Bindings,
@@ -665,6 +672,7 @@ pub fn fill(pieces: &[Piece], scope: &Scope) -> String {
 /// Data whose strings have values filled in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Data {
     Text(Vec<Piece>),
     /// A standalone `"{{EXPR}}"` JSON slot filled with the value's native JSON.

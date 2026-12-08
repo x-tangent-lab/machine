@@ -85,7 +85,9 @@ impl Flat {
         for _ in &open {
             dot.push_str("}\n");
         }
-        dot.push_str(&format!("{start} -> {}\n", id[self.start.as_str()]));
+        if let Some(&entry) = id.get(self.start.as_str()) {
+            dot.push_str(&format!("{start} -> {entry}\n"));
+        }
         for (name, step) in &self.states {
             if let Does::Call { start } = &step.does
                 && let Some(to) = id.get(target(start))
@@ -114,7 +116,9 @@ impl Flat {
     /// Draws one state, as the node of this number, and the machines of a
     /// parallel state around it.
     fn node(&self, name: &str, label: &str, id: usize, ids: &mut usize, dot: &mut String) {
-        let step = &self.states[name];
+        let Some(step) = self.states.get(name) else {
+            return;
+        };
         let mut label = label.to_owned();
         let mut tooltip = name.to_owned();
         let shape = match &step.does {

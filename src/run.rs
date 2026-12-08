@@ -7,6 +7,7 @@
 //! wait from a shell command.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use crate::{At, Doing, Flat, Position, Stopped, Task, Val, VisitChain};
 
 /// Which output stream of a command produced a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stream {
     Stdout,
     Stderr,
@@ -36,6 +38,15 @@ pub enum Stream {
 #[derive(Clone, Default)]
 pub struct Cancel {
     inner: Arc<CancelInner>,
+}
+
+impl fmt::Debug for Cancel {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter
+            .debug_struct("Cancel")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -148,7 +159,8 @@ impl Drop for PgidGuard {
 }
 
 /// Execution options for [`Flat::run_with`].
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RunOptions {
     /// Maximum number of work tasks (`Command`, `Arguments`, `Data`) running
     /// concurrently. `Wait` tasks are never queued behind this limit.
@@ -158,7 +170,28 @@ pub struct RunOptions {
     pub cancel: Option<Cancel>,
 }
 
+impl RunOptions {
+    /// Creates default execution options (unbounded concurrency, no cancel handle).
+    pub fn new() -> RunOptions {
+        RunOptions::default()
+    }
+
+    /// Sets the maximum number of concurrent work tasks.
+    pub fn concurrency(mut self, limit: usize) -> RunOptions {
+        self.concurrency = Some(limit);
+        self
+    }
+
+    /// Sets the cancellation handle for the run.
+    pub fn cancel(mut self, cancel: Cancel) -> RunOptions {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
 /// Runtime context passed to each task invoked by [`Flat::run_with`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Context {
     /// Cancellation handle for this task (cancelled when the run is cancelled).
     pub cancel: Cancel,
@@ -172,6 +205,7 @@ pub type OutputHook<'a> = dyn Fn(&str, Stream, &str) + Sync + 'a;
 /// Per-call runtime controls for [`Running::shell_with`] that are not part of
 /// serializable [`Running`] configuration.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct ShellOptions<'a> {
     /// Cancellation handle whose tracked child process group is killed on cancel.
     pub cancel: Option<&'a Cancel>,
@@ -182,6 +216,42 @@ pub struct ShellOptions<'a> {
     /// every line written by the command (flushing any trailing partial line
     /// on EOF).
     pub on_output: Option<&'a OutputHook<'a>>,
+}
+
+impl<'a> ShellOptions<'a> {
+    /// Creates default per-call shell options (no cancel handle, untagged, no output hook).
+    pub fn new() -> ShellOptions<'a> {
+        ShellOptions::default()
+    }
+
+    /// Attaches a cancellation handle whose tracked child process group is killed on cancel.
+    pub fn cancel(mut self, cancel: &'a Cancel) -> ShellOptions<'a> {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Controls whether output lines written to stderr are prefixed with `[<state>] `.
+    pub fn tag(mut self, tag: bool) -> ShellOptions<'a> {
+        self.tag = tag;
+        self
+    }
+
+    /// Attaches a line-buffered output callback invoked for every stdout/stderr line.
+    pub fn on_output(mut self, hook: &'a OutputHook<'a>) -> ShellOptions<'a> {
+        self.on_output = Some(hook);
+        self
+    }
+}
+
+impl fmt::Debug for ShellOptions<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter
+            .debug_struct("ShellOptions")
+            .field("cancel", &self.cancel)
+            .field("tag", &self.tag)
+            .field("on_output", &self.on_output.is_some())
+            .finish()
+    }
 }
 
 #[cfg(unix)]
@@ -276,6 +346,7 @@ mod unix {
 
 /// How a whole run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ran {
     /// The machine ended, at this state, with this outcome.
     Ended(String, Val),
@@ -320,6 +391,7 @@ impl Flat {
         wait: impl Fn(&Task, &Context) -> Option<Val> + Sync,
     ) -> Result<Ran, Stopped> {
         self.check_runnable()?;
+        self.validate_position(&from)?;
         let root_cancel = options.cancel.clone().unwrap_or_default();
         if root_cancel.is_cancelled() {
             return Err(Stopped::Cancelled(Box::new(from)));

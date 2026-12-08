@@ -23,6 +23,7 @@ const JOINS: usize = 256;
 
 /// What exploring found.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Exploration {
     /// The paths to each end of the machine, by its state.
     pub ends: BTreeMap<String, Ending>,
@@ -41,6 +42,7 @@ pub struct Exploration {
 /// The paths to one end. A path is its moves: each state, then the arm that
 /// its outcome took, as in `look:@ok(pending, *)`, and the end last.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Ending {
     pub paths: u64,
     pub shortest: Vec<String>,
@@ -169,7 +171,7 @@ impl Flat {
     /// The index, rule, and post-rename outcome of the first arm that matches
     /// `outcome` at `state`.
     fn matched_arm(&self, state: &str, outcome: &Val) -> Option<(usize, &Rule, Val)> {
-        let step = &self.states[state];
+        let step = self.states.get(state)?;
         let mut outcome = outcome.clone();
         for rename in &step.renames {
             if let Some(bound) = rename
@@ -386,7 +388,9 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
 
     // For any arm still uncovered, synthesize a witness tuple directly from its
     // patterns and the exclusions implied by earlier arms.
-    let step = &flat.states[state];
+    let Some(step) = flat.states.get(state) else {
+        return joins;
+    };
     for (arm_index, arm) in step.arms.iter().enumerate() {
         if joins.len() >= JOINS {
             break;
@@ -488,7 +492,9 @@ fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMo
 
     // For any uncovered non-early arm that requires a longer positional list
     // pattern (e.g. `[@ok, @ok, @ok]`), synthesize a witness at that arity.
-    let step = &flat.states[state];
+    let Some(step) = flat.states.get(state) else {
+        return joins;
+    };
     if !elem_outcomes.is_empty() {
         let dummy_flat = || Flat {
             machine: String::new(),
@@ -598,7 +604,7 @@ fn find_arm_witness(
             list
         })
         .collect();
-    let step = &flat.states[state];
+    let step = flat.states.get(state)?;
     let no_renames = step.renames.is_empty();
     let mut forbidden_fields: Vec<&PatField> = Vec::new();
     if no_renames {
@@ -1005,7 +1011,10 @@ impl Exploring<'_> {
             return;
         }
         let state = position.state.clone();
-        let step = &flat.states[&state];
+        let Some(step) = flat.states.get(&state) else {
+            self.refused.insert((state, "unknown state".into()));
+            return;
+        };
         if matches!(step.does, Does::Parallel(_) | Does::ForEach(_)) {
             let tries = self.joins.get(state.as_str()).cloned().unwrap_or_default();
             for item in tries {

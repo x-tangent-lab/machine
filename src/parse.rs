@@ -26,6 +26,7 @@ use crate::syntax::{
 
 /// What is wrong in a file: the first thing found, and its line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Error {
     pub line: usize,
     pub message: String,

@@ -127,6 +127,7 @@ impl<'de> Deserialize<'de> for Flat {
 
 /// A state of a flat machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Step {
     #[serde(flatten)]
     pub does: Does,
@@ -165,6 +166,7 @@ fn is_false(value: &bool) -> bool {
 
 /// An arm, or a new name: the patterns it takes, and what follows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Rule {
     #[serde(default, skip_serializing_if = "is_false")]
     pub early: bool,
@@ -177,6 +179,7 @@ pub struct Rule {
 /// What follows an arm, or a new name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum To {
     /// Enters a state, which first takes these values.
     Enter {
@@ -197,6 +200,7 @@ pub enum To {
 /// the flat machine, the machine that it copied, and the item that it runs
 /// it for, if the state has items.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Call {
     pub state: String,
     pub machine: String,
@@ -207,6 +211,7 @@ pub struct Call {
 /// One branch of a parallel state: its flat machine, and the indices of
 /// earlier branches that must end with `@ok` before this branch may start.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Branch {
     pub flat: Flat,
     pub after: Vec<usize>,
@@ -254,6 +259,7 @@ impl<'de> Deserialize<'de> for Branch {
 /// Dynamic parallel fan-out: evaluates `items` at runtime to a list, binds
 /// each element into `slot`, and runs `body` once per element side by side.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ForEach {
     pub items: Expr,
     pub slot: String,
@@ -310,6 +316,7 @@ impl<'de> Deserialize<'de> for ForEach {
 
 /// The phase of one branch inside a parallel state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BranchState {
     /// Waiting for predecessors in `after` to end with `@ok`.
     Pending,
@@ -387,6 +394,7 @@ impl BranchState {
 /// What a state of a flat machine does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Does {
     Work(Work),
     Wait(Asking),
@@ -413,6 +421,7 @@ pub enum Does {
 /// Work: a command line, an argument list, or data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Work {
     /// A command line for the shell, with the values it pastes, and those it
     /// finds in its environment.
@@ -434,6 +443,7 @@ pub enum Work {
 /// A wait: what it is about, how long it waits at most, and the answers its
 /// arms name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Asking {
     pub about: Data,
     #[serde(
@@ -449,6 +459,7 @@ pub struct Asking {
 /// Work or a wait with its values filled in, as it is to be done.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum Doing {
     Command {
         line: String,
@@ -479,6 +490,7 @@ pub enum Doing {
 /// is, and the outcome it ended with, once it has. It is written and read
 /// as data, so that a run can go on later from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Position {
     pub state: String,
     pub visits: BTreeMap<String, u32>,
@@ -530,6 +542,7 @@ impl<'de> Deserialize<'de> for Position {
 
 /// What there is to do at a position.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum At<'a> {
     /// What the run waits for: the work or the wait of each state it is in,
     /// one for each branch that has not ended, filled in. Each ends with an
@@ -543,6 +556,7 @@ pub enum At<'a> {
 /// does, filled in, how many times one call of its machine has entered it
 /// (this time included), and its time limit if any.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Task {
     pub state: String,
     pub doing: Doing,
@@ -555,9 +569,34 @@ pub struct Task {
     pub limit: Option<Duration>,
 }
 
+impl Task {
+    /// Creates a pending task for `state` doing `doing` (first entry, no time limit).
+    pub fn new(state: impl Into<String>, doing: Doing) -> Task {
+        Task {
+            state: state.into(),
+            doing,
+            entry: 1,
+            limit: None,
+        }
+    }
+
+    /// Sets the entry count for this task.
+    pub fn entry(mut self, entry: u32) -> Task {
+        self.entry = entry;
+        self
+    }
+
+    /// Sets the time limit for this task.
+    pub fn limit(mut self, limit: Duration) -> Task {
+        self.limit = Some(limit);
+        self
+    }
+}
+
 /// An outcome that leads nowhere from the state that ended with it, or the
 /// outcome of a state that the run is not in.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Refused {
     pub state: String,
     pub outcome: String,
@@ -577,6 +616,7 @@ impl std::error::Error for Refused {}
 
 /// Why a whole run stopped before its end, or why a flat machine cannot run.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stopped {
     /// An outcome that the run could not take.
     Refused(Refused),
@@ -730,15 +770,56 @@ impl Flat {
         }
     }
 
+    /// Validates that `position` (and any active nested branch positions)
+    /// matches this flat machine's states and branch layout.
+    pub fn validate_position(&self, position: &Position) -> Result<(), Refused> {
+        let Some(step) = self.states.get(&position.state) else {
+            return Err(Refused {
+                state: position.state.clone(),
+                outcome: "unknown state".into(),
+            });
+        };
+        if position.ended.is_some() {
+            return Ok(());
+        }
+        match &step.does {
+            Does::Parallel(branches) => {
+                if position.branches.len() != branches.len() {
+                    return Err(Refused {
+                        state: position.state.clone(),
+                        outcome: format!(
+                            "expected {} parallel branches, found {}",
+                            branches.len(),
+                            position.branches.len()
+                        ),
+                    });
+                }
+                for (branch, state) in branches.iter().zip(&position.branches) {
+                    if let BranchState::Active(branch_pos) = state {
+                        branch.flat.validate_position(branch_pos)?;
+                    }
+                }
+            }
+            Does::ForEach(for_each) => {
+                for state in &position.branches {
+                    if let BranchState::Active(branch_pos) = state {
+                        for_each.body.validate_position(branch_pos)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The tasks of a position, filled in with its values.
     fn tasks(&self, position: &Position) -> Vec<Task> {
         if position.ended.is_some() {
             return Vec::new();
         }
-        let (state, step) = self
-            .states
-            .get_key_value(&position.state)
-            .expect("a state of the machine");
+        let Some((state, step)) = self.states.get_key_value(&position.state) else {
+            return Vec::new();
+        };
         match &step.does {
             Does::Parallel(branches) => branches
                 .iter()
@@ -805,7 +886,9 @@ impl Flat {
         if position.ended.is_some() {
             return;
         }
-        let step = &self.states[&position.state];
+        let Some(step) = self.states.get(&position.state) else {
+            return;
+        };
         chain.push(position.visits.clone());
         match &step.does {
             Does::Parallel(branches) => {
@@ -847,6 +930,7 @@ impl Flat {
         state: &str,
         outcome: &Val,
     ) -> Result<Position, Refused> {
+        self.validate_position(position)?;
         let refused = || Refused {
             state: state.to_owned(),
             outcome: outcome.to_string(),
@@ -866,9 +950,15 @@ impl Flat {
         if position.ended.is_some() {
             return Ok(None);
         }
+        let Some(step) = self.states.get(&position.state) else {
+            return Ok(None);
+        };
         let mut moves = 0;
-        match &self.states[&position.state].does {
+        match &step.does {
             Does::Parallel(branches) => {
+                if position.branches.len() != branches.len() {
+                    return Ok(None);
+                }
                 for (index, branch) in branches.iter().enumerate() {
                     let BranchState::Active(branch_position) = &position.branches[index] else {
                         continue;
@@ -956,7 +1046,7 @@ impl Flat {
     /// The outcome of a parallel or dynamic `for` state whose branches have
     /// all ended or been blocked: the list of their outcomes, in their order.
     fn joined(&self, position: &Position) -> Option<Val> {
-        let count = match &self.states[&position.state].does {
+        let count = match &self.states.get(&position.state)?.does {
             Does::Parallel(branches) => branches.len(),
             Does::ForEach(_) => position.branches.len(),
             _ => return None,
@@ -978,7 +1068,7 @@ impl Flat {
         state: &str,
         partial: &[Option<Val>],
     ) -> Option<(usize, &'a Rule, Bindings)> {
-        let step = &self.states[state];
+        let step = self.states.get(state)?;
         for (index, arm) in step.arms.iter().enumerate() {
             if !arm.early {
                 break;
@@ -1069,7 +1159,9 @@ impl Flat {
             state: state.to_owned(),
             outcome: outcome.to_string(),
         };
-        let step = &self.states[state];
+        let Some(step) = self.states.get(state) else {
+            return Err(refused(&outcome));
+        };
         for rename in &step.renames {
             if let Some(bound) = first_match(&rename.patterns, &outcome) {
                 if let To::Rename(renamed) = &rename.to {
@@ -1155,7 +1247,12 @@ impl Flat {
         moves: &mut usize,
         exploring: bool,
     ) -> Result<Position, Refused> {
-        let step = &self.states[state];
+        let Some(step) = self.states.get(state) else {
+            return Err(Refused {
+                state: state.to_owned(),
+                outcome: "unknown state".into(),
+            });
+        };
         position.state = state.to_owned();
         let entered = position.visits.get(state).copied().unwrap_or(0);
         if step.visits.is_some_and(|cap| entered >= cap) {
@@ -1248,7 +1345,13 @@ impl Flat {
         moves: &mut usize,
         exploring: bool,
     ) -> Result<Position, Refused> {
-        for arm in &self.states[state].arms {
+        let Some(step) = self.states.get(state) else {
+            return Err(Refused {
+                state: state.to_owned(),
+                outcome: outcome.to_string(),
+            });
+        };
+        for arm in &step.arms {
             if let Some(bound) = first_match(&arm.patterns, &outcome) {
                 let bound = with_whole(bound, &outcome);
                 position.state = state.to_owned();

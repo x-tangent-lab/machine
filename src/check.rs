@@ -21,11 +21,37 @@ impl Flat {
     /// for a machine whose every run ends.
     pub fn check(&self) -> Vec<Diagnostic> {
         let mut wrong = Vec::new();
+        if !self.states.contains_key(&self.start) {
+            wrong.push(Diagnostic::at_state(
+                &self.start,
+                format!("start state `{}` does not exist", self.start),
+            ));
+        }
         for (name, step) in &self.states {
+            if let Does::Call { start } = &step.does {
+                let to = target(start);
+                if !to.is_empty() && !self.states.contains_key(to) {
+                    wrong.push(Diagnostic::at_state(
+                        name,
+                        format!("state `{name}` refers to unknown state `{to}`"),
+                    ));
+                }
+            }
+            for arm in &step.arms {
+                let to = target(&arm.to);
+                if !to.is_empty() && !self.states.contains_key(to) {
+                    wrong.push(Diagnostic::at_state(
+                        name,
+                        format!("state `{name}` refers to unknown state `{to}`"),
+                    ));
+                }
+            }
             let reachable = self.reach((name, false));
-            let ends = reachable
-                .iter()
-                .any(|(state, _)| matches!(self.states[*state].does, Does::End {}));
+            let ends = reachable.iter().any(|(state, _)| {
+                self.states
+                    .get(*state)
+                    .is_some_and(|step| matches!(step.does, Does::End {}))
+            });
             if !ends {
                 wrong.push(Diagnostic::at_state(
                     name,
@@ -75,7 +101,13 @@ impl Flat {
             let mut more = false;
             for circle in &circles {
                 for (name, fed) in circle {
-                    if *fed || cut.contains(name) || self.states[*name].visits.is_none() {
+                    if *fed
+                        || cut.contains(name)
+                        || self
+                            .states
+                            .get(*name)
+                            .is_none_or(|step| step.visits.is_none())
+                    {
                         continue;
                     }
                     let enters_again = self
@@ -141,7 +173,7 @@ impl Flat {
     /// Where `@exhausted` leads from a state.
     fn exhausted(&self, state: &str) -> Option<Node<'_>> {
         let outcome = Val::outcome(Head::Exhausted, Vec::new());
-        let arm = self.states[state].arms.iter().find(|arm| {
+        let arm = self.states.get(state)?.arms.iter().find(|arm| {
             arm.patterns
                 .iter()
                 .any(|pattern| pattern.matches(&outcome).is_some())
@@ -152,7 +184,9 @@ impl Flat {
     /// Where a run goes from a place: from entering a call, to what it
     /// starts; from anything else, by its arms.
     fn edges<'a>(&'a self, (state, fed): Node<'a>) -> Vec<Node<'a>> {
-        let step = &self.states[state];
+        let Some(step) = self.states.get(state) else {
+            return Vec::new();
+        };
         match &step.does {
             Does::Call { start } if !fed => vec![node(start)],
             Does::End {} => Vec::new(),
