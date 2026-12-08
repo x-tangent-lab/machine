@@ -15,7 +15,7 @@ use crate::syntax::{
 use crate::value::head_name;
 
 /// Writes a syntax tree as canonical `.machine` source text, laid out by the
-/// same rules as [`format`]. Refuses trees that cannot be written as valid
+/// same rules as [`format()`]. Refuses trees that cannot be written as valid
 /// machine text without changing what they say.
 pub fn format_module(module: &Module) -> Result<String, ParseError> {
     let raw = write_module(module);

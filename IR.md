@@ -340,7 +340,7 @@ When finished, `"run"` is `{"ended": {"state": "<end-state>", "outcome": <Val>}}
 
 ## Deterministic Stepping Semantics
 
-Any conformant runtime executing a `Flat` IR implements three pure operations:
+Any conformant runtime executing a `Flat` IR validates structural integrity (`flat.start` exists in `flat.states`, every `To::Enter`/`Feed`/`End` target exists in `flat.states`, every `Branch.after` index is strictly less than its branch index, and nested `Parallel` branches / `ForEach` bodies satisfy the same invariants; `Position` references existing states and matching parallel branch counts) and implements three pure operations:
 
 1. **`start(flat) -> Position`:** Initialize `state = flat.start`, empty `visits`/`branches`/`slots`, `ended = None`, then `enter(pos, flat.start)`.
 2. **`enter(pos, state)`:**

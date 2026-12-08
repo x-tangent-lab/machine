@@ -849,7 +849,7 @@ States and caps:
 | "LINES is already a parameter of change: values never change, so a name is taken once" | a state takes the name of a parameter of its machine |
 | "[0]: a cap is from 1 to 4294967295" | a cap is 0, or too large |
 | "[TRIES]: a cap takes a parameter of its machine, known when the file loads" | a cap names a parameter of its state, or a name that is not in sight |
-| "[TRIES]: a cap is a number from 1" | a cap names a value that is no number from 1, or that the run does not give |
+| "[TRIES]: a cap is a number from 1" | a cap names a value that is not a positive number (an unpassed `Number` entry parameter leaves the machine checkable/explorable/drawable and records `TRIES` in `step.missing` so running is refused until supplied) |
 | "a time limit must be greater than zero", "TIMEOUT: a time limit must be greater than zero" | a state or wait limit is `0s` |
 | "TIMEOUT: `nope` is not a length of time" | a machine parameter used as a time limit does not parse as a duration |
 | "TIMEOUT: a time limit takes a parameter of its machine, known when the file loads" | a time limit names a state parameter or a name not in sight |
@@ -1088,10 +1088,11 @@ publish(
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all `Diagnostic`s from loading/flattening and `Flat::check` so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: a list of structured `Diagnostic` values (`file`, `line`, `state`, `message`), each formatting as `file:line: message` (or `message`) and serializing cleanly to JSON.
 - `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
-- `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is.
+- `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is. It also validates structural integrity of deserialized `Flat` graphs (missing `start` state, dangling `To` targets, and recursive branch/`for-each` integrity).
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
-- A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, its entry count, and its optional `limit`, or the end; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
+- A run goes step by step with `start`, which gives the first `Position`; `at`, which gives what there is to do `At` a position, as a `Task` for each state with what it is `Doing`, filled in, its entry count, and its optional `limit`, or the end; `validate_position`, which verifies that a deserialized `Position` matches the flat machine's states and branches; and `next`, which gives the position once a state has ended with an outcome, or says that it is `Refused`. A position is data too.
+- Public IR/runtime/syntax enums and forward-evolving options/output structs (`RunOptions`, `ShellOptions`, `Context`, `Diagnostic`, `ParseError`, `Exploration`, `Ending`, `Task`, `Step`, `Rule`, `Call`, `Branch`, `ForEach`, `Asking`, `Position`, `Refused`) are `#[non_exhaustive]`; `RunOptions`, `ShellOptions`, and `Task` provide builder constructors, while `syntax` AST structs and `Running` remain directly constructible.
 - `run` does a whole run from a position, and `run_with` adds `RunOptions` (work-only `concurrency` and `Cancel`) while passing a `Context` (`cancel`, `concurrent`) to each task. `check_runnable` runs the same pre-run open/missing validation for custom step-by-step callers.
 - `run` does the tasks of machines side by side at the same time, each on a thread of its own. A task that panics makes the run panic.
 - `shell_check` gives what keeps a flat machine from running with commands as its work: the states whose work is data.
@@ -1107,7 +1108,7 @@ publish(
 
 ## The command
 
-`machine`, then a subcommand (`check`, `explore`, `flatten`, `graph`, `run`, `resume`, `fmt`), then its options and arguments, read by `clic` (`v1.1.0`). `check`, `explore`, `flatten`, `graph` and `run` accept TOML or JSON config files via `-c` / `--config` (repeatable, merged in order), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` to clear inherited keys. `fmt` and `resume` take positional file paths. Built-in flags include `--help`, `--version`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`. Automatic `MACHINE_*` CLI environment binding is disabled (`no_env`) so hook variables (`MACHINE_STATE`, `MACHINE_WORK`, …) and `MACHINE_PATH` never collide with CLI options.
+`machine`, then a subcommand (`check`, `explore`, `flatten`, `graph`, `run`, `resume`, `fmt`), then its options and arguments, read by `clic` (`v2.0.0`). `check`, `explore`, `flatten`, `graph` and `run` accept TOML or JSON config files via `-c` / `--config` (repeatable, merged in order), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` to clear inherited keys. `fmt` and `resume` take positional file paths. Built-in flags include `--help`, `--version`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`. Automatic `MACHINE_*` CLI environment binding is disabled (`no_env`) so hook variables (`MACHINE_STATE`, `MACHINE_WORK`, …) and `MACHINE_PATH` never collide with CLI options.
 
 ```text
 machine check -c flow.toml
@@ -1158,8 +1159,9 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 ### `check`
 
-- It says what is wrong with the flat machine, one thing on each line of the standard error.
+- It says what is wrong with the machine, one thing on each line of the standard error.
 - It prints nothing, and ends with 0, when nothing is wrong.
+- With `--json`, it prints the diagnostics as a JSON array on standard output (`[]` with exit 0 when clean, non-empty array of `Diagnostic` objects with exit 1 when errors are found).
 
 ### `explore`
 
@@ -1184,7 +1186,7 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - An outcome is printed as it is written in the language. A text that is a lowercase word is bare, and any other is between quotes: `@ok("TODO: say goodbye", "")`.
 - What the commands write goes to the standard error, unless `show` is `false`, and to `logs`.
 - It reads the answers to its waits on its input, and asks `answer` when there is one.
-- With `save`, it writes the file once nothing is left to do but waits without an answer, and ends with 75.
+- With `save`, it writes the file once nothing is left to do but waits without an answer, and ends with 75. If interrupted by `SIGINT` or `SIGTERM` while `save` is set, it persists the last consistent `Position` and active wait deadlines to the save file before exiting with `128 + signal`, so `machine resume` can continue from that checkpoint.
 - It ends with 0 when the machine ended with a success, and with 1 when it ended with anything else, when the run was refused, or when it stopped on an outcome that no arm takes.
 
 ### `resume`
@@ -1195,13 +1197,13 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 ### `fmt`
 
-- It takes machine files and folders in place of a chain, and writes each file in its layout.
+- It takes machine files and folders in place of a chain, and writes each file in its layout (or with `--check`, verifies layout without rewriting files).
 - A folder gives the files whose name ends with `.machine`, in it and in the folders that it holds, in the order of their names. A link to a folder is not followed.
-- It prints the name of each file that it changed.
+- It prints the name of each file that it changed (or would change under `--check`).
 - Each file is laid out before any is written.
 - It does not load the program: a file that parses is laid out even when it would not load.
-- A file that cannot be read or laid out is left as it is, and a folder that holds no machine file is wrong. Each is said on the standard error, the other files are written, and the command ends with 1.
-- Otherwise it ends with 1 when it changed a file, so that a check can tell a file out of its layout, and with 0 when it changed none.
+- A file that cannot be read or laid out is left as it is, and a folder that holds no machine file is wrong. Each is said on the standard error, the other files are written (unless `--check` is set), and the command ends with 1.
+- Otherwise it ends with 1 when it changed (or would change) a file, so that a check can tell a file out of its layout, and with 0 when it changed none.
 
 ## Requirements and limits
 
