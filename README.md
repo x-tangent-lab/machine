@@ -100,7 +100,7 @@ All but `fmt` and `resume` load the files of the machine first, flatten it, and 
 
 What each verb does:
 
-- `check` says what is wrong with the flat machine, one thing on each line of the standard error.
+- `check` validates the machine modularly and says what is wrong, one thing on each line of the standard error (`--json` writes a JSON array of structured diagnostics to standard output instead).
 - `explore` prints a line of JSON for each end of the machine: how many paths lead to it, the shortest and the longest, each as its moves. A move is a state and the arm its outcome took, as `look:@ok(LINES, *)`, and the end is last. Then come the states that no path reaches, the arms that no path takes, and `"cut-short"` when there were too many paths to see them all.
 - `flatten` prints the flat machine as JSON.
 - `graph` prints the flat machine as a graph in DOT.
@@ -108,8 +108,8 @@ What each verb does:
   - It prints a line of JSON when a state starts, when it waits and what for, when it ends and with which outcome, and with the outcome of the machine. What the commands write goes to the standard error, unless `show` is `false`, and to `logs`.
   - It reads the answers to its waits on its input, one on each line: the state that waits, a space, and the answer. An answer can come before its state waits. Once the input has ended, a wait ends with `@timeout`.
   - `answer` is a command line that is asked first, each time a state waits. It finds the state in `MACHINE_STATE`, what the wait is about in `MACHINE_ABOUT`, as text or JSON, its limit in `MACHINE_LIMIT`, and the answers that its arms name in `MACHINE_ANSWERS`. The first line that it writes is the answer; when it writes nothing, it has asked elsewhere, and the answer comes on the input. It ends the wait with `@fail` when it fails, and with `@timeout` when the limit passes while it runs.
-  - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. The file holds the flat machine, `answer` and how commands run, where the run is with its values, and since when each wait waits, and until when.
-- `fmt` takes machine files and folders in place of a chain, writes each file in its layout, and prints the name of each one it changed. A folder gives the files whose name ends with `.machine` in it and in its folders, in the order of their names, and one that holds none is wrong. Each file is laid out before any is written, and one that cannot be read or laid out is left as it is, with what is wrong said.
+  - `save` is a file where the run keeps itself: it waits for no answer that is not there. It reads its input first, but from a terminal, and once nothing is left to do but waits without an answer, it writes the file and ends with 75. If interrupted by `SIGINT` or `SIGTERM`, it checkpoints the last consistent position to `save` before exiting with `128 + signal`. The file holds the flat machine, `answer` and how commands run, where the run is with its values, and since when each wait waits, and until when.
+- `fmt` takes machine files and folders in place of a chain, writes each file in its layout (or checks layout without rewriting when `--check` is passed), and prints the name of each one it changed (or would change). A folder gives the files whose name ends with `.machine` in it and in its folders, in the order of their names, and one that holds none is wrong. Each file is laid out before any is written, and one that cannot be read or laid out is left as it is, with what is wrong said.
 - `resume` takes such a file alone, and goes on with its run in the same way, with the answers on its input. A wait whose limit has passed ends with `@timeout`. It writes the file again, with how the run ended once it has; a run that has ended says so again. A lock, in the file's name with `.lock`, keeps two resumes from going on with the same run at once.
 
 The command ends with 0 when nothing is wrong (or `--help`/`--version` ran, or the machine ended with a success, or `fmt` changed nothing), with 1 on machine/config/I/O/runtime errors or when `fmt` changed a file, with 2 on CLI usage errors (unknown flag, missing subcommand, missing `entry`), and with 75 when the run saved itself to go on later.
@@ -608,6 +608,136 @@ assert_eq!(
     At::End(
         "^@fail(WHY)",
         &Val::outcome(Head::Fail, vec![Val::Text("timed-out".into())])
+    )
+);
+```
+
+</details>
+
+### Discover targets, fan out dynamically, retry, and clean up
+
+A workflow discovers a runtime list of typed `Target` records, fans out `deploy-one` across every discovered target with `fail-fast`, retries transient failures with polymorphic `std: retry`, and always runs cleanup with `std: with-cleanup` while preserving the exact outcome.
+
+```machine
+# rollout.machine
+use std: fail-fast, retry, with-cleanup
+
+type Target = (name: Text, region: Text)
+
+# Discovers deployment targets at runtime as JSON.
+discover -> @ok([Target]) | @fail(Text)
+  list: $ printf '[{"name":"api","region":"us"},{"name":"web","region":"eu"}]\n'
+    @ok(TARGETS: [Target], *)   -> ^@ok(TARGETS)
+    *                           -> ^@fail(discover)
+
+# Deploys one target, carrying its name in both success and failure outcomes.
+deploy-one(RELEASE, T: Target) -> @ok(Text) | @fail(Text)
+  work: $ echo "deploy $RELEASE to {{!T.name}} ({{!T.region}})"
+    @ok                         -> ^@ok(T.name)
+    @fail                       -> ^@fail(T.name)
+
+cleanup = $ echo "cleanup complete"
+
+# Polymorphic combinators compose directly with dynamic `for X in XS` fan-out.
+rollout(RELEASE) -> @ok([@ok(Text)]) | @fail(Text)
+  find: discover
+    @ok(TARGETS)                -> fan(TARGETS)
+    @fail(WHY)                  -> ^@fail(WHY)
+  fan(TARGETS: [Target]): with-cleanup(
+      retry(fail-fast(deploy-one(RELEASE, T) for T in TARGETS), RETRIES = 1),
+      cleanup
+    )
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail(WHO)                  -> ^@fail(WHO)
+```
+
+```console
+$ machine check --json entry=rollout.machine
+[]
+$ machine run entry=rollout.machine start=rollout arg.RELEASE=v1.0.0 | tail -n 1
+{"ended":"@ok([@ok(api), @ok(web)])"}
+```
+
+<details>
+<summary>The same in code</summary>
+
+```rust
+use std::collections::BTreeMap;
+
+use machine::syntax::Head;
+use machine::{At, Program, Val};
+
+let src = r#"
+use std: fail-fast, retry, with-cleanup
+
+type Target = (name: Text, region: Text)
+
+discover -> @ok([Target]) | @fail(Text)
+  list: {"op": "discover"}
+    @ok(TARGETS: [Target])      -> ^@ok(TARGETS)
+    *                           -> ^@fail(discover)
+
+deploy-one(RELEASE, T: Target) -> @ok(Text) | @fail(Text)
+  work: {"release": "{{RELEASE}}", "target": "{{T.name}}", "region": "{{T.region}}"}
+    @ok                         -> ^@ok(T.name)
+    *                           -> ^@fail(T.name)
+
+cleanup = {"op": "cleanup"}
+
+rollout(RELEASE) -> @ok([@ok(Text)]) | @fail(Text)
+  find: discover
+    @ok(TARGETS)                -> fan(TARGETS)
+    @fail(WHY)                  -> ^@fail(WHY)
+  fan(TARGETS: [Target]): with-cleanup(
+      retry(fail-fast(deploy-one(RELEASE, T) for T in TARGETS), RETRIES = 1),
+      cleanup
+    )
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail(WHO)                  -> ^@fail(WHO)
+"#;
+let program = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
+assert!(program.check_all(&BTreeMap::new()).is_empty());
+
+let args = BTreeMap::from([("RELEASE".into(), Val::Text("v1.0.0".into()))]);
+let flat = program.flatten(Some("rollout"), &args).unwrap();
+assert!(flat.check().is_empty());
+
+// Finite exploration covers empty, single, multi-element, and early-exit paths.
+let explored = flat.explore();
+assert!(explored.refused.is_empty());
+
+// Runtime discovery of 2 targets spawns dynamic `0` and `1` instances, then cleans up.
+let start = flat.start().unwrap();
+let target = |name: &str, region: &str| Val::Record {
+    ty: "Target".into(),
+    fields: BTreeMap::from([
+        ("name".into(), Val::Text(name.into())),
+        ("region".into(), Val::Text(region.into())),
+    ]),
+};
+let discovered = Val::outcome(
+    Head::Ok,
+    vec![Val::List(vec![target("api", "us"), target("web", "eu")])],
+);
+let p1 = flat.next(&start, "find/discover/list", &discovered).unwrap();
+let At::Pending(tasks) = flat.at(&p1) else { panic!("pending") };
+assert_eq!(tasks.len(), 2);
+let p2 = flat.next(&p1, &tasks[0].state, &Val::ok()).unwrap();
+let p3 = flat.next(&p2, &tasks[1].state, &Val::ok()).unwrap();
+let At::Pending(clean) = flat.at(&p3) else { panic!("cleanup") };
+assert_eq!(clean.len(), 1);
+let done = flat.next(&p3, &clean[0].state, &Val::ok()).unwrap();
+assert_eq!(
+    flat.at(&done),
+    At::End(
+        "^@ok(OKS)",
+        &Val::outcome(
+            Head::Ok,
+            vec![Val::List(vec![
+                Val::outcome(Head::Ok, vec![Val::Text("api".into())]),
+                Val::outcome(Head::Ok, vec![Val::Text("web".into())]),
+            ])]
+        )
     )
 );
 ```

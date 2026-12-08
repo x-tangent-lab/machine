@@ -385,7 +385,7 @@ Machines as arguments:
 | `review(PR) = review(PR, bots = reviewers)` | a machine written in place, with its own parameters |
 
 - When a parameter is called with values, a machine given to it by its name takes them, in their order, as its first parameters. Its other parameters, values or machines, have defaults, and the name is not itself a parameter.
-- A call, a list of machines or `()` takes no value: when the parameter is called with values, it is refused.
+- A call or a list of machines takes no value: when the parameter is called with values, it is refused. `()` is accepted for any machine parameter (including ones that take values), doing nothing and ending with `@ok`.
 - A machine written in place is the name of the parameter, its own parameters in capitals between parentheses, `=`, and what it runs. It has as many parameters as the type of the parameter names values, in their order. What it runs sees them, and the values where it is written.
 - In `review(PR) = review(PR, bots = reviewers)`, the name before `=` is the parameter that is given, and the name after it is the machine that the file imports.
 - A machine fits its parameter when each outcome it can end with, after its new names, fits the parameter's outcomes. One that does not is refused where it is given.
@@ -1300,7 +1300,7 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - An arm runs no work: a command between two states is a state of its own (28 November 2026).
 - Data is data: what it is for is not a question for the language (28 November 2026).
 - The standard library holds `all` and `any` only, for now (28 November 2026). On 6 December 2026 the owner approved Phase 2 extensions (sibling auto-disambiguation and explicit labels, static DAGs with `<` and `@blocked`, `run_with` concurrency/cancellation/streaming/PGID cleanup, `Program::check_all` and typed JSON interpolation, per-step work timeouts with variable duration limits, and `!` early-exit arms with `std: fail-fast` and `std: race`) and Phase 3 standardization (pure `wasm32`-ready core behind `run`/`command` features, strict `SCHEMA_VERSION = 1` JSON IR specified in `IR.md`, golden conformance suite in `conformance/`, and MIT licensing). On 7 December 2026 the owner approved Phase 4 (upper-bounded outcome polymorphism with `std: retry`, `fallback`, and `with-cleanup`; separating modular type-checking from flattening while keeping `Flat` inlined and `SCHEMA_VERSION = 1` additive; and comprehension dynamic fan-out `term for X in XS`).
-- The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)". On 7 December 2026 the owner upgraded the CLI to `clic v1.1.0` with `overrides = "both"` (POSIX `--flag` and bare `key=value`, TOML and JSON config files via `-c`/`--config`, `--unset`), `no_env` (avoiding collisions with `MACHINE_PATH` and hook env vars), and standard `clic::exit` codes (`0`/`1`/`2`, plus `75` for saved runs).
+- The arguments of a run stay in the chain, as `arg.PR = 108`, and never in a machine file (28 November 2026). The chain is the owner's design of 26 November 2026: arguments are "just a list of strings, multiple toml / override can be chained", and a path is "relative to the file it is in (or the working dir when passed as argument)". On 7–8 December 2026 the owner upgraded the CLI to `clic v2.0.0` with `overrides = "both"` (POSIX `--flag` and bare `key=value`, TOML and JSON config files via `-c`/`--config`, `--unset`), `no_env` (avoiding collisions with `MACHINE_PATH` and hook env vars), standard `clic::exit` codes (`0`/`1`/`2`, plus `75` for saved runs), `fmt --check`, `check --json`, and `SIGINT`/`SIGTERM` checkpointing into `save`.
 - The library keeps a model that a program can build in code (28 November 2026).
 - The tests have one complete example of the language as their fixture, and each refusal is a change to it (28 November 2026).
 - How commands run, `show`, `logs`, `prefix`, `before` and `after`, is the owner's request. The owner said "ok" to their form, with a prefix that is an argument list and two commands that watch and change nothing (28 November 2026).
@@ -1308,53 +1308,12 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 - `fmt` takes files, and not a chain: "fmt should be able to format multiple files" (29 November 2026). It takes folders too: the owner's "yes" (29 November 2026).
 - What the crate says names no other component: its README, its comments, its messages and its examples (the owner, 25 and 29 November 2026).
 - A repository of its own, and no `test-support`. On 5 December 2026 the owner wrote of the libraries: "I'm thinking about moving the libraries to their own individual repo, to make sure they are developped independently, with their initial spec." On 6 December 2026: "move machine (with its spec and proposal) to a new repo. remove all test-support dependencies (it might be ok to remove what depends on it)". `test-support` is a crate of the repository that this crate came from. One test used it: it typed the commands that the README shows, with the command of the crate, and compared what they print. That test is removed, and nothing takes its place.
-
-Not confirmed by the owner:
-
-The owner left no comment on these on 28 November 2026, so they stand unless the owner says otherwise.
-
-- In a type, `@ok` alone is a success with no value, and `@fail(...)` a failure with any values. In a pattern, `@ok` alone takes any success.
-- Between the parentheses of an outcome in a type stand types or literals, which patterns take by position.
-- A value parameter is `Text` unless it says its type, and so is a parameter of a state.
-- Names by case: a type has a capital first and holds lowercase, a value is all capitals, and machines, states and outcomes of a machine's own are lowercase.
-- What reaches an arm is what the arms above it left, and a name takes that type.
-- The arms of a state are checked against what the state runs, as it is known where it is used.
-- Shared arms are written before the states and tried after a state's own. One that no state can reach is refused, and one that some states cannot reach is not.
-- A list inside a list of the same kind is taken into it. Machines one after the other run while each ends with `@ok`, and end with the outcome of the last one that ran.
-- The standard library is the module `std`, always found, and imported like any other.
-- No name is taken twice: a parameter of a state, a name that a pattern takes, or a parameter of a machine written in place cannot be a name that is in sight.
-- The output and the errors of a command lose their last line break, a literal matches the whole output, and a number matches a `Number`.
-- The environment of a command holds the text, the numbers and the lists that its state sees, and no record.
-- A machine inside a machine is called only by the states of its parent, the parent's header lists what its `^^` gives, and it sees the parent's parameters and not those of the state that calls it.
-- A state whose step is data has a `*` arm, and the names that its patterns take are read with their types during the run.
-- A wait ends with `@ok(Text)`, with `@fail` and no value, or with `@timeout`. Its answers are those that its arms name.
-- A record comes from JSON in a pattern, or is made with its type's name.
-- The type of a machine parameter lists the types of the values it is given.
-- A state with parameters and a cap writes the parameters first.
-- New names are written at a call, as arms among its arguments.
-- The names of the flat machine: a machine that is called adds its name, its states add theirs, and a parameter adds nothing.
-- A machine written as an argument serves a parameter that needs fewer or other values than its type names.
-- The command that answers waits finds the answers that the arms name in `MACHINE_ANSWERS`.
-- `check` only refuses: it has no warning.
-- The parameter says what an argument is: a value, items, a machine or a list of machines.
-- `@exhausted` and `@timeout` never leave their machine.
-- In a machine inside a machine inside a machine, three `^` end all three.
-- The layout puts one space around `|`.
-- The layout puts the arrows 32 columns in, or one space after the longest pattern.
-- The layout keeps the blank lines that a file has, several as one, but at the start of a level.
-- The layout does not force machines of one step apart.
-- A comment in a header or a call keeps it broken, and a comment that would follow a command line goes above it.
-- Data keeps its lines, each indented by how deep it is.
-- A folder that holds no machine file is wrong for `fmt`.
+- v1.0.0 sign-off (8 December 2026). The owner confirmed the v1.0.0 contract: lexical same-file nesting for inner machines (`^`/`^^`/`^^^`); `library` as a list of paths alongside `:`-separated `MACHINE_PATH`; next-free integer log numbering from `1`; strict `Number`/`Text` typing inside `.machine` files; `()` accepted as a no-op for parameterized machine parameters; unpassed `Number` cap parameters accepted in `flatten` as checkable/unrunnable via `step.missing`; `#[non_exhaustive]` public API enums and options/output structs with panic-free validation of deserialized `Flat` and `Position` JSON; and all remaining Nov 28 baseline language, type, pattern, arm, command, wait, and formatter rules (`@ok` meaning 0 fields in types and any `@ok` in patterns, `@exhausted`/`@timeout` never escaping a machine, no value shadowing, shared arm reachability, and canonical `fmt` layout).
 
 ## Not built
 
-- Roots on the command line as one text, separated by `:`, as `MACHINE_PATH` has them. It was in the draft of the language of 28 November 2026, and the owner chose that roots can be given on the command line (28 November 2026). An operation gives `library` as a list.
-- Log files numbered by the entries of their state in its call. It was in the draft of the language of 28 November 2026, and the owner said "ok" to the form of the logs that the draft gave. The number is the first that is free in the folder of the state.
-- A word or a number that takes the type that its place expects, so that `108` given to a `Text` parameter is text. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
-- `()` given to a parameter that is called with values. It was in the draft of the language of 28 November 2026. The owner did not comment on it.
-- A check of a machine whose cap names an argument that the run does not give. It was in the draft of the language of 28 November 2026. The owner approved caps given as arguments (28 November 2026), and was not asked about this part.
+None for v1.0.0.
 
 ## Open
 
-- A machine inside a machine. The owner's words were "only allowed if in same file". They were read as nesting that is written in the file, a machine inside the text of another, which is what is built. The owner was asked whether something else was meant, as a machine that is called from another file of its own, and did not answer. The pick is the reading that is built.
+None for v1.0.0.
