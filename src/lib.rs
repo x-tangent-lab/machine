@@ -15,6 +15,7 @@ mod print;
 #[cfg(feature = "run")]
 mod run;
 pub mod syntax;
+mod typecheck;
 mod types;
 mod value;
 

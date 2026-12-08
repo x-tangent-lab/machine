@@ -337,6 +337,27 @@ impl<'p> Expanding<'p> {
                 module,
                 machine,
                 around,
+            } if self.modular && around.is_none() => {
+                let body_space = if has_machine_params(machine)
+                    && matches!(&machine.body, Body::States(body) if body.inner.is_empty())
+                {
+                    self.specialize_space(module, machine, &run.scope)
+                        .unwrap_or(header_space)
+                } else {
+                    header_space
+                };
+                let (renames, space) =
+                    self.renames(&run.renames, &body_space, run.module, run.place, &run.name);
+                let mut step = plain(Does::Open {});
+                step.renames = renames;
+                step.arms = arms;
+                step.within = within.to_vec();
+                (step, space)
+            }
+            Callee::Machine {
+                module,
+                machine,
+                around,
             } => match &machine.body {
                 Body::Step(written) => {
                     let (renames, space) = self.renames(
@@ -1013,6 +1034,11 @@ impl<'p> Expanding<'p> {
                     ..
                 }) if number > 0 => u32::try_from(number).ok(),
                 Some(Known {
+                    expr: Expr::Missing(_),
+                    ty: Ty::Number,
+                    ..
+                }) if self.modular => Some(1),
+                Some(Known {
                     expr: Expr::Slot(_),
                     ..
                 })
@@ -1061,7 +1087,7 @@ impl<'p> Expanding<'p> {
         if let Does::Wait(asking) = &mut step.does {
             asking.answers = answers(&arms);
         }
-        if matches!(step.does, Does::Work(_) | Does::Wait(_)) {
+        if !self.modular && matches!(step.does, Does::Work(_) | Does::Wait(_)) {
             let mut task = space.clone();
             task.0.retain(|shape| {
                 !matches!(

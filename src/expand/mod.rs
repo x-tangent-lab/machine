@@ -45,7 +45,7 @@ impl Program {
         arguments: &BTreeMap<String, Val>,
     ) -> Result<Flat, Refusals> {
         let mut expanding = Expanding::new(self);
-        expanding.cycles();
+        let _ = expanding.cycles();
         if !expanding.wrong.is_empty() {
             return Err(Refusals(expanding.wrong.into_iter().collect()));
         }
@@ -56,52 +56,6 @@ impl Program {
             Some(flat) if wrong.is_empty() => Ok(flat),
             _ => Err(Refusals(wrong)),
         }
-    }
-
-    /// Flattens and checks every top-level machine (and every top-level type)
-    /// defined in the entry file, returning all refusals and `Flat::check`
-    /// errors. Useful for validating standalone `.machine` library files.
-    pub fn check_all(&self, arguments: &BTreeMap<String, Val>) -> Vec<Diagnostic> {
-        let mut wrong: BTreeSet<Diagnostic> = BTreeSet::new();
-        let entry = &self.modules[self.entry];
-        let mut machines = Vec::new();
-        let mut types = Vec::new();
-        for (index, definition) in entry.syntax.definitions.iter().enumerate() {
-            match definition {
-                Definition::Machine(machine) => machines.push(machine.name.as_str()),
-                Definition::Type(ty) => types.push((index, ty)),
-            }
-        }
-        // Check every top-level type definition in the entry file (including
-        // types not referenced by any machine in a type-only library).
-        let mut type_check = Expanding::new(self);
-        type_check.cycles();
-        for (index, ty) in types {
-            type_check.here = ty.place;
-            if !type_check.check_type_cycle(self.entry, index) {
-                match &ty.body {
-                    TypeBody::Record(fields) => {
-                        for field in fields {
-                            let _ = type_check.value_type(&field.ty, self.entry, &BTreeMap::new());
-                        }
-                    }
-                    TypeBody::Outcomes(outcomes) => {
-                        let _ = type_check.space(outcomes, self.entry, &BTreeMap::new());
-                    }
-                }
-            }
-        }
-        wrong.extend(type_check.wrong);
-        if !wrong.is_empty() && machines.is_empty() {
-            return wrong.into_iter().collect();
-        }
-        for name in machines {
-            match self.flatten(Some(name), arguments) {
-                Ok(flat) => wrong.extend(flat.check()),
-                Err(refusals) => wrong.extend(refusals.0),
-            }
-        }
-        wrong.into_iter().collect()
     }
 }
 
@@ -119,10 +73,10 @@ type Origin = (usize, String, String);
 
 /// A machine of a file, by the file and the names down to it: the
 /// machines it is written inside, then its own.
-type Node = (usize, Vec<String>);
+pub(crate) type Node = (usize, Vec<String>);
 
 /// The machines that each machine calls, with the state that calls.
-type Calls = BTreeMap<Node, Vec<(Node, String)>>;
+pub(crate) type Calls = BTreeMap<Node, Vec<(Node, String)>>;
 
 /// What a machine parameter was given.
 #[derive(Clone)]
@@ -292,9 +246,16 @@ enum Callee<'p> {
     },
 }
 
-/// An expansion under way.
-struct Expanding<'p> {
+/// An expansion (or modular type-check) under way.
+pub(crate) struct Expanding<'p> {
     program: &'p Program,
+    /// Whether checking modularly (one machine at a time against callee
+    /// signatures) instead of flattening call trees into concrete `Flat` states.
+    pub(super) modular: bool,
+    /// Cached outcome spaces of non-higher-order machines checked modularly.
+    pub(super) modular_spaces: BTreeMap<(usize, String), Space>,
+    /// Whether `cycles()` detected at least one recursive call cycle.
+    has_cycle: bool,
     wrong: BTreeSet<Diagnostic>,
     /// The states of each flat machine under way: the innermost last.
     flats: Vec<BTreeMap<String, Step>>,
@@ -316,6 +277,9 @@ impl<'p> Expanding<'p> {
     fn new(program: &'p Program) -> Expanding<'p> {
         Expanding {
             program,
+            modular: false,
+            modular_spaces: BTreeMap::new(),
+            has_cycle: false,
             wrong: BTreeSet::new(),
             flats: vec![BTreeMap::new()],
             here: Place::default(),
@@ -326,6 +290,32 @@ impl<'p> Expanding<'p> {
             origins: BTreeMap::new(),
             used: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn new_modular(program: &'p Program) -> Expanding<'p> {
+        let mut checker = Expanding::new(program);
+        checker.modular = true;
+        checker
+    }
+
+    pub(crate) fn set_place(&mut self, place: Place) {
+        self.here = place;
+    }
+
+    pub(crate) fn has_wrong(&self) -> bool {
+        !self.wrong.is_empty()
+    }
+
+    pub(crate) fn has_call_cycle(&self) -> bool {
+        self.has_cycle
+    }
+
+    pub(crate) fn take_wrong(&mut self) -> BTreeSet<Diagnostic> {
+        std::mem::take(&mut self.wrong)
+    }
+
+    pub(crate) fn cache_modular_space(&mut self, module: usize, name: String, space: Space) {
+        self.modular_spaces.insert((module, name), space);
     }
 
     fn file(&self, module: usize) -> &str {
@@ -365,7 +355,9 @@ impl<'p> Expanding<'p> {
 
     /// Says each machine that runs itself, through the calls that its text
     /// makes: a machine given as a parameter is the text of its caller.
-    fn cycles(&mut self) {
+    /// Returns the call graph so modular checking can walk reachable machines
+    /// in post-order without rebuilding it.
+    pub(crate) fn cycles(&mut self) -> Calls {
         let mut edges: Calls = BTreeMap::new();
         let mut places: BTreeMap<Node, Place> = BTreeMap::new();
         fn walk<'q>(
@@ -506,6 +498,7 @@ impl<'p> Expanding<'p> {
                 &mut done,
             );
         }
+        edges
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -537,6 +530,7 @@ impl<'p> Expanding<'p> {
             let name = node.1.last().cloned().unwrap_or_default();
             said.push(name.clone());
             let place = places.get(node).copied().unwrap_or_default();
+            self.has_cycle = true;
             self.refuse(
                 node.0,
                 place,
@@ -593,6 +587,36 @@ impl<'p> Expanding<'p> {
             )));
             return None;
         };
+        self.compile_entry(entry, machine, arguments, true).0
+    }
+
+    /// Checks one top-level machine modularly without inlining external
+    /// callees, returning its modular stub `Flat` (for intra-machine
+    /// termination/cap checking) and its computed outcome space.
+    pub(crate) fn check_machine(
+        &mut self,
+        module: usize,
+        machine: &'p MachineDefinition,
+        arguments: &BTreeMap<String, Val>,
+        is_entry_start: bool,
+    ) -> (Option<Flat>, Space) {
+        self.flats = vec![BTreeMap::new()];
+        self.origins.clear();
+        self.used.clear();
+        self.produced.clear();
+        self.declared_produced.clear();
+        let (flat, space) = self.compile_entry(module, machine, arguments, is_entry_start);
+        self.unused();
+        (flat, space)
+    }
+
+    fn compile_entry(
+        &mut self,
+        entry: usize,
+        machine: &'p MachineDefinition,
+        arguments: &BTreeMap<String, Val>,
+        is_entry_start: bool,
+    ) -> (Option<Flat>, Space) {
         let declared_type_params = self.declared_type_params(entry, machine, None);
         let mut scope = Scope {
             module: entry,
@@ -684,7 +708,7 @@ impl<'p> Expanding<'p> {
             }
         }
         let mut ends = BTreeSet::new();
-        let start = match &machine.body {
+        let (start, outcome_space) = match &machine.body {
             Body::States(_) => {
                 let header = match &machine.ends {
                     Some(ends) => self.space(ends, entry, &scope.declared_type_params),
@@ -700,7 +724,7 @@ impl<'p> Expanding<'p> {
                         Space::default()
                     }
                 };
-                self.machine_states(
+                let start = self.machine_states(
                     entry,
                     machine,
                     scope,
@@ -708,19 +732,21 @@ impl<'p> Expanding<'p> {
                     vec![Then::End(String::new())],
                     vec![Level {
                         owner: machine.name.clone(),
-                        header,
+                        header: header.clone(),
                         key: String::new(),
                     }],
                     &[],
                     &mut ends,
-                )
+                );
+                (start, header)
             }
             Body::Step(Written::Run(term)) => {
                 let plan = self.plan(term, &scope, entry, machine.place);
                 let then = Then::End("^".into());
                 match plan {
                     Plan::One(run)
-                        if run.renames.is_empty()
+                        if !self.modular
+                            && run.renames.is_empty()
                             && matches!(&run.callee, Callee::Machine { machine, .. } if matches!(machine.body, Body::States(_))) =>
                     {
                         let Callee::Machine {
@@ -735,7 +761,7 @@ impl<'p> Expanding<'p> {
                             Some(ends) => self.space(ends, module, &run.scope.declared_type_params),
                             None => Space::default(),
                         };
-                        self.machine_states(
+                        let start = self.machine_states(
                             module,
                             called,
                             run.scope,
@@ -743,23 +769,45 @@ impl<'p> Expanding<'p> {
                             vec![Then::End(String::new())],
                             vec![Level {
                                 owner: run.name.clone(),
-                                header,
+                                header: header.clone(),
                                 key: String::new(),
                             }],
                             &[],
                             &mut ends,
-                        )
+                        );
+                        (start, header)
                     }
                     Plan::Side(_) => {
-                        let (does, _) = self.parallel(plan, "", entry, machine.place);
-                        let step = plain(does);
+                        let (does, space) = self.parallel(plan, "", entry, machine.place);
+                        let mut step = plain(does);
+                        if self.modular && !is_entry_start {
+                            step.arms = then.arms(&mut ends);
+                        }
                         self.keep(&machine.name, step, entry, machine.place);
-                        Some(machine.name.clone())
+                        (Some(machine.name.clone()), space)
                     }
                     plan => {
-                        let (to, _) =
+                        let (to, space) =
                             self.compile(plan, "", &then, &[], entry, machine.place, &mut ends);
-                        self.started(to, &machine.name, entry, machine.place)
+                        if let Some(header) = &machine.ends {
+                            let header = self.space(header, entry, &scope.declared_type_params);
+                            if let Some(outside) = space.outside(&header).first() {
+                                self.refuse(
+                                    entry,
+                                    machine.place,
+                                    format!(
+                                        "{} can end with {outside}, which its header does not list",
+                                        machine.name
+                                    ),
+                                );
+                            }
+                        }
+                        let start = self.started(to, &machine.name, entry, machine.place);
+                        let space = match &machine.ends {
+                            Some(header) => self.space(header, entry, &scope.declared_type_params),
+                            None => space,
+                        };
+                        (start, space)
                     }
                 }
             }
@@ -767,28 +815,52 @@ impl<'p> Expanding<'p> {
                 let then = Then::End("^".into());
                 let (does, space, missing_limit) =
                     self.work(written, &scope, &machine.name, entry, machine.place);
+                if let Some(header) = &machine.ends {
+                    let header = self.space(header, entry, &scope.declared_type_params);
+                    if let Some(outside) = space.outside(&header).first() {
+                        self.refuse(
+                            entry,
+                            machine.place,
+                            format!(
+                                "{} can end with {outside}, which its header does not list",
+                                machine.name
+                            ),
+                        );
+                    }
+                }
                 let arms = then.arms(&mut ends);
                 let mut step = plain(does);
                 if let Some(name) = missing_limit {
                     step.missing.insert(name);
                 }
                 step.arms = arms;
-                step.samples = samples(&space, &[], &step.arms);
+                if !self.modular {
+                    step.samples = samples(&space, &[], &step.arms);
+                }
                 self.keep(&machine.name, step, entry, machine.place);
-                Some(machine.name.clone())
+                let space = match &machine.ends {
+                    Some(header) => self.space(header, entry, &scope.declared_type_params),
+                    None => space,
+                };
+                (Some(machine.name.clone()), space)
             }
         };
         for end in ends {
             self.keep(&end, plain(Does::End {}), entry, machine.place);
         }
-        let start = start?;
+        let Some(start) = start else {
+            return (None, outcome_space);
+        };
         let states = self.flats.pop().expect("the flat machine of the entry");
-        Some(Flat {
-            machine: machine.name.clone(),
-            item: None,
-            start,
-            states,
-        })
+        (
+            Some(Flat {
+                machine: machine.name.clone(),
+                item: None,
+                start,
+                states,
+            }),
+            outcome_space,
+        )
     }
 
     /// The name of the state where a run starts, for what a term starts.
@@ -823,7 +895,7 @@ impl<'p> Expanding<'p> {
 
     /// Checks that a named type does not refer to itself through any chain of
     /// record fields or outcome aliases. Returns whether it is cyclic.
-    fn check_type_cycle(&mut self, module: usize, index: usize) -> bool {
+    pub(crate) fn check_type_cycle(&mut self, module: usize, index: usize) -> bool {
         if self.checked_types.contains(&(module, index)) {
             return self.cyclic_types.contains(&(module, index));
         }
@@ -881,7 +953,7 @@ impl<'p> Expanding<'p> {
 
     /// Resolves the outcome type parameters declared on `machine`, inheriting
     /// any from `around` (for inner machines).
-    pub(super) fn declared_type_params(
+    fn declared_type_params(
         &mut self,
         module: usize,
         machine: &MachineDefinition,
@@ -961,7 +1033,7 @@ impl<'p> Expanding<'p> {
         }
     }
 
-    fn value_type(
+    pub(crate) fn value_type(
         &mut self,
         ty: &TypeExpression,
         module: usize,
@@ -1004,7 +1076,7 @@ impl<'p> Expanding<'p> {
     }
 
     /// The outcomes that a type says.
-    fn space(
+    pub(crate) fn space(
         &mut self,
         ty: &TypeExpression,
         module: usize,
@@ -1537,7 +1609,7 @@ impl<'p> Expanding<'p> {
 
     /// Resolves a literal or parameter-driven time limit, returning
     /// `(resolved_duration, optional_missing_param_name)`.
-    pub(super) fn resolve_limit(
+    fn resolve_limit(
         &mut self,
         limit: &Limit,
         scope: &Scope,
