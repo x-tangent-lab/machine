@@ -798,6 +798,11 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
             });
             samples
         }
+        Shape::Var { bound, .. } => bound
+            .0
+            .iter()
+            .flat_map(|inner| shape_samples(inner, texts, numbers))
+            .collect(),
         Shape::List { .. } | Shape::ListOf(_) => Vec::new(),
     }
 }
