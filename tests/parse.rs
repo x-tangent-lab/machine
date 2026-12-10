@@ -517,9 +517,22 @@ fn what_cannot_be_read_is_said_with_its_line() {
     let wrong = refused("a = (b & c < b([@ok]))\n");
     assert_eq!(wrong.line, 1);
     assert!(wrong.message.contains("not a list"));
-    let wrong = refused("a = (b & c < b(@ok(X)))\n");
-    assert_eq!(wrong.line, 1);
-    assert!(wrong.message.contains("cannot bind"));
+    let bound_dep = parse("a = (b & c(X) < b(@ok(X)) & d(P) < b(@ok(P: Pr)))\n").unwrap();
+    let Body::Step(Step::Run(Term::Side(bbranches))) = &machine(&bound_dep, "a").body else {
+        panic!("bound dep side")
+    };
+    assert!(matches!(
+        &bbranches[1],
+        Term::After {
+            after: Dep::Branch { name, when, .. },
+            ..
+        } if name == "b"
+            && matches!(
+                when.as_slice(),
+                [Pattern::Outcome { head: Head::Ok, fields: Some(fs), .. }]
+                    if matches!(fs.as_slice(), [PatternField::Bind { name, ty: None }] if name == "X")
+            )
+    ));
     let wrong = refused("a = c < b < a\n");
     assert_eq!(wrong.line, 1);
 

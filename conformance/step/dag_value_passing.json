@@ -1,0 +1,924 @@
+{
+  "name": "dag-value-passing",
+  "source": "build -> @ok(Text) | @fail(Text)\n  b: {\"op\": \"build\"}\n    @ok(IMG: Text)              -> ^@ok(IMG)\n    *                           -> ^@fail(build-err)\n\nauth -> @ok(Text) | @fail(Text)\n  a: {\"op\": \"auth\"}\n    @ok(TOK: Text)              -> ^@ok(TOK)\n    *                           -> ^@fail(auth-err)\n\ndeploy(IMG, TOK) -> @ok(Text) | @fail(Text)\n  d: {\"op\": \"deploy\", \"img\": \"{{IMG}}\", \"tok\": \"{{TOK}}\"}\n    @ok(URL: Text)              -> ^@ok(URL)\n    *                           -> ^@fail(deploy-err)\n\nalert(ERR) -> @ok\n  n: {\"op\": \"alert\", \"err\": \"{{ERR}}\"}\n    @ok                         -> ^@ok\n    *                           -> ^@ok\n\nflow -> @ok(Text) | @fail(Text)\n  run: (\n    build\n    & auth\n    & deploy(IMG, TOK) < (build(@ok(IMG)), auth(@ok(TOK)))\n    & alert(ERR) < (build(@fail(ERR)) | deploy(@fail(ERR)))\n  )\n    [*, *, @ok(URL), @blocked]  -> ^@ok(URL)\n    [..., @fail(WHY), ...]      -> ^@fail(WHY)\n",
+  "start": "flow",
+  "args": {},
+  "flat": {
+    "schema_version": 2,
+    "machine": "flow",
+    "start": "run",
+    "states": {
+      "^@fail(WHY)": {
+        "end": {}
+      },
+      "^@ok(URL)": {
+        "end": {}
+      },
+      "run": {
+        "parallel": [
+          {
+            "machine": "build",
+            "start": "run/build",
+            "states": {
+              "run/build": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/build/b"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/build/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/build/^": {
+                "end": {}
+              },
+              "run/build/b": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "build"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "IMG",
+                                "reading": "text"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "written": "@ok(IMG: Text)",
+                    "to": {
+                      "feed": {
+                        "state": "run/build",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "bound": "IMG"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/build",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "build-err"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "build"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "auth",
+            "start": "run/auth",
+            "states": {
+              "run/auth": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/auth/a"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/auth/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/auth/^": {
+                "end": {}
+              },
+              "run/auth/a": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "auth"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "TOK",
+                                "reading": "text"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "written": "@ok(TOK: Text)",
+                    "to": {
+                      "feed": {
+                        "state": "run/auth",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "bound": "TOK"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/auth",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "auth-err"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "auth"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "deploy",
+            "start": "run/deploy",
+            "states": {
+              "run/deploy": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/deploy/d"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/deploy/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/deploy/^": {
+                "end": {}
+              },
+              "run/deploy/d": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "img",
+                        {
+                          "value": {
+                            "slot": "@dag:IMG"
+                          }
+                        }
+                      ],
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "deploy"
+                            }
+                          ]
+                        }
+                      ],
+                      [
+                        "tok",
+                        {
+                          "value": {
+                            "slot": "@dag:TOK"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "URL",
+                                "reading": "text"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "written": "@ok(URL: Text)",
+                    "to": {
+                      "feed": {
+                        "state": "run/deploy",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "bound": "URL"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/deploy",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": [
+                              "deploy-err"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "deploy"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "x"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            },
+            "after": {
+              "all": [
+                {
+                  "on": {
+                    "branch": 0,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "IMG"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "on": {
+                    "branch": 1,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "TOK"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "machine": "alert",
+            "start": "run/alert",
+            "states": {
+              "run/alert": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/alert/n"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/alert/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/alert/^": {
+                "end": {}
+              },
+              "run/alert/n": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "err",
+                        {
+                          "value": {
+                            "slot": "@dag:ERR"
+                          }
+                        }
+                      ],
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "alert"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/alert",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/alert",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "alert"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            },
+            "after": {
+              "any": [
+                {
+                  "on": {
+                    "branch": 0,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@fail",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "ERR"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "on": {
+                    "branch": 2,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@fail",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "ERR"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "arms": [
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "any",
+                    "any",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "URL"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@blocked"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "[*, *, @ok(URL), @blocked]",
+            "to": {
+              "end": {
+                "state": "^@ok(URL)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "URL"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@fail",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "WHY"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "[..., @fail(WHY), ...]",
+            "to": {
+              "end": {
+                "state": "^@fail(WHY)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHY"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "join-two-predecessor-values-into-deploy",
+      "initial_pending": [
+        {
+          "state": "run/build/b",
+          "doing": {
+            "data": {
+              "op": "build"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/auth/a",
+          "doing": {
+            "data": {
+              "op": "auth"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/build/b",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "img:42"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "run/auth/a",
+              "doing": {
+                "data": {
+                  "op": "auth"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/auth/a",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "tok:secret"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "run/deploy/d",
+              "doing": {
+                "data": {
+                  "op": "deploy",
+                  "img": "img:42",
+                  "tok": "tok:secret"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/deploy/d",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "https://app.test"
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(URL)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                "https://app.test"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "or-trigger-passes-failure-payload-immediately",
+      "initial_pending": [
+        {
+          "state": "run/build/b",
+          "doing": {
+            "data": {
+              "op": "build"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/auth/a",
+          "doing": {
+            "data": {
+              "op": "auth"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/build/b",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/auth/a",
+              "doing": {
+                "data": {
+                  "op": "auth"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "run/alert/n",
+              "doing": {
+                "data": {
+                  "op": "alert",
+                  "err": "build-err"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/alert/n",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/auth/a",
+              "doing": {
+                "data": {
+                  "op": "auth"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/auth/a",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "tok:secret"
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(WHY)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "build-err"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

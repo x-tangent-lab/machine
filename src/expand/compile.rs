@@ -142,7 +142,7 @@ impl<'p> Expanding<'p> {
 
     /// Checks that alternatives joined by `|` take the same names with
     /// compatible types, and returns the matched space and unified bindings.
-    fn alternative_bindings(
+    pub(super) fn alternative_bindings(
         &mut self,
         compiled: &[(Pat, BTreeMap<String, Ty>)],
         left: &Space,

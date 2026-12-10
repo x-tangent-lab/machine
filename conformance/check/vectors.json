@@ -165,5 +165,25 @@
     "start": "bad",
     "ok": false,
     "contains": "`nope` can never match"
+  },
+  {
+    "name": "accepts-dag-value-passing",
+    "source": "build -> @ok(Text) | @fail(Text)\n  b: $ true\n    @ok(IMG, *)                 -> ^@ok(IMG)\n    @fail                       -> ^@fail(err)\n\ndeploy(IMG) = [\"echo\", \"{{IMG}}\"]\n\nflow -> @ok | @fail(...)\n  run: build & deploy(IMG) < build(@ok(IMG))\n    [@ok(*), @ok]               -> ^@ok\n    [..., @fail as F, ...]      -> ^F\n",
+    "start": "flow",
+    "ok": true
+  },
+  {
+    "name": "refuses-dag-duplicate-binding-across-and",
+    "source": "a -> @ok(Text)\n  s: $ true\n    @ok                         -> ^@ok(\"a\")\n    @fail                       -> ^@ok(\"a\")\n\nb -> @ok(Text)\n  s: $ true\n    @ok                         -> ^@ok(\"b\")\n    @fail                       -> ^@ok(\"b\")\n\nuse-x(X) = [\"echo\", \"{{X}}\"]\n\nbad -> @ok\n  run: a & b & use-x(X) < (a(@ok(X)), b(@ok(X)))\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "bound twice"
+  },
+  {
+    "name": "refuses-dag-mismatched-or-bindings",
+    "source": "a -> @ok(Text)\n  s: $ true\n    @ok                         -> ^@ok(\"a\")\n    @fail                       -> ^@ok(\"a\")\n\nb -> @ok(Text)\n  s: $ true\n    @ok                         -> ^@ok(\"b\")\n    @fail                       -> ^@ok(\"b\")\n\nuse-x(X) = [\"echo\", \"{{X}}\"]\n\nbad -> @ok\n  run: a & b & use-x(X) < (a(@ok(X)) | b(@ok(Y)))\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "both sides of | take the same names"
   }
 ]

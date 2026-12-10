@@ -2212,7 +2212,8 @@ work(TIMEOUT) -> @ok | @fail(slow) | @fail(...)
     )
     .unwrap();
     let prog = Program::of(module, &BTreeMap::new()).unwrap();
-    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
     let flat_missing = prog.flatten(Some("work"), &BTreeMap::new()).unwrap();
     assert!(flat_missing.check().is_empty());
     assert_eq!(
@@ -2987,7 +2988,8 @@ loop-n(N: Number) -> @ok | @fail
     )
     .unwrap();
     let prog = Program::of(unpassed_cap, &BTreeMap::new()).unwrap();
-    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
 
     let check_refuse = |src: &str, mods: &[(&str, &str)], start: Option<&str>, needle: &str| {
         let entry = machine::parse(src).unwrap();
@@ -3130,7 +3132,8 @@ rollout(RELEASE) -> @ok([@ok(Text)]) | no-targets | @fail(Text)
     assert!(flat.check().is_empty());
     // Modular `Program::check` also passes cleanly.
     let prog = Program::of(machine::parse(deploy_src).unwrap(), &BTreeMap::new()).unwrap();
-    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
     assert!(
         prog.check(
             Some("rollout"),
@@ -3748,7 +3751,8 @@ poll(TRIES: Number) -> @ok | @fail(done)
     @fail                       -> check
 "#;
     let prog = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
-    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
 
     // Without TRIES: `flatten`, `check`, `graph`, and `explore` all succeed;
     // `check_runnable` refuses until TRIES is provided.
@@ -3830,7 +3834,8 @@ flow -> @ok(ran) | @ok(skipped) | @fail(failed)
     *                                               -> ^@fail(failed)
 "#;
     let prog = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
-    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
     let flat = prog.flatten(Some("flow"), &BTreeMap::new()).unwrap();
     assert!(flat.check().is_empty());
 
@@ -4114,5 +4119,385 @@ bad -> @ok
     assert!(
         dd_err.0.iter().any(|d| d.message.contains("listed twice")),
         "{dd_err}"
+    );
+}
+
+#[test]
+fn dag_value_passing_bindings_types_records_and_refusals() {
+    // 1. Chained value passing (probe -> build(SHA) -> deploy(IMG, TOK)) plus
+    //    OR binding (alert(ERR) < (build(@fail(ERR)) | deploy(@fail(ERR)))).
+    let src = r#"
+probe -> @ok(Text) | skipped | @fail(Text)
+  p: {"op": "probe"}
+    @ok(skip)                   -> ^skipped
+    @ok(SHA: Text)              -> ^@ok(SHA)
+    *                           -> ^@fail(probe-err)
+
+auth -> @ok(Text) | @fail(Text)
+  a: {"op": "auth"}
+    @ok(TOK: Text)              -> ^@ok(TOK)
+    *                           -> ^@fail(auth-err)
+
+build-image(SHA) -> @ok(Text) | @fail(Text)
+  b: {"op": "build", "sha": "{{SHA}}"}
+    @ok(IMG: Text)              -> ^@ok(IMG)
+    *                           -> ^@fail(build-err)
+
+push-prod(IMG, TOK) -> @ok(Text) | @fail(Text)
+  d: {"op": "deploy", "img": "{{IMG}}", "tok": "{{TOK}}"}
+    @ok(URL: Text)              -> ^@ok(URL)
+    *                           -> ^@fail(deploy-err)
+
+page-oncall(ERR) -> @ok
+  n: {"op": "alert", "err": "{{ERR}}"}
+    @ok                         -> ^@ok
+    *                           -> ^@ok
+
+release -> @ok(Text) | @fail(Text)
+  run: (
+    probe
+    & auth
+    & build: build-image(SHA) < probe(@ok(SHA))
+    & deploy: push-prod(IMG, TOK) < (build(@ok(IMG)), auth(@ok(TOK)))
+    & alert: page-oncall(ERR) < (build(@fail(ERR)) | deploy(@fail(ERR)))
+  )
+    [*, *, *, @ok(URL), @blocked]          -> ^@ok(URL)
+    [skipped, @ok(*), @blocked, @blocked, @blocked] -> ^@ok("no-op")
+    [..., @fail(WHY), ...]                 -> ^@fail(WHY)
+"#;
+    let prog = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
+    let diags = prog.check_all(&BTreeMap::new());
+    assert!(diags.is_empty(), "{diags:?}");
+    let flat = prog.flatten(Some("release"), &BTreeMap::new()).unwrap();
+    assert!(flat.check().is_empty());
+
+    // Formatter round-trip preserves bindings on DAG edges.
+    let formatted = machine::format(src).unwrap();
+    assert_eq!(machine::format(&formatted).unwrap(), formatted);
+    assert!(formatted.contains("build: build-image(SHA) < probe(@ok(SHA))"));
+    assert!(formatted.contains("deploy: push-prod(IMG, TOK) < (build(@ok(IMG)), auth(@ok(TOK)))"));
+    assert!(
+        formatted.contains("alert: page-oncall(ERR) < (build(@fail(ERR)) | deploy(@fail(ERR)))")
+    );
+
+    // Exploration reaches all ends cleanly.
+    let exp = flat.explore();
+    assert!(exp.ends.contains_key("^@ok(URL)"), "{exp:?}");
+    assert!(exp.ends.contains_key("^@ok(\"no-op\")"), "{exp:?}");
+    assert!(exp.ends.contains_key("^@fail(WHY)"), "{exp:?}");
+    assert!(exp.unreached.is_empty(), "{exp:?}");
+    assert!(exp.refused.is_empty(), "{exp:?}");
+
+    // Trace A: happy path propagates SHA -> IMG + TOK -> URL.
+    let pos = flat.start().unwrap();
+    let pos = flat
+        .next(
+            &pos,
+            "run/probe/p",
+            &Val::outcome(Head::Ok, vec![Val::Text("sha-123".into())]),
+        )
+        .unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("expected pending");
+    };
+    let build_task = tasks.iter().find(|t| t.state == "run/build/b").unwrap();
+    assert_eq!(
+        build_task.doing,
+        Doing::Data(serde_json::json!({"op": "build", "sha": "sha-123"}))
+    );
+
+    let pos = flat
+        .next(
+            &pos,
+            "run/auth/a",
+            &Val::outcome(Head::Ok, vec![Val::Text("tok-xyz".into())]),
+        )
+        .unwrap();
+    let pos = flat
+        .next(
+            &pos,
+            "run/build/b",
+            &Val::outcome(Head::Ok, vec![Val::Text("img:v9".into())]),
+        )
+        .unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("expected pending");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "run/deploy/d");
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"op": "deploy", "img": "img:v9", "tok": "tok-xyz"}))
+    );
+
+    let pos = flat
+        .next(
+            &pos,
+            "run/deploy/d",
+            &Val::outcome(Head::Ok, vec![Val::Text("https://prod.test".into())]),
+        )
+        .unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^@ok(URL)",
+            &Val::outcome(Head::Ok, vec![Val::Text("https://prod.test".into())])
+        )
+    );
+
+    // Trace B: build fails -> OR trigger fires alert IMMEDIATELY with ERR="build-err"!
+    let pos = flat.start().unwrap();
+    let pos = flat
+        .next(
+            &pos,
+            "run/probe/p",
+            &Val::outcome(Head::Ok, vec![Val::Text("sha-123".into())]),
+        )
+        .unwrap();
+    let pos = flat.next(&pos, "run/build/b", &Val::fail()).unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("expected pending");
+    };
+    let alert_task = tasks.iter().find(|t| t.state == "run/alert/n").unwrap();
+    assert_eq!(
+        alert_task.doing,
+        Doing::Data(serde_json::json!({"op": "alert", "err": "build-err"}))
+    );
+    let pos = flat.next(&pos, "run/alert/n", &Val::ok()).unwrap();
+    let pos = flat
+        .next(
+            &pos,
+            "run/auth/a",
+            &Val::outcome(Head::Ok, vec![Val::Text("tok-xyz".into())]),
+        )
+        .unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^@fail(WHY)",
+            &Val::outcome(Head::Fail, vec![Val::Text("build-err".into())])
+        )
+    );
+
+    // 2. Typed JSON record reading directly on a DAG edge, with type imported
+    //    from another module (verifying load.rs tracks imported type usage).
+    let types_mod = machine::parse("type Pr = (number: Number, url: Text)\n").unwrap();
+    let main_src = r#"
+use types: Pr
+
+fetch -> @ok(Text) | @fail
+  f: {"op": "fetch"}
+    @ok(RAW: Text)              -> ^@ok(RAW)
+    *                           -> ^@fail
+
+review(PR: Pr) -> @ok(Number)
+  r: {"op": "review", "num": "{{PR.number}}", "url": "{{PR.url}}"}
+    @ok                         -> ^@ok(PR.number)
+    *                           -> ^@ok(PR.number)
+
+flow -> @ok(Number) | @fail(bad)
+  run: fetch & review(PR) < fetch(@ok(PR: Pr))
+    [@ok(*), @ok(N)]            -> ^@ok(N)
+    *                           -> ^@fail(bad)
+"#;
+    let rec_prog = Program::of(
+        machine::parse(main_src).unwrap(),
+        &BTreeMap::from([("types.machine".into(), types_mod)]),
+    )
+    .unwrap();
+    assert!(rec_prog.check_all(&BTreeMap::new()).is_empty());
+    let rec_flat = rec_prog.flatten(Some("flow"), &BTreeMap::new()).unwrap();
+
+    // Valid JSON parses into Pr and runs review with PR.number = 42.
+    let pos = rec_flat.start().unwrap();
+    let pos = rec_flat
+        .next(
+            &pos,
+            "run/fetch/f",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::Text(
+                    r#"{"number": 42, "url": "https://example.test/42"}"#.into(),
+                )],
+            ),
+        )
+        .unwrap();
+    let At::Pending(tasks) = rec_flat.at(&pos) else {
+        panic!("expected pending");
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(
+            serde_json::json!({"op": "review", "num": 42, "url": "https://example.test/42"})
+        )
+    );
+    let pos = rec_flat.next(&pos, "run/review/r", &Val::ok()).unwrap();
+    assert_eq!(
+        rec_flat.at(&pos),
+        At::End("^@ok(N)", &Val::outcome(Head::Ok, vec![Val::Number(42)]))
+    );
+
+    // Invalid JSON fails the reading on the edge -> review becomes @blocked!
+    let pos = rec_flat.start().unwrap();
+    let pos = rec_flat
+        .next(
+            &pos,
+            "run/fetch/f",
+            &Val::outcome(Head::Ok, vec![Val::Text("not-json".into())]),
+        )
+        .unwrap();
+    assert_eq!(
+        rec_flat.at(&pos),
+        At::End(
+            "^@fail(bad)",
+            &Val::outcome(Head::Fail, vec![Val::Text("bad".into())])
+        )
+    );
+
+    // 3. Static refusals (both `check_all` and `flatten` agree):
+    let assert_refused = |bad_src: &str, needle: &str| {
+        let p = Program::of(machine::parse(bad_src).unwrap(), &BTreeMap::new()).unwrap();
+        let chk = p.check_all(&BTreeMap::new());
+        let flt = p.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+        assert!(
+            chk.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in check_all: {chk:?}"
+        );
+        assert!(
+            flt.0.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in flatten: {flt}"
+        );
+    };
+
+    // 3a. Name on only one side of `|` inside dep(...)
+    assert_refused(
+        r#"
+a -> @ok(Text) | skipped
+  s: $ true
+    @ok(X, *)                   -> ^@ok(X)
+    @fail                       -> ^skipped
+use-x(X) = $ echo "{{X}}"
+bad -> @ok
+  run: a & use-x(X) < a(@ok(X) | skipped)
+    *                           -> ^@ok
+"#,
+        "both sides of | take the same names",
+    );
+
+    // 3b. Name on only one side of `OR`
+    assert_refused(
+        r#"
+a -> @ok(Text)
+  s: $ true
+    @ok(X, *)                   -> ^@ok(X)
+    @fail                       -> ^@ok("f")
+b -> @ok(Text)
+  s: $ true
+    @ok(Y, *)                   -> ^@ok(Y)
+    @fail                       -> ^@ok("f")
+use-x(X) = $ echo "{{X}}"
+bad -> @ok
+  run: a & b & use-x(X) < (a(@ok(X)) | b(@ok(Y)))
+    *                           -> ^@ok
+"#,
+        "both sides of | take the same names",
+    );
+
+    // 3c. Incompatible types across `OR`
+    assert_refused(
+        r#"
+a -> @ok(Number)
+  s: $ true
+    @ok                         -> ^@ok(1)
+    @fail                       -> ^@ok(2)
+b -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("hi")
+    @fail                       -> ^@ok("lo")
+use-x(X) = $ echo "{{X}}"
+bad -> @ok
+  run: a & b & use-x(X) < (a(@ok(X)) | b(@ok(X)))
+    *                           -> ^@ok
+"#,
+        "same type",
+    );
+
+    // 3d. Duplicate binding name across `,` (`AND`)
+    assert_refused(
+        r#"
+a -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("a")
+    @fail                       -> ^@ok("a")
+b -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("b")
+    @fail                       -> ^@ok("b")
+use-x(X) = $ echo "{{X}}"
+bad -> @ok
+  run: a & b & use-x(X) < (a(@ok(X)), b(@ok(X)))
+    *                           -> ^@ok
+"#,
+        "bound twice",
+    );
+
+    // 3e. Shadowing an outer parameter
+    assert_refused(
+        r#"
+a -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("a")
+    @fail                       -> ^@ok("a")
+use-x(X) = $ echo "{{X}}"
+bad(X = "outer") -> @ok
+  run: a & use-x(X) < a(@ok(X))
+    *                           -> ^@ok
+"#,
+        "already a value",
+    );
+
+    // 3f. Unused DAG edge binding
+    assert_refused(
+        r#"
+a -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("a")
+    @fail                       -> ^@ok("a")
+b = $ true
+bad -> @ok
+  run: a & b < a(@ok(X))
+    *                           -> ^@ok
+"#,
+        "is never used",
+    );
+
+    // 3g. Type mismatch passing bound Text to Number parameter
+    assert_refused(
+        r#"
+a -> @ok(Text)
+  s: $ true
+    @ok                         -> ^@ok("a")
+    @fail                       -> ^@ok("a")
+take-num(N: Number) = $ echo "{{N}}"
+bad -> @ok
+  run: a & take-num(X) < a(@ok(X))
+    *                           -> ^@ok
+"#,
+        "Number",
+    );
+
+    // 3h. Binding from multi-branch item-expanded predecessor
+    assert_refused(
+        r#"
+bot(B) -> @ok(Text)
+  s: $ echo "{{B}}"
+    @ok                         -> ^@ok(B)
+    @fail                       -> ^@ok(B)
+use-x(X) = $ echo "{{X}}"
+bad -> @ok
+  run: bot(a & b) & use-x(X) < bot(@ok(X))
+    *                           -> ^@ok
+"#,
+        "expands to multiple branches",
     );
 }

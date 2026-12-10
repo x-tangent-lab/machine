@@ -1204,12 +1204,6 @@ impl Cursor {
                         message: "a dependency pattern matches an outcome, not a list".into(),
                     });
                 }
-                if Self::pattern_has_bindings(pat) {
-                    return Err(Error {
-                        line: place.line,
-                        message: "a dependency pattern cannot bind values".into(),
-                    });
-                }
             }
             pats
         } else {
@@ -1522,30 +1516,6 @@ impl Cursor {
                     self.here()
                 ))
             }
-        }
-    }
-
-    /// Whether a pattern contains any value binding (`NAME`, `NAME: Type`, `as NAME`).
-    fn pattern_has_bindings(pattern: &Pattern) -> bool {
-        match pattern {
-            Pattern::Outcome { fields, bind, .. } => {
-                bind.is_some()
-                    || fields
-                        .as_ref()
-                        .is_some_and(|fs| fs.iter().any(Self::field_has_bindings))
-            }
-            Pattern::Kind { bind } | Pattern::Anything { bind } => bind.is_some(),
-            Pattern::List { fields, bind } => {
-                bind.is_some() || fields.iter().any(Self::field_has_bindings)
-            }
-        }
-    }
-
-    fn field_has_bindings(field: &PatternField) -> bool {
-        match field {
-            PatternField::Bind { .. } => true,
-            PatternField::Pattern(p) => Self::pattern_has_bindings(p),
-            _ => false,
         }
     }
 

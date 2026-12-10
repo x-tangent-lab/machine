@@ -121,6 +121,8 @@ impl<'p> Expanding<'p> {
                     .collect();
                 let mut seen_indices: BTreeMap<&str, Option<Vec<usize>>> = BTreeMap::new();
                 let mut items: Vec<SideItem<'p>> = Vec::new();
+                let mut raw_spaces: Vec<Space> = Vec::new();
+                let mut afters_so_far: Vec<Option<BranchDep>> = Vec::new();
                 for (pos, raw_term) in each.iter().enumerate() {
                     let (inner_term, dep_expr, dep_place) = match raw_term {
                         Term::After {
@@ -130,11 +132,56 @@ impl<'p> Expanding<'p> {
                         } => (term.as_ref(), Some(after), *after_place),
                         other => (other, None, place),
                     };
-                    let resolved_dep = dep_expr.and_then(|dep| {
-                        self.resolve_dep(dep, pos, &term_names, &seen_indices, scope, module)
-                    });
+                    let (resolved_dep, dep_bindings) = match dep_expr {
+                        Some(dep) => {
+                            let effective =
+                                Space::dag_list_checked(raw_spaces.clone(), afters_so_far.clone())
+                                    .1;
+                            self.resolve_dep(
+                                dep,
+                                pos,
+                                &term_names,
+                                &seen_indices,
+                                &effective,
+                                scope,
+                                module,
+                            )
+                        }
+                        None => (None, BTreeMap::new()),
+                    };
+                    let mut branch_scope = scope.clone();
+                    let mut tracked: Vec<(String, (usize, String, String), bool)> = Vec::new();
+                    for (name, ty) in dep_bindings {
+                        self.value_name(module, dep_place, &name);
+                        if scope.values.contains_key(&name) {
+                            self.refuse(
+                                module,
+                                dep_place,
+                                format!(
+                                    "{name} is already a value that {} sees: values never change, so a name is taken once",
+                                    scope.owner
+                                ),
+                            );
+                        }
+                        let origin = (
+                            module,
+                            format!("{}:dag@{}", scope.owner, dep_place.line),
+                            name.clone(),
+                        );
+                        let was_used = self.used.remove(&origin);
+                        branch_scope.values.insert(
+                            name.clone(),
+                            Known {
+                                expr: Expr::Slot(format!("@dag:{name}")),
+                                ty,
+                                origin: Some(origin.clone()),
+                            },
+                        );
+                        tracked.push((name, origin, was_used));
+                    }
+                    let wrong_before = self.wrong.len();
                     let base = items.len();
-                    match self.plan(inner_term, scope, module, place) {
+                    match self.plan(inner_term, &branch_scope, module, place) {
                         Plan::Side(inner) => {
                             for mut sub in inner {
                                 sub.after = match (sub.after, &resolved_dep) {
@@ -160,7 +207,27 @@ impl<'p> Expanding<'p> {
                             after_place: dep_place,
                         }),
                     }
+                    for (name, origin, was_used) in tracked {
+                        let used = self.used.remove(&origin);
+                        if was_used {
+                            self.used.insert(origin);
+                        }
+                        if !used && self.wrong.len() == wrong_before {
+                            self.refuse(
+                                module,
+                                dep_place,
+                                format!("{name} bound in `<` is never used"),
+                            );
+                        }
+                    }
                     let added: Vec<usize> = (base..items.len()).collect();
+                    let saved_mod = self.modular;
+                    self.modular = false;
+                    for &idx in &added {
+                        raw_spaces.push(self.plan_space(&items[idx].plan));
+                        afters_so_far.push(items[idx].after.clone());
+                    }
+                    self.modular = saved_mod;
                     if let Some(name) = term_names[pos] {
                         seen_indices
                             .entry(name)
@@ -1561,56 +1628,109 @@ impl<'p> Expanding<'p> {
     }
 
     /// Resolves a parsed DAG dependency expression into compiled branch
-    /// indices and patterns, refusing unknown, forward, duplicate, or
-    /// ambiguous predecessor names.
+    /// indices, patterns, and value bindings inferred from predecessor spaces.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_dep(
         &mut self,
         dep: &Dep,
         pos: usize,
         term_names: &[Option<&str>],
         seen_indices: &BTreeMap<&str, Option<Vec<usize>>>,
+        effective: &[Space],
         scope: &Scope<'p>,
         module: usize,
-    ) -> Option<BranchDep> {
+    ) -> (Option<BranchDep>, BTreeMap<String, Ty>) {
         match dep {
             Dep::Branch { name, when, place } => {
                 if term_names[pos] == Some(name.as_str()) {
                     self.refuse(module, *place, format!("`{name}` cannot depend on itself"));
-                    return None;
+                    return (None, BTreeMap::new());
                 }
                 match seen_indices.get(name.as_str()) {
                     Some(Some(indices)) => {
                         let saved_here = self.here;
                         self.here = *place;
-                        let mut compiled = Vec::with_capacity(when.len());
+                        let mut compiled_with_types: Vec<(Pat, BTreeMap<String, Ty>)> =
+                            Vec::with_capacity(when.len());
                         for pat in when {
                             let mut names = BTreeSet::new();
                             let mut typed = BTreeMap::new();
-                            compiled.push(self.pattern(
+                            let compiled = self.pattern(
                                 pat,
                                 module,
                                 &scope.declared_type_params,
                                 &mut names,
                                 &mut typed,
-                            ));
+                            );
+                            compiled_with_types.push((compiled, typed));
                         }
                         self.here = saved_here;
-                        if indices.len() == 1 {
-                            Some(BranchDep::On {
-                                branch: indices[0],
-                                when: compiled,
-                            })
-                        } else {
-                            Some(BranchDep::All(
-                                indices
-                                    .iter()
-                                    .map(|&branch| BranchDep::On {
-                                        branch,
-                                        when: compiled.clone(),
-                                    })
-                                    .collect(),
-                            ))
+                        let compiled_pats: Vec<Pat> = compiled_with_types
+                            .iter()
+                            .map(|(pat, _)| pat.clone())
+                            .collect();
+                        let has_any_binding =
+                            compiled_pats.iter().any(|pat| !pat.names().is_empty());
+                        if indices.len() > 1 {
+                            if has_any_binding {
+                                self.refuse(
+                                    module,
+                                    *place,
+                                    format!(
+                                        "cannot bind values from `{name}`, which expands to multiple branches"
+                                    ),
+                                );
+                            }
+                            return (
+                                Some(BranchDep::All(
+                                    indices
+                                        .iter()
+                                        .map(|&branch| BranchDep::On {
+                                            branch,
+                                            when: compiled_pats.clone(),
+                                        })
+                                        .collect(),
+                                )),
+                                BTreeMap::new(),
+                            );
                         }
+                        let pred = indices[0];
+                        let mut bound = if compiled_with_types.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            let (_, mut inferred) = self.alternative_bindings(
+                                &compiled_with_types,
+                                &effective[pred],
+                                module,
+                                *place,
+                                true,
+                            );
+                            // Keep syntactic names present even if the pattern
+                            // cannot match, avoiding spurious unknown-value errors.
+                            if let Some((first_pat, first_typed)) = compiled_with_types.first() {
+                                for bound_name in first_pat.names() {
+                                    inferred.entry(bound_name.clone()).or_insert_with(|| {
+                                        first_typed.get(&bound_name).cloned().unwrap_or(Ty::Any)
+                                    });
+                                }
+                            }
+                            inferred
+                        };
+                        // Substitute concrete call-site type params when flattening.
+                        if !scope.concrete_type_params.is_empty() {
+                            for ty in bound.values_mut() {
+                                if let Ty::Out(space) = ty {
+                                    *space = space.substitute(&scope.concrete_type_params);
+                                }
+                            }
+                        }
+                        (
+                            Some(BranchDep::On {
+                                branch: pred,
+                                when: compiled_pats,
+                            }),
+                            bound,
+                        )
                     }
                     Some(None) => {
                         self.refuse(
@@ -1620,7 +1740,7 @@ impl<'p> Expanding<'p> {
                                 "`{name}` matches more than one earlier branch: give each a label"
                             ),
                         );
-                        None
+                        (None, BTreeMap::new())
                     }
                     None => {
                         if term_names[pos + 1..].contains(&Some(name.as_str())) {
@@ -1638,7 +1758,7 @@ impl<'p> Expanding<'p> {
                                 format!("no earlier branch named `{name}` in this list"),
                             );
                         }
-                        None
+                        (None, BTreeMap::new())
                     }
                 }
             }
@@ -1646,7 +1766,9 @@ impl<'p> Expanding<'p> {
                 let is_any = matches!(dep, Dep::Any(_));
                 let mut seen_direct: BTreeSet<&str> = BTreeSet::new();
                 let mut resolved = Vec::new();
+                let mut child_bounds: Vec<(Place, BTreeMap<String, Ty>)> = Vec::new();
                 for item in items {
+                    let item_place = dep_first_place(item).unwrap_or(self.here);
                     if let Dep::Branch { name, place, .. } = item
                         && !seen_direct.insert(name.as_str())
                     {
@@ -1657,18 +1779,86 @@ impl<'p> Expanding<'p> {
                         );
                         continue;
                     }
-                    if let Some(sub) =
-                        self.resolve_dep(item, pos, term_names, seen_indices, scope, module)
-                    {
+                    let (sub, sub_bound) = self.resolve_dep(
+                        item,
+                        pos,
+                        term_names,
+                        seen_indices,
+                        effective,
+                        scope,
+                        module,
+                    );
+                    if let Some(sub) = sub {
                         resolved.push(sub);
+                        child_bounds.push((item_place, sub_bound));
                     }
                 }
-                match resolved.len() {
+                let mut combined: BTreeMap<String, Ty> = BTreeMap::new();
+                if is_any {
+                    if let Some((_, first)) = child_bounds.first() {
+                        let expected: BTreeSet<&String> = first.keys().collect();
+                        for (item_place, map) in child_bounds.iter().skip(1) {
+                            let theirs: BTreeSet<&String> = map.keys().collect();
+                            if let Some(alone) = expected.symmetric_difference(&theirs).next() {
+                                self.refuse(
+                                    module,
+                                    *item_place,
+                                    format!(
+                                        "both sides of | take the same names: {alone} is on one side only"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for (item_place, map) in child_bounds {
+                        for (name, ty) in map {
+                            match combined.get(&name) {
+                                None => {
+                                    combined.insert(name, ty);
+                                }
+                                Some(existing) => match unify_ty(existing, &ty) {
+                                    Some(joined) => {
+                                        combined.insert(name, joined);
+                                    }
+                                    None => {
+                                        self.refuse(
+                                            module,
+                                            item_place,
+                                            format!(
+                                                "both sides of | give {name} the same type: {existing} and {ty}"
+                                            ),
+                                        );
+                                        combined.insert(name, Ty::Any);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                } else {
+                    for (item_place, map) in child_bounds {
+                        for (name, ty) in map {
+                            match combined.entry(name) {
+                                std::collections::btree_map::Entry::Occupied(entry) => {
+                                    self.refuse(
+                                        module,
+                                        item_place,
+                                        format!("{} is bound twice in `<`", entry.key()),
+                                    );
+                                }
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    entry.insert(ty);
+                                }
+                            }
+                        }
+                    }
+                }
+                let dep = match resolved.len() {
                     0 => None,
                     1 => resolved.into_iter().next(),
                     _ if is_any => Some(BranchDep::Any(resolved)),
                     _ => Some(BranchDep::All(resolved)),
-                }
+                };
+                (dep, combined)
             }
         }
     }
@@ -1820,6 +2010,13 @@ enum Resolved<'p> {
     Machine(usize, &'p MachineDefinition),
     Parameter(Taken<'p>),
     Inner(Inner<'p>),
+}
+
+fn dep_first_place(dep: &Dep) -> Option<Place> {
+    match dep {
+        Dep::Branch { place, .. } => Some(*place),
+        Dep::All(items) | Dep::Any(items) => items.iter().find_map(dep_first_place),
+    }
 }
 
 fn side_term_name(term: &Term) -> Option<&str> {

@@ -364,11 +364,11 @@ Any conformant runtime executing a `Flat` IR validates structural integrity (`fl
      - else pause at `pos`.
    - `ForEach { items, slot, body }`: evaluate `items` against `pos.slots`; refuse if not `Val::List(elements)`. If `elements` is empty, clear `pos.branches` and `feed(pos, state, Val::List([]))`. Otherwise start `body` once per element with `pos.slots` cloned plus `slot -> element` into `pos.branches = [Active(started), …]`, then `feed` if all ended, else test leading `early: true` arms against the partial tuple, else pause at `pos`.
    - `Work` / `Wait` / `Open` / `End`: pause at `pos`.
-3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch evaluate `branch.after` (defaulting to `True` when `None`) in Kleene 3-valued logic over `pos.branches.map(outcome)`:
-   - `On { branch, when }`: `Unknown` if `branch` has no outcome yet; `True` if its outcome matches any pattern in `when` (or `@ok` when `when` is empty); else `False`.
-   - `All(items)`: `False` if any child is `False`; else `True` if every child is `True`; else `Unknown`.
-   - `Any(items)`: `True` if any child is `True`; else `False` if every child is `False`; else `Unknown`.
-   - If the gate evaluates to `False`, set `pos.branches[i] = Blocked`. If it evaluates to `True`, start `branch.flat` with a clone of `pos.slots` and set `pos.branches[i] = Active(started)`. If `Unknown`, remain `Pending`.
+3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch evaluate `branch.after` (defaulting to `True({})` when `None`) in Kleene 3-valued logic over `pos.branches.map(outcome)`:
+   - `On { branch, when }`: `Unknown` if `branch` has no outcome yet; `True(bound)` for the first pattern in `when` (or `@ok` when `when` is empty) that matches its outcome (evaluating typed `Reading`s); else `False`.
+   - `All(items)`: `False` if any child is `False`; else `True(merged_bindings)` if every child is `True`; else `Unknown`.
+   - `Any(items)`: `True(bound)` for the first child in order that is `True`; else `False` if every child is `False`; else `Unknown`.
+   - If the gate evaluates to `False`, set `pos.branches[i] = Blocked`. If it evaluates to `True(bound)`, start `branch.flat` with a clone of `pos.slots` extended by `"@dag:{name}" -> val` for each `(name, val)` in `bound` and set `pos.branches[i] = Active(started)`. If `Unknown`, remain `Pending`.
 4. **`at(flat, pos)`:** If `pos.ended` is `Some(v)`, return `End(pos.state, v)`. Otherwise return `Pending(tasks)` collecting `Work`/`Wait` tasks (recursing into `Active` branches of `Parallel`, and into `Active` branches `i` of `ForEach` while prefixing each inner task's `state` with `"{pos.state}/{i}/"`), filling `Piece`/`Data`/`environment` from `pos.slots` (in `Work::Arguments`, a single-piece `Piece::Fill` evaluating to `Val::List` expands into one argument per element).
 5. **`next(flat, pos, state, outcome)`:**
    - If `pos.ended` is `Some(_)`, refuse.
