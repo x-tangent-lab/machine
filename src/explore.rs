@@ -101,7 +101,61 @@ impl Flat {
                         .insert(name, joins(self, name, branches, &ends));
                 }
                 Does::ForEach(for_each) => {
-                    let (found, outcomes) = for_each.body.explored_with(initial_slots.clone());
+                    let mut body_slots = initial_slots.clone();
+                    if expr_resolvable(&for_each.items, &initial_slots) {
+                        let none = BTreeMap::new();
+                        if let Val::List(elems) = for_each.items.eval(&crate::Scope {
+                            slots: &initial_slots,
+                            bound: &none,
+                        }) && let Some(first) = elems.into_iter().next()
+                        {
+                            body_slots.insert(for_each.slot.clone(), first);
+                        }
+                    }
+                    let (found, outcomes) = for_each.body.explored_with(body_slots);
+                    exploring
+                        .found
+                        .unreached
+                        .extend(found.unreached.into_iter().map(|s| format!("{name}/{s}")));
+                    exploring.found.untaken.extend(
+                        found
+                            .untaken
+                            .into_iter()
+                            .map(|(s, arm)| (format!("{name}/{s}"), arm)),
+                    );
+                    exploring.refused.extend(
+                        found
+                            .refused
+                            .into_iter()
+                            .map(|(s, out)| (format!("{name}/{s}"), out)),
+                    );
+                    exploring.found.cut_short |= found.cut_short;
+                    exploring.joins.insert(
+                        name,
+                        for_each_joins(self, name, for_each.sequential, &outcomes),
+                    );
+                }
+                Does::Fold(fold) => {
+                    let mut body_slots = initial_slots.clone();
+                    let none = BTreeMap::new();
+                    if expr_resolvable(&fold.items, &initial_slots)
+                        && let Val::List(elems) = fold.items.eval(&crate::Scope {
+                            slots: &initial_slots,
+                            bound: &none,
+                        })
+                        && let Some(first) = elems.into_iter().next()
+                    {
+                        body_slots.insert(fold.slot.clone(), first);
+                    }
+                    let init_val = expr_resolvable(&fold.init, &initial_slots).then(|| {
+                        let val = fold.init.eval(&crate::Scope {
+                            slots: &initial_slots,
+                            bound: &none,
+                        });
+                        body_slots.insert(fold.acc_slot.clone(), val.clone());
+                        val
+                    });
+                    let (found, outcomes) = fold.body.explored_with(body_slots);
                     exploring
                         .found
                         .unreached
@@ -121,7 +175,7 @@ impl Flat {
                     exploring.found.cut_short |= found.cut_short;
                     exploring
                         .joins
-                        .insert(name, for_each_joins(self, name, &outcomes));
+                        .insert(name, fold_joins(self, name, init_val, &outcomes));
                 }
                 _ => {}
             }
@@ -153,6 +207,7 @@ impl Flat {
                     | Does::Open {}
                     | Does::Parallel(_)
                     | Does::ForEach(_)
+                    | Does::Fold(_)
             ) {
                 continue;
             }
@@ -220,9 +275,9 @@ impl Flat {
 /// How many candidate tuples the per-arm witness search checks at most.
 const SEARCH_BUDGET: usize = 4_096;
 
-/// Deduplication key for a parallel join witness: the arm it takes, plus the
-/// forwarded outcome when the arm passes a bound outcome through whole (as
-/// `all` and `any` do with `^F` and `^W`).
+/// Deduplication key for a parallel/fold join witness: the arm it takes, plus
+/// the forwarded outcome when the arm passes a bound outcome through whole (as
+/// `all`/`any` do with `^F`/`^W` or `with-cleanup`/`retry` do with `clean(R)`).
 fn join_key(arm_index: usize, arm: &Rule, outcome: &Val) -> (usize, Option<String>) {
     let forwarded = match &arm.to {
         To::Feed {
@@ -245,6 +300,27 @@ fn join_key(arm_index: usize, arm: &Rule, outcome: &Val) -> (usize, Option<Strin
                 })
                 .to_string()
             }),
+        To::Enter { binds, .. } if binds.iter().any(|(_, expr)| matches!(expr, Expr::Bound(_))) => {
+            arm.patterns
+                .iter()
+                .find_map(|pattern| pattern.matches(outcome))
+                .map(|mut bound| {
+                    bound.insert(crate::WHOLE.into(), outcome.clone());
+                    let slots = BTreeMap::new();
+                    binds
+                        .iter()
+                        .filter(|(_, expr)| matches!(expr, Expr::Bound(_)))
+                        .map(|(_, expr)| {
+                            expr.eval(&crate::Scope {
+                                slots: &slots,
+                                bound: &bound,
+                            })
+                            .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+        }
         _ => None,
     };
     (arm_index, forwarded)
@@ -566,11 +642,16 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
     joins
 }
 
-/// Finite representative joins for a dynamic `for` state: empty list `[]`,
-/// single-element lists `[o]`, two-element uniform and mixed lists `[o1, o2]`,
-/// arm-guided witnesses at any larger positional arity required by an arm, and
-/// partial early-exit tuples for `!` arms.
-fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMove> {
+/// Finite representative joins for a dynamic `for` or `each` state: empty list
+/// `[]`, single-element lists `[o]`, two-element uniform and mixed lists
+/// `[o1, o2]`, arm-guided witnesses at any larger positional arity required by
+/// an arm, and partial early-exit tuples for `!` arms.
+fn for_each_joins(
+    flat: &Flat,
+    state: &str,
+    sequential: bool,
+    elem_outcomes: &[Val],
+) -> Vec<JoinMove> {
     let mut candidates: Vec<Vec<Val>> = vec![Vec::new()];
     for outcome in elem_outcomes {
         candidates.push(vec![outcome.clone()]);
@@ -663,7 +744,9 @@ fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMo
         let mut partials: Vec<Vec<Option<Val>>> = Vec::new();
         for outcome in elem_outcomes {
             partials.push(vec![Some(outcome.clone()), None]);
-            partials.push(vec![None, Some(outcome.clone())]);
+            if !sequential {
+                partials.push(vec![None, Some(outcome.clone())]);
+            }
         }
         let multi_early = step.arms.iter().filter(|arm| arm.early).any(|arm| {
             arm.patterns.iter().any(|pattern| match pattern {
@@ -689,6 +772,53 @@ fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMo
             {
                 joins.push(JoinMove::Early(partial));
             }
+        }
+    }
+    joins
+}
+
+/// Whether `expr` can be evaluated to a concrete value using only `slots`.
+fn expr_resolvable(expr: &Expr, slots: &BTreeMap<String, Val>) -> bool {
+    match expr {
+        Expr::Known(_) => true,
+        Expr::Slot(key) => slots.contains_key(key),
+        Expr::Bound(_) | Expr::Missing(_) => false,
+        Expr::Field(record, _) => expr_resolvable(record, slots),
+        Expr::Text(pieces) => pieces.iter().all(|piece| match piece {
+            crate::value::Piece::Text(_) => true,
+            crate::value::Piece::Fill(inner) => expr_resolvable(inner, slots),
+        }),
+        Expr::Record { fields, .. } => fields
+            .iter()
+            .all(|(_, inner)| expr_resolvable(inner, slots)),
+        Expr::Outcome { values, .. } => values.iter().all(|inner| expr_resolvable(inner, slots)),
+    }
+}
+
+/// Representative outcomes a `Fold` state can end with: `@ok(init)` (for an
+/// empty list when `init` is concrete) plus every outcome that the fold body
+/// can end with, deduplicated by arm and forwarded outcome.
+fn fold_joins(
+    flat: &Flat,
+    state: &str,
+    init_val: Option<Val>,
+    body_outcomes: &[Val],
+) -> Vec<JoinMove> {
+    let mut candidates: Vec<Val> = Vec::new();
+    if let Some(val) = init_val {
+        candidates.push(Val::outcome(Head::Ok, vec![val]));
+    }
+    candidates.extend(body_outcomes.iter().cloned());
+    let mut taken: BTreeSet<(usize, Option<String>)> = BTreeSet::new();
+    let mut joins = Vec::new();
+    for outcome in candidates {
+        if joins.len() >= JOINS {
+            break;
+        }
+        if let Some((arm_index, arm, renamed)) = flat.matched_arm(state, &outcome)
+            && taken.insert(join_key(arm_index, arm, &renamed))
+        {
+            joins.push(JoinMove::Complete(outcome));
         }
     }
     joins
@@ -889,9 +1019,10 @@ fn field_matches(field: &PatField, value: &Val) -> bool {
 pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val> {
     let mut texts = vec![String::from("x")];
     let mut numbers = vec![1i64];
+    let mut named_heads: Vec<String> = Vec::new();
     for rule in renames.iter().chain(arms) {
         for pattern in &rule.patterns {
-            literals(pattern, &mut texts, &mut numbers);
+            literals(pattern, &mut texts, &mut numbers, &mut named_heads);
         }
     }
     // And a number and a text that no arm names.
@@ -904,7 +1035,7 @@ pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val
     texts.push(other);
     let mut candidates = Vec::new();
     for shape in &space.0 {
-        candidates.extend(shape_samples(shape, &texts, &numbers));
+        candidates.extend(shape_samples(shape, &texts, &numbers, &named_heads));
     }
     // One for each arm, and each head that reaches it, so that what a caller
     // matches on the outcome passed on is there too.
@@ -949,7 +1080,20 @@ pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val
     samples.into_iter().map(|(_, sample)| sample).collect()
 }
 
-fn literals(pattern: &Pat, texts: &mut Vec<String>, numbers: &mut Vec<i64>) {
+fn literals(
+    pattern: &Pat,
+    texts: &mut Vec<String>,
+    numbers: &mut Vec<i64>,
+    named_heads: &mut Vec<String>,
+) {
+    if let Pat::Outcome {
+        head: Head::Named(name),
+        ..
+    } = pattern
+        && !named_heads.contains(name)
+    {
+        named_heads.push(name.clone());
+    }
     let fields = match pattern {
         Pat::Outcome { fields, .. } => fields.as_deref().unwrap_or_default(),
         Pat::List { fields, .. } => fields.as_slice(),
@@ -970,7 +1114,7 @@ fn literals(pattern: &Pat, texts: &mut Vec<String>, numbers: &mut Vec<i64>) {
                     texts.push(sample);
                 }
             }
-            PatField::Pattern(pattern) => literals(pattern, texts, numbers),
+            PatField::Pattern(pattern) => literals(pattern, texts, numbers, named_heads),
             _ => {}
         }
     }
@@ -996,7 +1140,12 @@ fn reading_sample(reading: &Reading) -> String {
 }
 
 /// Values of a shape, made of these texts and numbers.
-fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
+fn shape_samples(
+    shape: &Shape,
+    texts: &[String],
+    numbers: &[i64],
+    named_heads: &[String],
+) -> Vec<Val> {
     match shape {
         Shape::Outcome { head, fields } => {
             let types = match fields {
@@ -1013,7 +1162,7 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
                     FieldTy::Ty(Ty::Out(space)) => space
                         .0
                         .iter()
-                        .flat_map(|shape| shape_samples(shape, texts, numbers))
+                        .flat_map(|shape| shape_samples(shape, texts, numbers, named_heads))
                         .take(4)
                         .collect(),
                     FieldTy::Ty(_) => texts.iter().map(|text| Val::Text(text.clone())).collect(),
@@ -1048,7 +1197,11 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
         }
         Shape::Anything => {
             let mut samples = Vec::new();
-            for head in [Head::Ok, Head::Fail] {
+            let mut heads = vec![Head::Ok, Head::Fail];
+            for name in named_heads {
+                heads.push(Head::Named(name.clone()));
+            }
+            for head in heads {
                 samples.push(Val::Outcome {
                     head: head.clone(),
                     values: Vec::new(),
@@ -1075,7 +1228,7 @@ fn shape_samples(shape: &Shape, texts: &[String], numbers: &[i64]) -> Vec<Val> {
         Shape::Var { bound, .. } => bound
             .0
             .iter()
-            .flat_map(|inner| shape_samples(inner, texts, numbers))
+            .flat_map(|inner| shape_samples(inner, texts, numbers, named_heads))
             .collect(),
         Shape::List { .. } | Shape::ListOf(_) => Vec::new(),
     }
@@ -1127,7 +1280,10 @@ impl Exploring<'_> {
             self.refused.insert((state, "unknown state".into()));
             return;
         };
-        if matches!(step.does, Does::Parallel(_) | Does::ForEach(_)) {
+        if matches!(
+            step.does,
+            Does::Parallel(_) | Does::ForEach(_) | Does::Fold(_)
+        ) {
             let tries = self.joins.get(state.as_str()).cloned().unwrap_or_default();
             for item in tries {
                 self.moves += 1;
