@@ -25,6 +25,11 @@
     "expected": "flow -> @ok\n  run: probe\n      & other\n      & summary < (probe(@ok | skipped), other)\n      & alert < (probe(@fail) | other(@fail))\n    *                           -> ^@ok\n"
   },
   {
+    "name": "sequential-each-and-fold",
+    "input": "use std: fail-fast\ndeploy(R) = [\"echo\", \"{{R}}\"]\napply(F, CUR: Number) -> @ok(Number)\n  s: [\"echo\", \"{{F}}\", \"{{CUR}}\"]\n    @ -> ^@ok(CUR)\nflow(REGIONS:[Text],FILES:[Text])->@ok(Number)|@fail(...)\n  roll:fail-fast(deploy(R) each R in REGIONS)\n    @ok -> fold\n    @fail as F -> ^F\n  fold:apply(F, CUR) each F in FILES with CUR=0\n    @ok(N)->^@ok(N)\n",
+    "expected": "use std: fail-fast\n\ndeploy(R) = [\"echo\", \"{{R}}\"]\n\napply(F, CUR: Number) -> @ok(Number)\n  s: [\"echo\", \"{{F}}\", \"{{CUR}}\"]\n    @                           -> ^@ok(CUR)\n\nflow(REGIONS: [Text], FILES: [Text]) -> @ok(Number) | @fail(...)\n  roll: fail-fast(deploy(R) each R in REGIONS)\n    @ok                         -> fold\n    @fail as F                  -> ^F\n  fold: apply(F, CUR) each F in FILES with CUR = 0\n    @ok(N)                      -> ^@ok(N)\n"
+  },
+  {
     "name": "refuses-tab-indentation",
     "input": "top -> @ok\n\trun: ()\n\t\t@ok -> ^@ok\n",
     "error_line": 2

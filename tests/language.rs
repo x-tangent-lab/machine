@@ -4501,3 +4501,708 @@ bad -> @ok
         "expands to multiple branches",
     );
 }
+
+#[test]
+fn sequential_each_and_stateful_fold_run_compose_explore_draw_and_refuse() {
+    // 1. Sequential `each` with `std: fail-fast` (rolling deploy): only one
+    //    region runs at a time, and an early failure prevents later regions
+    //    from ever starting.
+    let rolling_src = r#"
+use std: fail-fast
+
+deploy(REGION) -> @ok(Text) | @fail(Text)
+  run: {"deploy": "{{REGION}}"}
+    @ok                         -> ^@ok(REGION)
+    *                           -> ^@fail(REGION)
+
+rollout(REGIONS: [Text]) -> @ok([@ok(Text)]) | @fail(Text)
+  step: fail-fast(deploy(R) each R in REGIONS)
+    @ok(OKS)                    -> ^@ok(OKS)
+    @fail(WHO)                  -> ^@fail(WHO)
+"#;
+    let rolling_mod = machine::parse(rolling_src).unwrap();
+    let formatted = machine::format(rolling_src).unwrap();
+    assert_eq!(machine::parse(&formatted).unwrap(), rolling_mod);
+    let printed = machine::format_module(&rolling_mod).unwrap();
+    assert_eq!(machine::parse(&printed).unwrap(), rolling_mod);
+
+    let rolling_prog = Program::of(rolling_mod, &BTreeMap::new()).unwrap();
+    assert!(rolling_prog.check_all(&BTreeMap::new()).is_empty());
+
+    let args_three = BTreeMap::from([(
+        "REGIONS".into(),
+        Val::List(vec![
+            Val::Text("us".into()),
+            Val::Text("eu".into()),
+            Val::Text("ap".into()),
+        ]),
+    )]);
+    let flat = rolling_prog.flatten(Some("rollout"), &args_three).unwrap();
+    assert!(flat.check().is_empty());
+    let dot = flat.graph();
+    assert!(dot.contains("each R in"), "expected `each` in DOT:\n{dot}");
+
+    // Only index 0 ("us") starts first.
+    let pos = flat.start().unwrap();
+    let At::Pending(tasks) = flat.at(&pos) else {
+        panic!("expected pending");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "step/fail-fast/run/0/deploy/run");
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"deploy": "us"}))
+    );
+
+    // Complete "us" with @ok -> only index 1 ("eu") starts next.
+    let pos1 = flat
+        .next(&pos, "step/fail-fast/run/0/deploy/run", &Val::ok())
+        .unwrap();
+    // Round-trip Position JSON mid-iteration (Active + Active + Pending).
+    let pos1_json = serde_json::to_string(&pos1).unwrap();
+    let pos1: machine::Position = serde_json::from_str(&pos1_json).unwrap();
+    let At::Pending(tasks) = flat.at(&pos1) else {
+        panic!("expected pending");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "step/fail-fast/run/1/deploy/run");
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"deploy": "eu"}))
+    );
+
+    // Failure at index 1 ("eu") exits immediately via `!` without starting "ap".
+    let failed = flat
+        .next(&pos1, "step/fail-fast/run/1/deploy/run", &Val::fail())
+        .unwrap();
+    assert_eq!(
+        flat.at(&failed),
+        At::End(
+            "^@fail(WHO)",
+            &Val::outcome(Head::Fail, vec![Val::Text("eu".into())])
+        )
+    );
+
+    // Full success path: complete "eu" -> "ap" starts -> ends @ok([@ok(us), @ok(eu), @ok(ap)]).
+    let pos2 = flat
+        .next(&pos1, "step/fail-fast/run/1/deploy/run", &Val::ok())
+        .unwrap();
+    let At::Pending(tasks) = flat.at(&pos2) else {
+        panic!("expected pending");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, "step/fail-fast/run/2/deploy/run");
+    let done = flat
+        .next(&pos2, "step/fail-fast/run/2/deploy/run", &Val::ok())
+        .unwrap();
+    assert_eq!(
+        flat.at(&done),
+        At::End(
+            "^@ok(OKS)",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::List(vec![
+                    Val::outcome(Head::Ok, vec![Val::Text("us".into())]),
+                    Val::outcome(Head::Ok, vec![Val::Text("eu".into())]),
+                    Val::outcome(Head::Ok, vec![Val::Text("ap".into())]),
+                ])]
+            )
+        )
+    );
+
+    // Empty list ends immediately with @ok([]).
+    let args_empty = BTreeMap::from([("REGIONS".into(), Val::List(Vec::new()))]);
+    let flat_empty = rolling_prog.flatten(Some("rollout"), &args_empty).unwrap();
+    let ended_empty = flat_empty.start().unwrap();
+    assert_eq!(
+        flat_empty.at(&ended_empty),
+        At::End(
+            "^@ok(OKS)",
+            &Val::outcome(Head::Ok, vec![Val::List(Vec::new())])
+        )
+    );
+
+    // Explore covers both outcomes cleanly.
+    let exp = flat.explore();
+    assert!(exp.unreached.is_empty(), "{exp:?}");
+    assert!(exp.untaken.is_empty(), "{exp:?}");
+    assert!(exp.refused.is_empty(), "{exp:?}");
+    assert!(!exp.cut_short);
+    assert!(exp.ends.contains_key("^@ok(OKS)"));
+    assert!(exp.ends.contains_key("^@fail(WHO)"));
+
+    // 2. Sequential `each` with `std: race` (dynamic sequential fallback) +
+    //    synchronous `()` body.
+    let fallback_src = r#"
+use std: race
+
+probe(M) -> @ok(Text) | @fail(Text)
+  run: {"mirror": "{{M}}"}
+    @ok                         -> ^@ok(M)
+    *                           -> ^@fail(M)
+
+fetch(MIRRORS: [Text]) -> @ok(Text) | @fail([@fail(Text)])
+  try-each: race(probe(M) each M in MIRRORS)
+    @ok(HIT)                    -> ^@ok(HIT)
+    @fail(ERRS)                 -> ^@fail(ERRS)
+"#;
+    let fb_prog = Program::of(machine::parse(fallback_src).unwrap(), &BTreeMap::new()).unwrap();
+    let fb_flat = fb_prog
+        .flatten(
+            Some("fetch"),
+            &BTreeMap::from([(
+                "MIRRORS".into(),
+                Val::List(vec![
+                    Val::Text("m1".into()),
+                    Val::Text("m2".into()),
+                    Val::Text("m3".into()),
+                ]),
+            )]),
+        )
+        .unwrap();
+    let p0 = fb_flat.start().unwrap();
+    let p1 = fb_flat
+        .next(&p0, "try-each/race/run/0/probe/run", &Val::fail())
+        .unwrap();
+    let At::Pending(tasks) = fb_flat.at(&p1) else {
+        panic!("expected m2 pending");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"mirror": "m2"}))
+    );
+    // m2 succeeds -> immediately ends with @ok("m2"), never tries m3.
+    let hit = fb_flat
+        .next(&p1, "try-each/race/run/1/probe/run", &Val::ok())
+        .unwrap();
+    assert_eq!(
+        fb_flat.at(&hit),
+        At::End(
+            "^@ok(HIT)",
+            &Val::outcome(Head::Ok, vec![Val::Text("m2".into())])
+        )
+    );
+    // All fail -> @fail([@fail("m1"), @fail("m2"), @fail("m3")]).
+    let p2 = fb_flat
+        .next(&p1, "try-each/race/run/1/probe/run", &Val::fail())
+        .unwrap();
+    let all_failed = fb_flat
+        .next(&p2, "try-each/race/run/2/probe/run", &Val::fail())
+        .unwrap();
+    assert_eq!(
+        fb_flat.at(&all_failed),
+        At::End(
+            "^@fail(ERRS)",
+            &Val::outcome(
+                Head::Fail,
+                vec![Val::List(vec![
+                    Val::outcome(Head::Fail, vec![Val::Text("m1".into())]),
+                    Val::outcome(Head::Fail, vec![Val::Text("m2".into())]),
+                    Val::outcome(Head::Fail, vec![Val::Text("m3".into())]),
+                ])]
+            )
+        )
+    );
+
+    // Synchronous body inside sequential `each` finishes in a single `start()`.
+    let sync_src = r#"
+noop(X) -> @ok(Text)
+  step: ()
+    @ok                         -> ^@ok(X)
+
+all-sync(XS: [Text]) -> @ok([@ok(Text)])
+  run: noop(X) each X in XS
+    [...] as OKS                -> ^@ok(OKS)
+"#;
+    let sync_flat = Program::of(machine::parse(sync_src).unwrap(), &BTreeMap::new())
+        .unwrap()
+        .flatten(
+            Some("all-sync"),
+            &BTreeMap::from([(
+                "XS".into(),
+                Val::List(vec![Val::Text("a".into()), Val::Text("b".into())]),
+            )]),
+        )
+        .unwrap();
+    let sync_end = sync_flat.start().unwrap();
+    assert_eq!(
+        sync_flat.at(&sync_end),
+        At::End(
+            "^@ok(OKS)",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::List(vec![
+                    Val::outcome(Head::Ok, vec![Val::Text("a".into())]),
+                    Val::outcome(Head::Ok, vec![Val::Text("b".into())]),
+                ])]
+            )
+        )
+    );
+
+    // 3. Stateful fold (`each ... with`) with a nominal Record accumulator,
+    //    custom early-stop outcome, empty list, sequence & DAG composition,
+    //    `with-cleanup`, `explore`, `graph`, and JSON round-trip.
+    let fold_src = r#"
+use std: with-cleanup
+
+type Acc = (count: Number, last: Text)
+
+apply(FILE, CUR: Acc) -> @ok(Acc) | conflict(Text) | @fail(Text)
+  step: {"file": "{{FILE}}", "count": "{{CUR.count}}", "last": "{{CUR.last}}"}
+    @ok(NEXT: Acc)              -> ^@ok(NEXT)
+    conflict(WHO: Text)         -> ^conflict(WHO)
+    *                           -> ^@fail(FILE)
+
+teardown = {"op": "cleanup"}
+
+migrate(FILES: [Text], BASE: Acc) -> @ok(Acc) | conflict(Text) | @fail(Text)
+  run: with-cleanup(apply(F, CUR) each F in FILES with CUR = BASE, teardown)
+    @ok(FINAL)                  -> ^@ok(FINAL)
+    conflict(WHO)               -> ^conflict(WHO)
+    @fail(WHY)                  -> ^@fail(WHY)
+"#;
+    let fold_mod = machine::parse(fold_src).unwrap();
+    let fold_fmt = machine::format(fold_src).unwrap();
+    assert_eq!(machine::parse(&fold_fmt).unwrap(), fold_mod);
+    let fold_printed = machine::format_module(&fold_mod).unwrap();
+    assert_eq!(machine::parse(&fold_printed).unwrap(), fold_mod);
+
+    let fold_prog = Program::of(fold_mod, &BTreeMap::new()).unwrap();
+    assert!(fold_prog.check_all(&BTreeMap::new()).is_empty());
+
+    let base_rec = Val::Record {
+        ty: "Acc".into(),
+        fields: BTreeMap::from([
+            ("count".into(), Val::Number(0)),
+            ("last".into(), Val::Text("init".into())),
+        ]),
+    };
+    let fold_flat = fold_prog
+        .flatten(
+            Some("migrate"),
+            &BTreeMap::from([
+                (
+                    "FILES".into(),
+                    Val::List(vec![
+                        Val::Text("001.sql".into()),
+                        Val::Text("002.sql".into()),
+                    ]),
+                ),
+                ("BASE".into(), base_rec.clone()),
+            ]),
+        )
+        .unwrap();
+    assert!(fold_flat.check().is_empty());
+    // Flat JSON round-trip (`schema_version = 2`).
+    let flat_json = serde_json::to_string(&fold_flat).unwrap();
+    let fold_flat: machine::Flat = serde_json::from_str(&flat_json).unwrap();
+    assert!(fold_flat.graph().contains("each F in"));
+    assert!(fold_flat.graph().contains("with CUR ="));
+
+    // Step through both files threading Acc(0, "init") -> Acc(1, "001.sql") -> Acc(2, "002.sql").
+    let fp0 = fold_flat.start().unwrap();
+    let At::Pending(tasks) = fold_flat.at(&fp0) else {
+        panic!("expected file 0");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"file": "001.sql", "count": 0, "last": "init"}))
+    );
+    let acc1 = Val::Record {
+        ty: "Acc".into(),
+        fields: BTreeMap::from([
+            ("count".into(), Val::Number(1)),
+            ("last".into(), Val::Text("001.sql".into())),
+        ]),
+    };
+    let fp1 = fold_flat
+        .next(&fp0, &tasks[0].state, &Val::outcome(Head::Ok, vec![acc1]))
+        .unwrap();
+    let At::Pending(tasks) = fold_flat.at(&fp1) else {
+        panic!("expected file 1");
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"file": "002.sql", "count": 1, "last": "001.sql"}))
+    );
+    let acc2 = Val::Record {
+        ty: "Acc".into(),
+        fields: BTreeMap::from([
+            ("count".into(), Val::Number(2)),
+            ("last".into(), Val::Text("002.sql".into())),
+        ]),
+    };
+    let fp2 = fold_flat
+        .next(
+            &fp1,
+            &tasks[0].state,
+            &Val::outcome(Head::Ok, vec![acc2.clone()]),
+        )
+        .unwrap();
+    // Now `with-cleanup`'s teardown runs.
+    let At::Pending(tasks) = fold_flat.at(&fp2) else {
+        panic!("expected teardown");
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"op": "cleanup"}))
+    );
+    let fp_done = fold_flat.next(&fp2, &tasks[0].state, &Val::ok()).unwrap();
+    assert_eq!(
+        fold_flat.at(&fp_done),
+        At::End("^@ok(FINAL)", &Val::outcome(Head::Ok, vec![acc2]))
+    );
+
+    // Non-@ok outcome (`conflict`) stops fold immediately on file 0 without running file 1!
+    let fp_conflict = fold_flat
+        .next(
+            &fp0,
+            "run/with-cleanup/run/0/apply/step",
+            &Val::outcome(
+                Head::Named("conflict".into()),
+                vec![Val::Text("001.sql".into())],
+            ),
+        )
+        .unwrap();
+    let At::Pending(tasks) = fold_flat.at(&fp_conflict) else {
+        panic!("expected teardown after conflict");
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"op": "cleanup"}))
+    );
+    let fp_conflict_end = fold_flat
+        .next(&fp_conflict, &tasks[0].state, &Val::ok())
+        .unwrap();
+    assert_eq!(
+        fold_flat.at(&fp_conflict_end),
+        At::End(
+            "^conflict(WHO)",
+            &Val::outcome(
+                Head::Named("conflict".into()),
+                vec![Val::Text("001.sql".into())]
+            )
+        )
+    );
+
+    // Empty list immediately produces @ok(BASE) and runs teardown.
+    let fold_empty_flat = fold_prog
+        .flatten(
+            Some("migrate"),
+            &BTreeMap::from([
+                ("FILES".into(), Val::List(Vec::new())),
+                ("BASE".into(), base_rec.clone()),
+            ]),
+        )
+        .unwrap();
+    let fe0 = fold_empty_flat.start().unwrap();
+    let At::Pending(tasks) = fold_empty_flat.at(&fe0) else {
+        panic!("expected immediate teardown for empty fold");
+    };
+    assert_eq!(
+        tasks[0].doing,
+        Doing::Data(serde_json::json!({"op": "cleanup"}))
+    );
+    let fe_done = fold_empty_flat
+        .next(&fe0, &tasks[0].state, &Val::ok())
+        .unwrap();
+    assert_eq!(
+        fold_empty_flat.at(&fe_done),
+        At::End("^@ok(FINAL)", &Val::outcome(Head::Ok, vec![base_rec]))
+    );
+
+    // Explore covers all three ends (@ok, conflict, @fail) cleanly.
+    let fold_exp = fold_flat.explore();
+    assert!(fold_exp.unreached.is_empty(), "{fold_exp:?}");
+    assert!(fold_exp.untaken.is_empty(), "{fold_exp:?}");
+    assert!(fold_exp.refused.is_empty(), "{fold_exp:?}");
+    assert!(!fold_exp.cut_short);
+    assert!(fold_exp.ends.contains_key("^@ok(FINAL)"));
+    assert!(fold_exp.ends.contains_key("^conflict(WHO)"));
+    assert!(fold_exp.ends.contains_key("^@fail(WHY)"));
+
+    // 4. Fold composition inside sequences (including two folds sharing loop
+    //    variable name `F`) and inside `&` DAG with downstream value passing.
+    let compose_src = r#"
+bump(ITEM, ACC: Number) -> @ok(Number) | @fail(Text)
+  s: {"item": "{{ITEM}}", "acc": "{{ACC}}"}
+    @ok(N: Number)              -> ^@ok(N)
+    *                           -> ^@fail(ITEM)
+
+report(TOTAL: Number) -> @ok(Number)
+  s: {"total": "{{TOTAL}}"}
+    *                           -> ^@ok(TOTAL)
+
+seq-and-dag(A: [Text], B: [Text]) -> @ok(Number) | @fail(Text)
+  seq: (bump(F, X) each F in A with X = 0, bump(F, Y) each F in B with Y = 10)
+    @ok(*)                      -> dag
+    @fail(E)                    -> ^@fail(E)
+  dag: sum: (bump(F, S) each F in A with S = 0) & report(N) < sum(@ok(N))
+    [@ok(*), @ok(N)]            -> ^@ok(N)
+    [@fail(E), @blocked]        -> ^@fail(E)
+"#;
+    let comp_prog = Program::of(machine::parse(compose_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(comp_prog.check_all(&BTreeMap::new()).is_empty());
+    let comp_flat = comp_prog
+        .flatten(
+            Some("seq-and-dag"),
+            &BTreeMap::from([
+                ("A".into(), Val::List(vec![Val::Text("x".into())])),
+                ("B".into(), Val::List(vec![Val::Text("y".into())])),
+            ]),
+        )
+        .unwrap();
+    assert!(comp_flat.check().is_empty());
+    let cp = comp_flat.start().unwrap();
+    let At::Pending(t) = comp_flat.at(&cp) else {
+        panic!("pending");
+    };
+    let cp = comp_flat
+        .next(
+            &cp,
+            &t[0].state,
+            &Val::outcome(Head::Ok, vec![Val::Number(1)]),
+        )
+        .unwrap();
+    let At::Pending(t) = comp_flat.at(&cp) else {
+        panic!("pending");
+    };
+    let cp = comp_flat
+        .next(
+            &cp,
+            &t[0].state,
+            &Val::outcome(Head::Ok, vec![Val::Number(11)]),
+        )
+        .unwrap();
+    let At::Pending(t) = comp_flat.at(&cp) else {
+        panic!("pending");
+    };
+    let cp = comp_flat
+        .next(
+            &cp,
+            &t[0].state,
+            &Val::outcome(Head::Ok, vec![Val::Number(42)]),
+        )
+        .unwrap();
+    let At::Pending(t) = comp_flat.at(&cp) else {
+        panic!("pending report");
+    };
+    assert_eq!(t[0].doing, Doing::Data(serde_json::json!({"total": 42})));
+    let cp = comp_flat.next(&cp, &t[0].state, &Val::ok()).unwrap();
+    assert_eq!(
+        comp_flat.at(&cp),
+        At::End("^@ok(N)", &Val::outcome(Head::Ok, vec![Val::Number(42)]))
+    );
+
+    // 5. Explore with literal empty-list accumulator `0` takes `@ok(0)` arm too.
+    let lit_fold_src = r#"
+add(X, ACC: Number) -> @ok(Number)
+  s: {"x": "{{X}}", "acc": "{{ACC}}"}
+    @ok(N: Number)              -> ^@ok(N)
+    *                           -> ^@ok(1)
+
+sum(XS: [Text]) -> @ok(empty) | @ok(Number)
+  run: add(X, CUR) each X in XS with CUR = 0
+    @ok(0)                      -> ^@ok(empty)
+    @ok(N)                      -> ^@ok(N)
+"#;
+    let lit_flat = Program::of(machine::parse(lit_fold_src).unwrap(), &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("sum"), &BTreeMap::new())
+        .unwrap();
+    let lit_exp = lit_flat.explore();
+    assert!(lit_exp.unreached.is_empty(), "{lit_exp:?}");
+    assert!(lit_exp.untaken.is_empty(), "{lit_exp:?}");
+    assert!(lit_exp.refused.is_empty(), "{lit_exp:?}");
+    assert!(lit_exp.ends.contains_key("^@ok(empty)"));
+    assert!(lit_exp.ends.contains_key("^@ok(N)"));
+
+    // 6. Static refusals (both `check_all` and `flatten` agree):
+    let assert_refused = |bad_src: &str, needle: &str| {
+        let p = Program::of(machine::parse(bad_src).unwrap(), &BTreeMap::new()).unwrap();
+        let chk = p.check_all(&BTreeMap::new());
+        let flt = p.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+        assert!(
+            chk.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in check_all: {chk:?}"
+        );
+        assert!(
+            flt.0.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in flatten: {flt}"
+        );
+    };
+
+    // 6a. Non-list expression in `each`.
+    assert_refused(
+        r#"
+work(X) = ["echo", "{{X}}"]
+bad(NOTLIST: Text) -> @ok
+  run: work(X) each X in NOTLIST
+    *                           -> ^@ok
+"#,
+        "`each` needs a list",
+    );
+
+    // 6b. Unused loop item in `each`.
+    assert_refused(
+        r#"
+work = $ true
+bad(XS: [Text]) -> @ok
+  run: work each X in XS
+    *                           -> ^@ok
+"#,
+        "is never used",
+    );
+
+    // 6c. Unused accumulator in `each ... with`.
+    assert_refused(
+        r#"
+step(X) -> @ok(Number)
+  s: ["echo", "{{X}}"]
+    @ok                         -> ^@ok(1)
+    @fail                       -> ^@ok(2)
+bad(XS: [Text]) -> @ok(Number)
+  run: step(X) each X in XS with CUR = 0
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "CUR in `with CUR = 0` is never used",
+    );
+
+    // 6d. Same name for item and accumulator.
+    assert_refused(
+        r#"
+step(X) -> @ok(Text)
+  s: ["echo", "{{X}}"]
+    @ok                         -> ^@ok(X)
+    @fail                       -> ^@ok(X)
+bad(XS: [Text]) -> @ok(Text)
+  run: step(X) each X in XS with X = "init"
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "both the item and the accumulator",
+    );
+
+    // 6e. Accumulator shadowing outer value.
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @ok(Number)
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @ok                         -> ^@ok(CUR)
+    @fail                       -> ^@ok(CUR)
+bad(XS: [Text], CUR: Number = 0) -> @ok(Number)
+  run: step(X, CUR) each X in XS with CUR = CUR
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "already a value",
+    );
+
+    // 6f. Fold body returns bare `@ok` (0 fields).
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @ok
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @                           -> ^@ok
+bad(XS: [Text]) -> @ok(Number)
+  run: step(X, CUR) each X in XS with CUR = 0
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "CUR needs @ok(Number)",
+    );
+
+    // 6g. Fold body returns 2-field `@ok(Text, Text)` (raw command).
+    assert_refused(
+        r#"
+step(X, CUR) = ["echo", "{{X}}", "{{CUR}}"]
+bad(XS: [Text]) -> @ok(Text) | @fail(...)
+  run: step(X, CUR) each X in XS with CUR = "init"
+    @ok(N)                      -> ^@ok(N)
+    @fail as F                  -> ^F
+"#,
+        "CUR needs @ok(Text)",
+    );
+
+    // 6h. Fold body returns wrong `@ok` payload type (`Text` instead of `Number`).
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @ok(Text)
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @                           -> ^@ok("oops")
+bad(XS: [Text]) -> @ok(Number)
+  run: step(X, CUR) each X in XS with CUR = 0
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "CUR needs @ok(Number)",
+    );
+
+    // 6i. Fold body returns nominal record mismatch (`RecB` instead of `RecA`).
+    assert_refused(
+        r#"
+type RecA = (n: Number)
+type RecB = (n: Number)
+step(X, CUR: RecA) -> @ok(RecB)
+  s: ["echo", "{{X}}", "{{CUR.n}}"]
+    @                           -> ^@ok(RecB(1))
+bad(XS: [Text], INIT: RecA) -> @ok(RecA)
+  run: step(X, CUR) each X in XS with CUR = INIT
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "CUR needs @ok(RecA)",
+    );
+
+    // 6j. Fold body returns `@ok(...)` (`Fields::Any`).
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @ok(...)
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @                           -> ^@ok(1)
+bad(XS: [Text]) -> @ok(Number)
+  run: step(X, CUR) each X in XS with CUR = 0
+    @ok(N)                      -> ^@ok(N)
+"#,
+        "CUR needs @ok(Number)",
+    );
+
+    // 6k. Fold body never ends with `@ok`.
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @fail(Text)
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @                           -> ^@fail(X)
+bad(XS: [Text]) -> @ok(Number) | @fail(Text)
+  run: step(X, CUR) each X in XS with CUR = 0
+    @ok(N)                      -> ^@ok(N)
+    @fail(E)                    -> ^@fail(E)
+"#,
+        "never ends with @ok(Number)",
+    );
+
+    // 6l. Early (`!`) arm on a fold state is refused.
+    assert_refused(
+        r#"
+step(X, CUR: Number) -> @ok(Number) | @fail(Text)
+  s: ["echo", "{{X}}", "{{CUR}}"]
+    @ok                         -> ^@ok(CUR)
+    @fail                       -> ^@fail(X)
+bad(XS: [Text]) -> @ok(Number) | @fail(Text)
+  run: step(X, CUR) each X in XS with CUR = 0
+    ![..., @fail(E), ...]       -> ^@fail(E)
+    @ok(N)                      -> ^@ok(N)
+    @fail(E)                    -> ^@fail(E)
+"#,
+        "early arms (`!`) can only appear on a parallel state",
+    );
+
+    // 6m. List-returning `each` inside a sequence is refused.
+    assert_refused(
+        r#"
+step(X) = ["echo", "{{X}}"]
+bad(XS: [Text]) -> @ok
+  run: ((), step(X) each X in XS)
+    *                           -> ^@ok
+"#,
+        "in a sequence, a `each` list is not a success",
+    );
+}
