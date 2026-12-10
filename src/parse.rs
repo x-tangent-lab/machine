@@ -1070,6 +1070,16 @@ impl Cursor {
                 };
                 Step::Wait { about, limit }
             }
+            Some(Token::Name(word))
+                if word == "match"
+                    && matches!(
+                        self.peek_at(1),
+                        Some(Token::Value(_) | Token::Text(_) | Token::Number(_) | Token::Type(_))
+                    ) =>
+            {
+                self.at += 1;
+                Step::Match(self.term()?)
+            }
             _ => Step::Run(self.expression()?),
         };
         self.end()?;
@@ -1446,6 +1456,22 @@ impl Cursor {
                 }
                 Pattern::List { fields, bind: None }
             }
+            Some(Token::Text(text)) => Pattern::Literal {
+                value: Literal::Text(text),
+                bind: None,
+            },
+            Some(Token::Number(number)) => Pattern::Literal {
+                value: Literal::Number(number),
+                bind: None,
+            },
+            Some(Token::Value(name)) => {
+                let ty = if self.take(&Token::Colon) {
+                    Some(self.type_term()?)
+                } else {
+                    None
+                };
+                Pattern::Bind { name, ty }
+            }
             _ => {
                 self.at -= 1;
                 return self.wrong(format!(
@@ -1456,6 +1482,9 @@ impl Cursor {
         };
         if !self.take(&Token::As) {
             return Ok(pattern);
+        }
+        if matches!(pattern, Pattern::Bind { .. }) {
+            return self.wrong("`as` cannot follow a binding name");
         }
         let name = self.value_name("a name in capitals after `as`")?;
         Ok(match pattern {
@@ -1470,6 +1499,11 @@ impl Cursor {
                 fields,
                 bind: Some(name),
             },
+            Pattern::Literal { value, .. } => Pattern::Literal {
+                value,
+                bind: Some(name),
+            },
+            Pattern::Bind { .. } => unreachable!("handled above"),
         })
     }
 

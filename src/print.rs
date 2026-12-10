@@ -253,6 +253,10 @@ fn write_step(step: &Step, out: &mut String) {
             }
         }
         Step::Run(term) => out.push_str(&written_term(term, false)),
+        Step::Match(term) => {
+            out.push_str("match ");
+            out.push_str(&written_term(term, true));
+        }
     }
 }
 
@@ -506,6 +510,16 @@ fn written_pattern(pattern: &Pattern) -> String {
             let each: Vec<String> = fields.iter().map(written_field).collect();
             (format!("[{}]", each.join(", ")), bind)
         }
+        Pattern::Literal { value, bind } => {
+            let core = match value {
+                Literal::Word(word) => word.clone(),
+                Literal::Number(number) => number.to_string(),
+                Literal::Text(text) => quoted_text(text),
+            };
+            (core, bind)
+        }
+        Pattern::Bind { name, ty: None } => return name.clone(),
+        Pattern::Bind { name, ty: Some(ty) } => return format!("{name}: {}", written_type(ty)),
     };
     match bind {
         Some(bind) => format!("{core} as {bind}"),
