@@ -1096,7 +1096,7 @@ publish(
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all `Diagnostic`s from loading/flattening and `Flat::check` so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: a list of structured `Diagnostic` values (`file`, `line`, `state`, `message`), each formatting as `file:line: message` (or `message`) and serializing cleanly to JSON.
-- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 2`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is. It also validates structural integrity of deserialized `Flat` graphs (missing `start` state, dangling `To` targets, and recursive branch/`for-each` integrity).
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
@@ -1322,8 +1322,8 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 ## Not built
 
-None for v1.0.0.
+None for v2.0.0.
 
 ## Open
 
-None for v1.0.0.
+None for v2.0.0.

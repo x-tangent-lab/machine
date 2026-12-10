@@ -252,7 +252,7 @@ fn conformance_step() {
 
     for path in entries {
         let vector: StepVector = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        // 1. Compiler check: source flattens to exact golden v1 Flat IR JSON.
+        // 1. Compiler check: source flattens to exact golden v2 Flat IR JSON.
         let program = load_program(&vector.source, &vector.modules);
         let compiled = program
             .flatten(Some(&vector.start), &vector.args)
