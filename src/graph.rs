@@ -43,6 +43,7 @@ impl Flat {
                 .iter()
                 .any(|branch| branch.after.is_some() || branch.flat.has_dag_edges()),
             Does::ForEach(for_each) => for_each.body.has_dag_edges(),
+            Does::Fold(fold) => fold.body.has_dag_edges(),
             _ => false,
         })
     }
@@ -145,7 +146,26 @@ impl Flat {
                     .as_deref()
                     .or_else(|| for_each.slot.rsplit(':').next())
                     .unwrap_or(&for_each.slot);
-                tooltip = format!("{tooltip}\nfor {item} in {}", written_expr(&for_each.items));
+                let kw = if for_each.sequential { "each" } else { "for" };
+                tooltip = format!(
+                    "{tooltip}\n{kw} {item} in {}",
+                    written_expr(&for_each.items)
+                );
+                "shape=box style=bold"
+            }
+            Does::Fold(fold) => {
+                let item = fold
+                    .body
+                    .item
+                    .as_deref()
+                    .or_else(|| fold.slot.rsplit(':').next())
+                    .unwrap_or(&fold.slot);
+                let acc = fold.acc_slot.rsplit(':').next().unwrap_or(&fold.acc_slot);
+                tooltip = format!(
+                    "{tooltip}\neach {item} in {} with {acc} = {}",
+                    written_expr(&fold.items),
+                    written_expr(&fold.init)
+                );
                 "shape=box style=bold"
             }
             Does::Open {} => {
@@ -191,8 +211,9 @@ impl Flat {
                     .as_deref()
                     .or_else(|| for_each.slot.rsplit(':').next())
                     .unwrap_or(&for_each.slot);
+                let kw = if for_each.sequential { "each" } else { "for" };
                 let cluster_label = format!(
-                    "for {item} in {}: {}",
+                    "{kw} {item} in {}: {}",
                     written_expr(&for_each.items),
                     for_each.body.machine
                 );
@@ -208,6 +229,34 @@ impl Flat {
                     quoted(&cluster_label)
                 ));
                 for_each.body.draw(ids, dot);
+                dot.push_str("}\n}\n");
+            }
+            Does::Fold(fold) => {
+                let item = fold
+                    .body
+                    .item
+                    .as_deref()
+                    .or_else(|| fold.slot.rsplit(':').next())
+                    .unwrap_or(&fold.slot);
+                let acc = fold.acc_slot.rsplit(':').next().unwrap_or(&fold.acc_slot);
+                let cluster_label = format!(
+                    "each {item} in {} with {acc} = {}: {}",
+                    written_expr(&fold.items),
+                    written_expr(&fold.init),
+                    fold.body.machine
+                );
+                dot.push_str(&format!(
+                    "subgraph cluster_{} {{\nlabel=\"\" style=solid\n{id} [label={} {shape} tooltip={}]\n",
+                    next(ids),
+                    quoted(&label),
+                    quoted(&tooltip)
+                ));
+                let inner_cluster = next(ids);
+                dot.push_str(&format!(
+                    "subgraph cluster_{inner_cluster} {{\nlabel={} style=dashed\n",
+                    quoted(&cluster_label)
+                ));
+                fold.body.draw(ids, dot);
                 dot.push_str("}\n}\n");
             }
             _ => {
