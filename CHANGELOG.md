@@ -2,6 +2,26 @@
 
 All notable changes to `machine` are documented in this file.
 
+## 2.0.0 — 2026-12-10
+
+Major language and IR release (`SCHEMA_VERSION = 2`) closing the remaining statically checkable flow gaps: outcome-filtered, disjunctive, and value-passing DAG edges; sequential dynamic iteration and stateful folds; and pure synchronous value and bound-outcome matching.
+
+### Breaking Changes (`SCHEMA_VERSION = 2`)
+- Bumped `SCHEMA_VERSION` from `1` to `2` across `Flat`, `Position`, and `Saved` JSON wire formats (`IR.md`). Documents with `"schema_version": 1` are rejected on deserialization.
+- Replaced `Branch.after: Vec<usize>` with `Branch.after: Option<BranchDep>` (`On { branch, when }`, `All(Vec<BranchDep>)`, `Any(Vec<BranchDep>)`).
+- Extended `ForEach` with optional `sequential: bool` (omitted when `false`), added `Does::Fold(Box<Fold>)` and `Does::Match(Expr)`, and added `Pat::Literal` and `Pat::Bind`.
+
+### Language & Type System
+- **Outcome-filtered and disjunctive DAG edges:** `< dep(P1 | P2)` gates a branch on non-list outcome patterns (defaulting to `@ok`), `< (a, b)` requires all sub-dependencies, and `< (a | b)` starts as soon as any sub-dependency matches in Kleene 3-valued logic. Static type-checking prunes impossible/tautological diamonds and refuses unreachable or redundant edge patterns.
+- **Value-passing DAG edges:** Patterns inside `< dep(...)` may bind payloads (including typed JSON readings `PR: Pr` and `as NAME`) into the dependent branch's scope as `@dag:<NAME>` slots, with full type inference, shared-binding unification across `|` / `OR`, duplicate-binding detection across `,` / `AND`, and unused/shadowing refusals.
+- **Sequential dynamic iteration (`each`) and stateful fold (`each ... with`):** `body each ITEM in LIST` runs elements strictly one after another, checking `!` early-exit arms (including `std: fail-fast` and `std: race`) after each element before launching later elements. `body each ITEM in LIST with ACC = INIT` threads a statically typed accumulator via `@ok(NEXT)`, stops early on any non-`@ok`, ends with `@ok(INIT)` on empty lists, has static type `@ok(T) | Rest`, and composes directly inside sequences, DAGs, `retry`, and `with-cleanup`.
+- **Pure synchronous value and bound-outcome matching (`match EXPR`):** Matches `Text`, `Number`, `[T]`, records/fields, template strings, and bound outcomes synchronously inside `Flat::enter` without creating a pending task. Includes full exhaustiveness and reachability checking, duplicate literal detection, exact list-length coverage (`[]`, `[ONLY]`, `[FIRST, ...]`), typed JSON readings (`PR: Pr`), and visit-cap enforcement on cycles.
+
+### Exploration, Graphing & Conformance
+- Updated `Flat::explore` with backtracking ancestor solving for DAG diamonds, seeded DAG/fold/for-each slots, sequential early prefixes, `To::Enter` forwarded-outcome deduplication (`with-cleanup` / `retry`), custom named-head synthesis for `Shape::Anything`, and sample generation for `Does::Match` values and lists.
+- Updated `Flat::graph` with labeled filtered/OR DAG edges, `each` and `each ... with` clusters, and diamond nodes for `match` states.
+- Added language-neutral golden conformance vectors under `conformance/` for filtered/OR DAGs, value-passing DAGs, sequential `each` and stateful folds, and pure value/outcome `match`.
+
 ## 1.0.0 — 2026-12-08
 
 First stable release of the `machine` language, pure core library, versioned JSON IR (`schema_version = 1`), golden conformance suite, and `machine` CLI.
