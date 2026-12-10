@@ -353,7 +353,7 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
         Term::Item { name, text } => format!("{name}: {}", quoted_text(text)),
         Term::Labeled { label, term, .. } => {
             let inner = match term.as_ref() {
-                Term::Side(_) | Term::Sequence(_) | Term::ForEach { .. } => {
+                Term::Side(_) | Term::Sequence(_) | Term::ForEach { .. } | Term::Each { .. } => {
                     format!("({})", written_term(term, false))
                 }
                 _ => written_term(term, true),
@@ -374,11 +374,34 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
                 Term::Side(_)
                 | Term::Sequence(_)
                 | Term::ForEach { .. }
+                | Term::Each { .. }
                 | Term::After { .. }
                 | Term::Labeled { .. } => format!("({})", written_term(body, false)),
                 _ => written_term(body, true),
             };
             format!("{inner} for {item} in {}", written_term(list, true))
+        }
+        Term::Each {
+            body,
+            item,
+            list,
+            with,
+            ..
+        } => {
+            let inner = match body.as_ref() {
+                Term::Side(_)
+                | Term::Sequence(_)
+                | Term::ForEach { .. }
+                | Term::Each { .. }
+                | Term::After { .. }
+                | Term::Labeled { .. } => format!("({})", written_term(body, false)),
+                _ => written_term(body, true),
+            };
+            let base = format!("{inner} each {item} in {}", written_term(list, true));
+            match with {
+                Some((acc, init)) => format!("{base} with {acc} = {}", written_term(init, true)),
+                None => base,
+            }
         }
         Term::Value { name, field, .. } => match field {
             Some(field) => format!("{name}.{field}"),
@@ -415,6 +438,19 @@ pub(crate) fn shown_term(term: &Term) -> String {
         Term::ForEach {
             body, item, list, ..
         } => format!("{} for {item} in {}", shown_term(body), shown_term(list)),
+        Term::Each {
+            body,
+            item,
+            list,
+            with,
+            ..
+        } => {
+            let base = format!("{} each {item} in {}", shown_term(body), shown_term(list));
+            match with {
+                Some((acc, init)) => format!("{base} with {acc} = {}", shown_term(init)),
+                None => base,
+            }
+        }
         Term::Unit => "()".into(),
         Term::Side(each) => each.iter().map(shown_term).collect::<Vec<_>>().join(" & "),
         Term::Sequence(each) => format!(

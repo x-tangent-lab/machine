@@ -1109,31 +1109,55 @@ impl Cursor {
         Ok(Term::Side(each))
     }
 
-    /// One term, optionally followed by `for ITEM in LIST` and/or `< dep` or `< (dep1, dep2)`.
+    /// One term, optionally followed by `for ITEM in LIST`,
+    /// `each ITEM in LIST [with ACC = INIT]`, and/or `< Dep`.
     fn branch(&mut self) -> Read<Term> {
         let mut term = self.term()?;
-        while matches!(self.peek(), Some(Token::Name(word)) if word == "for") {
+        while let Some(Token::Name(word)) = self.peek()
+            && (word == "for" || word == "each")
+        {
+            let is_each = word == "each";
+            let kw = if is_each { "each" } else { "for" };
             let place = self.place();
             self.at += 1;
-            let item = self.value_name("a value name in capitals after `for`")?;
+            let item = self.value_name(&format!("a value name in capitals after `{kw}`"))?;
             match self.peek() {
                 Some(Token::Name(word)) if word == "in" => {
                     self.at += 1;
                 }
                 _ => {
                     return self.wrong(format!(
-                        "expected `in` after `for {item}`, and {} stands here",
+                        "expected `in` after `{kw} {item}`, and {} stands here",
                         self.here()
                     ));
                 }
             }
             let list = self.term()?;
-            term = Term::ForEach {
-                body: Box::new(term),
-                item,
-                list: Box::new(list),
-                place,
-            };
+            if is_each {
+                let with = if matches!(self.peek(), Some(Token::Name(word)) if word == "with") {
+                    self.at += 1;
+                    let acc = self.value_name("a value name in capitals after `with`")?;
+                    self.expect(&Token::Equals, "`=`")?;
+                    let init = self.term()?;
+                    Some((acc, Box::new(init)))
+                } else {
+                    None
+                };
+                term = Term::Each {
+                    body: Box::new(term),
+                    item,
+                    list: Box::new(list),
+                    with,
+                    place,
+                };
+            } else {
+                term = Term::ForEach {
+                    body: Box::new(term),
+                    item,
+                    list: Box::new(list),
+                    place,
+                };
+            }
         }
         let place = self.place();
         if !self.take(&Token::Less) {
