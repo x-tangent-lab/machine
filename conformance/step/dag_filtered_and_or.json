@@ -1,0 +1,834 @@
+{
+  "name": "dag-filtered-and-or",
+  "source": "probe -> @ok | skipped | @fail\n  p: {\"op\": \"probe\"}\n    @ok(skip)                   -> ^skipped\n    @ok                         -> ^@ok\n    *                           -> ^@fail\n\nother -> @ok | @fail\n  o: {\"op\": \"other\"}\n    @ok                         -> ^@ok\n    *                           -> ^@fail\n\nreport = {\"op\": \"report\"}\nsummary = {\"op\": \"summary\"}\nalert = {\"op\": \"alert\"}\n\nflow -> @ok(ran) | @ok(skipped) | @fail(failed)\n  run: (\n    probe\n    & other\n    & report < probe\n    & summary < (probe(@ok | skipped), other)\n    & alert < (probe(@fail) | other(@fail))\n  )\n    [@ok, @ok, @ok, @ok, @blocked]          -> ^@ok(ran)\n    [skipped, @ok, @blocked, @ok, @blocked] -> ^@ok(skipped)\n    *                                       -> ^@fail(failed)\n",
+  "start": "flow",
+  "args": {},
+  "flat": {
+    "schema_version": 2,
+    "machine": "flow",
+    "start": "run",
+    "states": {
+      "^@fail(failed)": {
+        "end": {}
+      },
+      "^@ok(ran)": {
+        "end": {}
+      },
+      "^@ok(skipped)": {
+        "end": {}
+      },
+      "run": {
+        "parallel": [
+          {
+            "machine": "probe",
+            "start": "run/probe",
+            "states": {
+              "run/probe": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/probe/p"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/probe/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/probe/^": {
+                "end": {}
+              },
+              "run/probe/p": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "probe"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "literal": "skip"
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "written": "@ok(skip)",
+                    "to": {
+                      "feed": {
+                        "state": "run/probe",
+                        "outcome": {
+                          "known": {
+                            "kind": "skipped",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/probe",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/probe",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "probe"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "skip"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "other",
+            "start": "run/other",
+            "states": {
+              "run/other": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "run/other/o"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/other/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "run/other/^": {
+                "end": {}
+              },
+              "run/other/o": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "other"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "run/other",
+                        "outcome": {
+                          "known": {
+                            "kind": "@ok",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "run/other",
+                        "outcome": {
+                          "known": {
+                            "kind": "@fail",
+                            "values": []
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "run",
+                    "machine": "other"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "machine": "report",
+            "start": "run/report",
+            "states": {
+              "run/report": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "report"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/report/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              },
+              "run/report/^": {
+                "end": {}
+              }
+            },
+            "after": {
+              "on": {
+                "branch": 0
+              }
+            }
+          },
+          {
+            "machine": "summary",
+            "start": "run/summary",
+            "states": {
+              "run/summary": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "summary"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/summary/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              },
+              "run/summary/^": {
+                "end": {}
+              }
+            },
+            "after": {
+              "all": [
+                {
+                  "on": {
+                    "branch": 0,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      },
+                      {
+                        "outcome": {
+                          "head": "skipped"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "on": {
+                    "branch": 1
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "machine": "alert",
+            "start": "run/alert",
+            "states": {
+              "run/alert": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "op",
+                        {
+                          "text": [
+                            {
+                              "text": "alert"
+                            }
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "run/alert/^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              },
+              "run/alert/^": {
+                "end": {}
+              }
+            },
+            "after": {
+              "any": [
+                {
+                  "on": {
+                    "branch": 0,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@fail"
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "on": {
+                    "branch": 1,
+                    "when": [
+                      {
+                        "outcome": {
+                          "head": "@fail"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "arms": [
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@blocked"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "[@ok, @ok, @ok, @ok, @blocked]",
+            "to": {
+              "end": {
+                "state": "^@ok(ran)",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": [
+                      "ran"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "skipped"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@blocked"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    },
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@blocked"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "[skipped, @ok, @blocked, @ok, @blocked]",
+            "to": {
+              "end": {
+                "state": "^@ok(skipped)",
+                "outcome": {
+                  "known": {
+                    "kind": "@ok",
+                    "values": [
+                      "skipped"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "end": {
+                "state": "^@fail(failed)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "failed"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "probe-skipped-blocks-report-but-runs-summary",
+      "initial_pending": [
+        {
+          "state": "run/probe/p",
+          "doing": {
+            "data": {
+              "op": "probe"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/other/o",
+          "doing": {
+            "data": {
+              "op": "other"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/probe/p",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              "skip"
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "run/other/o",
+              "doing": {
+                "data": {
+                  "op": "other"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/other/o",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/summary",
+              "doing": {
+                "data": {
+                  "op": "summary"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/summary",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@ok(skipped)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                "skipped"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "or-trigger-starts-alert-immediately-and-never-reruns",
+      "initial_pending": [
+        {
+          "state": "run/probe/p",
+          "doing": {
+            "data": {
+              "op": "probe"
+            }
+          },
+          "entry": 1
+        },
+        {
+          "state": "run/other/o",
+          "doing": {
+            "data": {
+              "op": "other"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "run/probe/p",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/other/o",
+              "doing": {
+                "data": {
+                  "op": "other"
+                }
+              },
+              "entry": 1
+            },
+            {
+              "state": "run/alert",
+              "doing": {
+                "data": {
+                  "op": "alert"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/alert",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "run/other/o",
+              "doing": {
+                "data": {
+                  "op": "other"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "run/other/o",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(failed)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "failed"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

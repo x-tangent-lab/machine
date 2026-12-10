@@ -1,11 +1,11 @@
-# machine JSON IR (`schema_version = 1`)
+# machine JSON IR (`schema_version = 2`)
 
 This document specifies the versioned JSON wire formats produced and consumed by `machine`: compiled flat machines (`Flat`), execution positions (`Position`), pending tasks (`Task` / `Doing`), values (`Val`), exploration reports (`Exploration`), saved CLI runs (`Saved`), and CLI NDJSON event lines. It also specifies the deterministic stepping semantics so any runtime in any language can execute a verified `Flat` JSON document.
 
 ## Versioning
 
-- Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 1` (exposed as `machine::SCHEMA_VERSION`).
-- Deserialization strictly requires `"schema_version": 1`. Missing or unsupported versions are rejected with an error.
+- Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 2` (exposed as `machine::SCHEMA_VERSION`).
+- Deserialization strictly requires `"schema_version": 2`. Missing or unsupported versions are rejected with an error.
 - Nested sub-machines (`Branch` inside `parallel`, `body` inside `for-each`) and nested branch positions (`active` inside `branches`) inherit the enclosing document's version and omit `schema_version`.
 - Durations (`limit`) are serialized as human-readable duration strings via `humantime` (e.g. `"500ms"`, `"10m"`, `"1h30m"`). Timestamps (`since`, `until`) are RFC 3339 strings.
 - Unless noted otherwise, enums use Serde's default externally tagged representation with `kebab-case` variant names, and empty collections or `None` fields are omitted on serialization and default to empty/`None` on deserialization.
@@ -34,7 +34,7 @@ In `Work::Data` and `Wait.about` native JSON slots (`Data::Value`), records rend
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "machine": "flow",
   "item": "optional-item",
   "start": "write",
@@ -46,7 +46,7 @@ In `Work::Data` and `Wait.about` native JSON slots (`Data::Value`), records rend
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `schema_version` | integer | Required on root `Flat`; must equal `1`. |
+| `schema_version` | integer | Required on root `Flat`; must equal `2`. |
 | `machine` | string | Source machine or branch label name. |
 | `item` | string | Optional; present on item-expanded branch machines. |
 | `start` | string | Entry state key in `states`. |
@@ -73,26 +73,37 @@ Each `Step` flattens its `Does` variant directly into the object alongside optio
 | --- | --- | --- |
 | `"work"` | `Work` | Command line, argument list, or caller-interpreted JSON data. |
 | `"wait"` | `Asking` | External wait with `about: Data`, optional `limit` duration string, and optional `answers: [string]`. |
-| `"parallel"` | array of `Branch` | Sub-machines running side by side with optional static DAG edges (`after: [usize]`). |
+| `"parallel"` | array of `Branch` | Sub-machines running side by side with optional static DAG dependency gates (`after: BranchDep`). |
 | `"for-each"` | `ForEach` | Dynamic fan-out running one `body` flat machine per element of runtime list `items`. |
 | `"call"` | `{"start": To}` | Enters a copied-in call, resetting visit counts for states under `<state>/`. |
 | `"end"` | `{}` | Terminal state of the machine. |
 | `"open"` | `{}` | Unbound machine parameter; checkable and explorable, never runnable. |
 
-### `Branch`
+### `Branch` and `BranchDep`
 
-Each element of `"parallel"` holds the body of a `Flat` (without `schema_version`) plus optional dependency indices:
+Each element of `"parallel"` holds the body of a `Flat` (without `schema_version`) plus an optional `BranchDep` gate (`after`, omitted when `None`):
 
 ```json
 {
-  "machine": "api-tests",
-  "start": "run/api-tests",
+  "machine": "summary",
+  "start": "run/summary",
   "states": { ... },
-  "after": [0]
+  "after": {
+    "all": [
+      { "on": { "branch": 0, "when": [ { "outcome": { "head": "@ok" } }, { "outcome": { "head": "skipped" } } ] } },
+      { "on": { "branch": 1 } }
+    ]
+  }
 }
 ```
 
-Indices in `after` always satisfy `dep < branch_index` (topological source order).
+| `BranchDep` variant | JSON form | Meaning |
+| --- | --- | --- |
+| `On` | `{"on": {"branch": <usize>, "when": [Pat, …]}}` | Satisfied when branch `branch` ends matching at least one pattern in `when` (`when` is omitted when empty, meaning default `@ok`). |
+| `All` | `{"all": [BranchDep, …]}` | Conjunction (`,`): satisfied when every child is `True`; falsified as soon as any child is `False`. |
+| `Any` | `{"any": [BranchDep, …]}` | Disjunction (`\|`): satisfied as soon as any child is `True`; falsified only when every child is `False`. |
+
+Every referenced `branch` index satisfies `branch < branch_index` (topological source order), and `All`/`Any` groups are non-empty.
 
 ### `ForEach`
 
@@ -200,7 +211,7 @@ Empty `environment` arrays are omitted.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "state": "run",
   "visits": { "run": 1 },
   "branches": [
@@ -215,7 +226,7 @@ Empty `environment` arrays are omitted.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `schema_version` | integer | Required on root `Position`; must equal `1`. Omitted inside `branches[*].active`. |
+| `schema_version` | integer | Required on root `Position`; must equal `2`. Omitted inside `branches[*].active`. |
 | `state` | string | Current state name in the enclosing `Flat`. |
 | `visits` | object | Optional; map from state name to visit count (`u32`). |
 | `branches` | array of `BranchState` | Optional; `"pending"`, `"blocked"`, or `{"active": <PositionBody>}`. |
@@ -310,8 +321,8 @@ One line per end: `{"end": "<state>", "paths": <u64>, "shortest": […], "longes
 
 ```json
 {
-  "schema_version": 1,
-  "machine": { /* Flat (with schema_version: 1) */ },
+  "schema_version": 2,
+  "machine": { /* Flat (with schema_version: 2) */ },
   "answer": null,
   "running": {
     "show": true,
@@ -325,7 +336,7 @@ One line per end: `{"end": "<state>", "paths": <u64>, "shortest": […], "longes
   "concurrency": 4,
   "run": {
     "waiting": {
-      "position": { /* Position (with schema_version: 1) */ },
+      "position": { /* Position (with schema_version: 2) */ },
       "waits": {
         "<state>": { "since": "2026-12-06T22:00:00Z", "until": "2026-12-06T23:00:00Z" }
       }
@@ -353,9 +364,11 @@ Any conformant runtime executing a `Flat` IR validates structural integrity (`fl
      - else pause at `pos`.
    - `ForEach { items, slot, body }`: evaluate `items` against `pos.slots`; refuse if not `Val::List(elements)`. If `elements` is empty, clear `pos.branches` and `feed(pos, state, Val::List([]))`. Otherwise start `body` once per element with `pos.slots` cloned plus `slot -> element` into `pos.branches = [Active(started), …]`, then `feed` if all ended, else test leading `early: true` arms against the partial tuple, else pause at `pos`.
    - `Work` / `Wait` / `Open` / `End`: pause at `pos`.
-3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch:
-   - If any `dep` in `branch.after` has a non-`@ok` outcome (including `@blocked`), set `pos.branches[i] = Blocked`.
-   - Else if every `dep` in `branch.after` has outcome `@ok(...)`, start `branch.flat` with a clone of `pos.slots` and set `pos.branches[i] = Active(started)`.
+3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch evaluate `branch.after` (defaulting to `True` when `None`) in Kleene 3-valued logic over `pos.branches.map(outcome)`:
+   - `On { branch, when }`: `Unknown` if `branch` has no outcome yet; `True` if its outcome matches any pattern in `when` (or `@ok` when `when` is empty); else `False`.
+   - `All(items)`: `False` if any child is `False`; else `True` if every child is `True`; else `Unknown`.
+   - `Any(items)`: `True` if any child is `True`; else `False` if every child is `False`; else `Unknown`.
+   - If the gate evaluates to `False`, set `pos.branches[i] = Blocked`. If it evaluates to `True`, start `branch.flat` with a clone of `pos.slots` and set `pos.branches[i] = Active(started)`. If `Unknown`, remain `Pending`.
 4. **`at(flat, pos)`:** If `pos.ended` is `Some(v)`, return `End(pos.state, v)`. Otherwise return `Pending(tasks)` collecting `Work`/`Wait` tasks (recursing into `Active` branches of `Parallel`, and into `Active` branches `i` of `ForEach` while prefixing each inner task's `state` with `"{pos.state}/{i}/"`), filling `Piece`/`Data`/`environment` from `pos.slots` (in `Work::Arguments`, a single-piece `Piece::Fill` evaluating to `Val::List` expands into one argument per element).
 5. **`next(flat, pos, state, outcome)`:**
    - If `pos.ended` is `Some(_)`, refuse.

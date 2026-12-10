@@ -16,7 +16,7 @@
     ]
   },
   "flat": {
-    "schema_version": 1,
+    "schema_version": 2,
     "machine": "flow",
     "start": "send",
     "states": {
