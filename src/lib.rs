@@ -42,11 +42,11 @@ pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scop
 /// Version of the `machine` JSON IR (`Flat`, `Position`, `Saved`).
 ///
 /// Top-level serialized `Flat`, `Position`, and `Saved` documents include
-/// `"schema_version": 1` and strictly reject missing or unsupported versions
+/// `"schema_version": 2` and strictly reject missing or unsupported versions
 /// on deserialization.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
-/// Zero-sized serde marker emitting `"schema_version": 1` and strictly
+/// Zero-sized serde marker emitting `"schema_version": 2` and strictly
 /// rejecting missing or unsupported schema versions on deserialization.
 struct SchemaVersion;
 
@@ -208,13 +208,172 @@ pub struct Call {
     pub item: Option<String>,
 }
 
-/// One branch of a parallel state: its flat machine, and the indices of
-/// earlier branches that must end with `@ok` before this branch may start.
+/// A compiled dependency gate on a parallel branch: a single predecessor
+/// branch matched against one or more outcome patterns (`when`, defaulting to
+/// `@ok` when empty), a conjunction (`All`), or a disjunction (`Any`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum BranchDep {
+    /// Satisfied when `branch` ends matching at least one pattern in `when`
+    /// (or `@ok` when `when` is empty).
+    On {
+        branch: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        when: Vec<Pat>,
+    },
+    /// Satisfied when every sub-dependency is satisfied; falsified as soon as
+    /// any sub-dependency is falsified.
+    All(Vec<BranchDep>),
+    /// Satisfied as soon as any sub-dependency is satisfied; falsified only
+    /// when every sub-dependency is falsified.
+    Any(Vec<BranchDep>),
+}
+
+/// Kleene 3-valued evaluation of a [`BranchDep`] against partial branch outcomes.
+#[derive(Debug, Clone)]
+pub(crate) enum DepTruth {
+    True(Bindings),
+    False,
+    Unknown,
+}
+
+impl BranchDep {
+    /// The default `@ok` pattern used when `when` is empty.
+    pub(crate) fn ok_pat() -> Pat {
+        Pat::Outcome {
+            head: syntax::Head::Ok,
+            fields: None,
+            bind: None,
+        }
+    }
+
+    /// Visits every `(branch, when)` leaf referenced by this dependency.
+    pub(crate) fn for_each_leaf(&self, f: &mut impl FnMut(usize, &[Pat])) {
+        match self {
+            BranchDep::On { branch, when } => f(*branch, when),
+            BranchDep::All(items) | BranchDep::Any(items) => {
+                for item in items {
+                    item.for_each_leaf(f);
+                }
+            }
+        }
+    }
+
+    /// Collects all referenced predecessor branch indices (deduplicated, sorted).
+    pub(crate) fn referenced_branches(&self, out: &mut BTreeSet<usize>) {
+        self.for_each_leaf(&mut |branch, _| {
+            out.insert(branch);
+        });
+    }
+
+    /// Shifts every referenced branch index upward by `offset`.
+    pub(crate) fn shift(&mut self, offset: usize) {
+        match self {
+            BranchDep::On { branch, .. } => *branch += offset,
+            BranchDep::All(items) | BranchDep::Any(items) => {
+                for item in items {
+                    item.shift(offset);
+                }
+            }
+        }
+    }
+
+    /// Validates structural invariants: non-empty `All`/`Any` groups and every
+    /// predecessor index strictly `< index`.
+    pub(crate) fn check_indices(&self, index: usize, bad: &mut Vec<String>) {
+        match self {
+            BranchDep::On { branch, .. } => {
+                if *branch >= index {
+                    bad.push(format!("branch {branch}"));
+                }
+            }
+            BranchDep::All(items) | BranchDep::Any(items) => {
+                if items.is_empty() {
+                    bad.push("an empty dependency group".into());
+                }
+                for item in items {
+                    item.check_indices(index, bad);
+                }
+            }
+        }
+    }
+
+    /// Evaluates this dependency in Kleene 3-valued logic against partial
+    /// branch outcomes (`None` = still running/pending).
+    pub(crate) fn eval_kleene(&self, outcomes: &[Option<&Val>]) -> DepTruth {
+        match self {
+            BranchDep::On { branch, when } => {
+                let Some(outcome) = outcomes.get(*branch).and_then(|o| *o) else {
+                    return DepTruth::Unknown;
+                };
+                if when.is_empty() {
+                    if let Some(bound) = Self::ok_pat().matches(outcome) {
+                        DepTruth::True(bound)
+                    } else {
+                        DepTruth::False
+                    }
+                } else {
+                    for pat in when {
+                        if let Some(bound) = pat.matches(outcome) {
+                            return DepTruth::True(bound);
+                        }
+                    }
+                    DepTruth::False
+                }
+            }
+            BranchDep::All(items) => {
+                let mut merged = Bindings::new();
+                let mut unknown = false;
+                for item in items {
+                    match item.eval_kleene(outcomes) {
+                        DepTruth::False => return DepTruth::False,
+                        DepTruth::Unknown => unknown = true,
+                        DepTruth::True(bound) => {
+                            if !unknown {
+                                merged.extend(bound);
+                            }
+                        }
+                    }
+                }
+                if unknown {
+                    DepTruth::Unknown
+                } else {
+                    DepTruth::True(merged)
+                }
+            }
+            BranchDep::Any(items) => {
+                let mut unknown = false;
+                for item in items {
+                    match item.eval_kleene(outcomes) {
+                        DepTruth::True(bound) => return DepTruth::True(bound),
+                        DepTruth::Unknown => unknown = true,
+                        DepTruth::False => {}
+                    }
+                }
+                if unknown {
+                    DepTruth::Unknown
+                } else {
+                    DepTruth::False
+                }
+            }
+        }
+    }
+
+    /// Evaluates this dependency against complete predecessor outcomes.
+    pub(crate) fn eval_complete(&self, values: &[Val]) -> bool {
+        let refs: Vec<Option<&Val>> = values.iter().map(Some).collect();
+        matches!(self.eval_kleene(&refs), DepTruth::True(_))
+    }
+}
+
+/// One branch of a parallel state: its flat machine and an optional DAG
+/// dependency gate over earlier branches in the same parallel state.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Branch {
     pub flat: Flat,
-    pub after: Vec<usize>,
+    pub after: Option<BranchDep>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,8 +383,8 @@ struct BranchWire {
     item: Option<String>,
     start: String,
     states: BTreeMap<String, Step>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    after: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<BranchDep>,
 }
 
 impl Serialize for Branch {
@@ -1085,8 +1244,9 @@ impl Flat {
     }
 
     /// Computes the closure of pending DAG branches in topological order:
-    /// starts any pending branch whose predecessors have all ended `@ok`, and
-    /// marks blocked any pending branch with a non-`@ok` or blocked predecessor.
+    /// evaluates each pending branch's `after` gate in Kleene 3-valued logic,
+    /// starting branches whose gate is `True` and marking `Blocked` any branch
+    /// whose gate is `False`.
     fn settle_branches(
         branches: &[Branch],
         position: &mut Position,
@@ -1096,26 +1256,24 @@ impl Flat {
             if !matches!(position.branches[index], BranchState::Pending) {
                 continue;
             }
-            let mut all_ok = true;
-            let mut blocked = false;
-            for &dep in &branch.after {
-                match position.branches.get(dep).and_then(BranchState::outcome) {
-                    Some(Val::Outcome {
-                        head: syntax::Head::Ok,
-                        ..
-                    }) => {}
-                    Some(_) => {
-                        blocked = true;
-                        break;
-                    }
-                    None => all_ok = false,
+            let truth = match &branch.after {
+                None => DepTruth::True(Bindings::new()),
+                Some(dep) => {
+                    let owned: Vec<Option<Val>> =
+                        position.branches.iter().map(BranchState::outcome).collect();
+                    let outcomes: Vec<Option<&Val>> = owned.iter().map(Option::as_ref).collect();
+                    dep.eval_kleene(&outcomes)
                 }
-            }
-            if blocked {
-                position.branches[index] = BranchState::Blocked;
-            } else if all_ok {
-                let started = branch.flat.start_with(position.slots.clone(), exploring)?;
-                position.branches[index] = BranchState::Active(started);
+            };
+            match truth {
+                DepTruth::False => {
+                    position.branches[index] = BranchState::Blocked;
+                }
+                DepTruth::True(_bound) => {
+                    let started = branch.flat.start_with(position.slots.clone(), exploring)?;
+                    position.branches[index] = BranchState::Active(started);
+                }
+                DepTruth::Unknown => {}
             }
         }
         Ok(())

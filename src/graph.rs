@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use humantime_serde::re::humantime;
 
 use crate::check::target;
-use crate::value::{Data, Expr, Piece};
-use crate::{Call, Does, Flat, Step, Work};
+use crate::value::{Data, Expr, Pat, PatField, Piece, head_name};
+use crate::{BranchDep, Call, Does, Flat, Step, Work};
 
 impl Flat {
     /// The graph of the machine in DOT, which Graphviz and the viewers of
@@ -41,7 +41,7 @@ impl Flat {
         self.states.values().any(|step| match &step.does {
             Does::Parallel(branches) => branches
                 .iter()
-                .any(|branch| !branch.after.is_empty() || branch.flat.has_dag_edges()),
+                .any(|branch| branch.after.is_some() || branch.flat.has_dag_edges()),
             Does::ForEach(for_each) => for_each.body.has_dag_edges(),
             _ => false,
         })
@@ -178,11 +178,8 @@ impl Flat {
                 }
                 for (index, branch) in branches.iter().enumerate() {
                     let (to_cluster, to_anchor) = drawn[index];
-                    for &dep in &branch.after {
-                        let (from_cluster, from_anchor) = drawn[dep];
-                        dot.push_str(&format!(
-                            "{from_anchor} -> {to_anchor} [ltail=cluster_{from_cluster} lhead=cluster_{to_cluster} style=dotted label=\"@ok\"]\n"
-                        ));
+                    if let Some(after) = &branch.after {
+                        draw_dep_edges(after, false, &drawn, to_cluster, to_anchor, dot);
                     }
                 }
                 dot.push_str("}\n");
@@ -221,6 +218,78 @@ impl Flat {
                 ));
             }
         }
+    }
+}
+
+/// Draws DOT edges for a branch's DAG dependency tree.
+fn draw_dep_edges(
+    dep: &BranchDep,
+    in_any: bool,
+    drawn: &[(usize, usize)],
+    to_cluster: usize,
+    to_anchor: usize,
+    dot: &mut String,
+) {
+    match dep {
+        BranchDep::On { branch, when } => {
+            let Some(&(from_cluster, from_anchor)) = drawn.get(*branch) else {
+                return;
+            };
+            let gate = if when.is_empty() {
+                "@ok".to_owned()
+            } else {
+                when.iter().map(written_pat).collect::<Vec<_>>().join(" | ")
+            };
+            let label = if in_any { format!("| {gate}") } else { gate };
+            let style = if in_any { "dashed" } else { "dotted" };
+            dot.push_str(&format!(
+                "{from_anchor} -> {to_anchor} [ltail=cluster_{from_cluster} lhead=cluster_{to_cluster} style={style} label={}]\n",
+                quoted(&label)
+            ));
+        }
+        BranchDep::All(items) => {
+            for item in items {
+                draw_dep_edges(item, in_any, drawn, to_cluster, to_anchor, dot);
+            }
+        }
+        BranchDep::Any(items) => {
+            for item in items {
+                draw_dep_edges(item, true, drawn, to_cluster, to_anchor, dot);
+            }
+        }
+    }
+}
+
+pub(crate) fn written_pat(pat: &Pat) -> String {
+    let (core, bind) = match pat {
+        Pat::Outcome { head, fields, bind } => {
+            let mut core = head_name(head).to_owned();
+            if let Some(fields) = fields {
+                let each: Vec<String> = fields.iter().map(written_pat_field).collect();
+                core = format!("{core}({})", each.join(", "));
+            }
+            (core, bind)
+        }
+        Pat::Kind { bind } => ("@".into(), bind),
+        Pat::Anything { bind } => ("*".into(), bind),
+        Pat::List { fields, bind } => {
+            let each: Vec<String> = fields.iter().map(written_pat_field).collect();
+            (format!("[{}]", each.join(", ")), bind)
+        }
+    };
+    match bind {
+        Some(name) => format!("{core} as {name}"),
+        None => core,
+    }
+}
+
+fn written_pat_field(field: &PatField) -> String {
+    match field {
+        PatField::Literal(val) => val.to_string(),
+        PatField::Bind { name, .. } => name.clone(),
+        PatField::Any => "*".into(),
+        PatField::Rest => "...".into(),
+        PatField::Pattern(pat) => written_pat(pat),
     }
 }
 

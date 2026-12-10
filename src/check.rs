@@ -60,12 +60,14 @@ impl Flat {
             }
             if let Does::Parallel(branches) = &step.does {
                 for (index, branch) in branches.iter().enumerate() {
-                    for &dep in &branch.after {
-                        if dep >= index {
+                    if let Some(after) = &branch.after {
+                        let mut bad = Vec::new();
+                        after.check_indices(index, &mut bad);
+                        for problem in bad {
                             wrong.push(Diagnostic::at_state(
                                 name,
                                 format!(
-                                    "branch {index} of `{name}` has an invalid dependency on branch {dep}"
+                                    "branch {index} of `{name}` has an invalid dependency on {problem}"
                                 ),
                             ));
                         }
