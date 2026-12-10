@@ -25,9 +25,10 @@ groups:
     test-conformance,
     test-language,
     test-run,
+    test-stress,
     test-musl,
   ]
-  deep = [test-release]
+  deep = [test-release, test-stress-heavy]
 
 defaults:
   timeout = 10m
@@ -86,11 +87,21 @@ step test-run [crate, ./tests/run.rs] (clippy):
       features = { default = "", run = "--no-default-features --features run" }
   $ cargo test --locked {{features}} --test run
 
+step test-stress [crate, ./tests/stress.rs] (clippy):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  $ cargo test --locked {{features}} --test stress
+
 step test-musl [crate, ./tests/**, ./conformance/**] (clippy):
   $ rustup target add x86_64-unknown-linux-musl
   $ cargo test --target x86_64-unknown-linux-musl --locked
 
-# Release suite: runs on `main` (`--everything`) or via `--only @deep`.
+# Heavy release and soak steps: run on a PR when their own files change,
+# and unconditionally on `main` (`--everything`) or via `--only @deep`.
 step test-release [] (clippy):
   $ cargo test --locked --release
   $ cargo test --locked --release --no-default-features
+
+step test-stress-heavy [./tests/stress.rs] (@checks, test-release):
+  $ cargo test --locked --release --test stress -- --ignored --nocapture

@@ -342,26 +342,39 @@ fn enforce_dag(branches: &[Branch], list: &mut [Val]) {
     }
 }
 
-/// Collects every transitive predecessor index of `target` in topological order.
-fn transitive_ancestors(branches: &[Branch], target: usize) -> Vec<usize> {
+/// Collects every transitive predecessor index of `target` in topological order,
+/// returning `None` if any `after` gate references a non-predecessor or
+/// out-of-bounds branch index (possible on corrupt deserialized `Flat` graphs).
+fn transitive_ancestors(branches: &[Branch], target: usize) -> Option<Vec<usize>> {
     let mut visited = BTreeSet::new();
     let mut stack = Vec::new();
-    if let Some(dep) = &branches[target].after {
-        dep.referenced_branches(&mut visited);
-        stack.extend(visited.iter().copied());
+    if let Some(dep) = &branches.get(target)?.after {
+        let mut direct = BTreeSet::new();
+        dep.referenced_branches(&mut direct);
+        for n in direct {
+            if n >= target || n >= branches.len() {
+                return None;
+            }
+            if visited.insert(n) {
+                stack.push(n);
+            }
+        }
     }
     while let Some(dep_idx) = stack.pop() {
         if let Some(dep) = &branches[dep_idx].after {
             let mut next = BTreeSet::new();
             dep.referenced_branches(&mut next);
             for n in next {
+                if n >= dep_idx || n >= branches.len() {
+                    return None;
+                }
                 if visited.insert(n) {
                     stack.push(n);
                 }
             }
         }
     }
-    visited.into_iter().collect()
+    Some(visited.into_iter().collect())
 }
 
 /// Finds a dependency-consistent assignment for all transitive ancestors of
@@ -372,7 +385,7 @@ fn solve_ancestors(
     ends: &[Vec<Val>],
     target: usize,
 ) -> Option<Vec<Option<Val>>> {
-    let anc = transitive_ancestors(branches, target);
+    let anc = transitive_ancestors(branches, target)?;
     let mut assigned: Vec<Option<Val>> = vec![None; branches.len()];
     if anc.is_empty() {
         return Some(assigned);
@@ -403,6 +416,9 @@ fn solve_ancestors(
             return matches!(dep.eval_kleene(&refs), crate::DepTruth::True(_));
         }
         let branch = anc[k];
+        let Some(outcomes) = ends.get(branch) else {
+            return false;
+        };
         let must_block = branches[branch].after.as_ref().is_some_and(|dep| {
             let refs: Vec<Option<&Val>> = assigned.iter().map(Option::as_ref).collect();
             matches!(dep.eval_kleene(&refs), crate::DepTruth::False)
@@ -424,7 +440,7 @@ fn solve_ancestors(
             assigned[branch] = None;
             return false;
         }
-        for outcome in &ends[branch] {
+        for outcome in outcomes {
             assigned[branch] = Some(outcome.clone());
             if dfs(
                 branches,
