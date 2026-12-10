@@ -76,6 +76,24 @@ impl<'p> Expanding<'p> {
                     .collect(),
                 bind: bind(name, names, &mut wrong),
             },
+            Pattern::Literal { value, bind: name } => Pat::Literal {
+                value: literal_value(value),
+                bind: bind(name, names, &mut wrong),
+            },
+            Pattern::Bind { name, ty } => {
+                if !names.insert(name.clone()) {
+                    wrong.push(format!("{name} is taken twice in one pattern"));
+                }
+                let reading = ty.as_ref().map(|ty| {
+                    let ty = self.value_type(ty, module, type_params);
+                    typed.insert(name.clone(), ty.clone());
+                    self.reading(&ty)
+                });
+                Pat::Bind {
+                    name: name.clone(),
+                    reading,
+                }
+            }
         };
         let rests = match pattern {
             Pattern::Outcome {
@@ -443,7 +461,7 @@ impl<'p> Expanding<'p> {
                 sequential: fe.sequential,
                 body,
             })),
-            Space::of(vec![Shape::ListOf(Box::new(body_space))]),
+            Space::of(vec![Space::list_of(body_space)]),
         )
     }
 
@@ -1143,6 +1161,14 @@ impl<'p> Expanding<'p> {
                 };
                 (does, space, declared, None)
             }
+            Written::Match(term) => {
+                let (expr, ty) = match self.value(term, &seen, state.place) {
+                    Some(known) => (known.expr, known.ty),
+                    None => (Expr::Missing("?".into()), Ty::Any),
+                };
+                let space = Space::from_ty(&ty);
+                (Does::Match(expr), space, None, None)
+            }
             written => {
                 let (does, space, missing_limit) =
                     self.work(written, &seen, &state.name, module, state.place);
@@ -1161,11 +1187,11 @@ impl<'p> Expanding<'p> {
                     );
                     None
                 }
-                Written::Run(_) => {
+                Written::Run(_) | Written::Match(_) => {
                     self.refuse(
                         module,
                         state.place,
-                        "a time limit applies to work states (`$`, `[…]`, `{…}`), not calls or parallel lists",
+                        "a time limit applies to work states (`$`, `[…]`, `{…}`), not calls, parallel lists, or `match`",
                     );
                     None
                 }
@@ -1244,7 +1270,8 @@ impl<'p> Expanding<'p> {
             space.add(Space::outcome(Head::Exhausted, Vec::new()));
             reach.add(Space::outcome(Head::Exhausted, Vec::new()));
         }
-        let is_parallel = matches!(does, Does::Parallel(_) | Does::ForEach(_)) || reach.is_list();
+        let is_parallel = !matches!(does, Does::Match(_))
+            && (matches!(does, Does::Parallel(_) | Does::ForEach(_)) || reach.is_list());
         let arms = self.arms(
             module,
             machine,
@@ -1270,7 +1297,7 @@ impl<'p> Expanding<'p> {
         if let Does::Wait(asking) = &mut step.does {
             asking.answers = answers(&arms);
         }
-        if !self.modular && matches!(step.does, Does::Work(_) | Does::Wait(_)) {
+        if !self.modular && matches!(step.does, Does::Work(_) | Does::Wait(_) | Does::Match(_)) {
             let mut task = space.clone();
             task.0.retain(|shape| {
                 !matches!(
@@ -1520,6 +1547,37 @@ impl<'p> Expanding<'p> {
     fn never(&self, space: &Space, patterns: &[Pattern], state: &str) -> String {
         let written = written_patterns(patterns);
         for pattern in patterns {
+            if let Pattern::Literal { value, .. } = pattern {
+                for shape in &space.0 {
+                    if let Shape::Value { ty, .. } = shape {
+                        if let (Literal::Text(text), Ty::Number) = (value, ty) {
+                            return format!(
+                                "\"{text}\" is text, and the value it stands for is a Number"
+                            );
+                        }
+                        if let (Literal::Number(number), Ty::Text) = (value, ty) {
+                            return format!(
+                                "{number} is a number, and the value it stands for is text"
+                            );
+                        }
+                    }
+                }
+            }
+            if let Pattern::Outcome {
+                head: Head::Named(word),
+                fields: None,
+                ..
+            } = pattern
+                && space
+                    .0
+                    .iter()
+                    .all(|shape| matches!(shape, Shape::Value { ty: Ty::Text, .. }))
+                && !space.0.is_empty()
+            {
+                return format!(
+                    "{word} is an outcome, not text: quote it as \"{word}\" to match Text"
+                );
+            }
             let Pattern::Outcome {
                 head,
                 fields: Some(fields),

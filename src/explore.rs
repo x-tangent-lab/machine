@@ -204,6 +204,7 @@ impl Flat {
                 step.does,
                 Does::Work(_)
                     | Does::Wait(_)
+                    | Does::Match(_)
                     | Does::Open {}
                     | Does::Parallel(_)
                     | Does::ForEach(_)
@@ -1020,9 +1021,18 @@ pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val
     let mut texts = vec![String::from("x")];
     let mut numbers = vec![1i64];
     let mut named_heads: Vec<String> = Vec::new();
+    let mut record_samples: Vec<Val> = Vec::new();
+    let mut max_list_len: usize = 2;
     for rule in renames.iter().chain(arms) {
         for pattern in &rule.patterns {
-            literals(pattern, &mut texts, &mut numbers, &mut named_heads);
+            literals(
+                pattern,
+                &mut texts,
+                &mut numbers,
+                &mut named_heads,
+                &mut record_samples,
+                &mut max_list_len,
+            );
         }
     }
     // And a number and a text that no arm names.
@@ -1035,7 +1045,14 @@ pub(crate) fn samples(space: &Space, renames: &[Rule], arms: &[Rule]) -> Vec<Val
     texts.push(other);
     let mut candidates = Vec::new();
     for shape in &space.0 {
-        candidates.extend(shape_samples(shape, &texts, &numbers, &named_heads));
+        candidates.extend(shape_samples(
+            shape,
+            &texts,
+            &numbers,
+            &named_heads,
+            &record_samples,
+            max_list_len,
+        ));
     }
     // One for each arm, and each head that reaches it, so that what a caller
     // matches on the outcome passed on is there too.
@@ -1085,14 +1102,46 @@ fn literals(
     texts: &mut Vec<String>,
     numbers: &mut Vec<i64>,
     named_heads: &mut Vec<String>,
+    record_samples: &mut Vec<Val>,
+    max_list_len: &mut usize,
 ) {
-    if let Pat::Outcome {
-        head: Head::Named(name),
-        ..
-    } = pattern
-        && !named_heads.contains(name)
-    {
-        named_heads.push(name.clone());
+    match pattern {
+        Pat::Outcome {
+            head: Head::Named(name),
+            ..
+        } if !named_heads.contains(name) => {
+            named_heads.push(name.clone());
+        }
+        Pat::Literal {
+            value: Val::Text(text),
+            ..
+        } if !texts.contains(text) => {
+            texts.push(text.clone());
+        }
+        Pat::Literal {
+            value: Val::Number(number),
+            ..
+        } if !numbers.contains(number) => {
+            numbers.push(*number);
+        }
+        Pat::Bind {
+            reading: Some(reading),
+            ..
+        } => {
+            let sample = reading_sample(reading);
+            if !texts.contains(&sample) {
+                texts.push(sample);
+            }
+            let val = reading_val(reading);
+            if matches!(val, Val::Record { .. }) && !record_samples.contains(&val) {
+                record_samples.push(val);
+            }
+        }
+        Pat::List { fields, .. } => {
+            let fixed = fields.iter().filter(|f| **f != PatField::Rest).count();
+            *max_list_len = (*max_list_len).max(fixed.min(6));
+        }
+        _ => {}
     }
     let fields = match pattern {
         Pat::Outcome { fields, .. } => fields.as_deref().unwrap_or_default(),
@@ -1113,10 +1162,37 @@ fn literals(
                 if !texts.contains(&sample) {
                     texts.push(sample);
                 }
+                let val = reading_val(reading);
+                if matches!(val, Val::Record { .. }) && !record_samples.contains(&val) {
+                    record_samples.push(val);
+                }
             }
-            PatField::Pattern(pattern) => literals(pattern, texts, numbers, named_heads),
+            PatField::Pattern(pattern) => literals(
+                pattern,
+                texts,
+                numbers,
+                named_heads,
+                record_samples,
+                max_list_len,
+            ),
             _ => {}
         }
+    }
+}
+
+/// A typed runtime value matching `reading`.
+fn reading_val(reading: &Reading) -> Val {
+    match reading {
+        Reading::Text | Reading::Any => Val::Text("x".into()),
+        Reading::Number => Val::Number(1),
+        Reading::List(each) => Val::List(vec![reading_val(each)]),
+        Reading::Record { ty, fields } => Val::Record {
+            ty: ty.clone(),
+            fields: fields
+                .iter()
+                .map(|(name, reading)| (name.clone(), reading_val(reading)))
+                .collect(),
+        },
     }
 }
 
@@ -1145,6 +1221,8 @@ fn shape_samples(
     texts: &[String],
     numbers: &[i64],
     named_heads: &[String],
+    record_samples: &[Val],
+    max_list_len: usize,
 ) -> Vec<Val> {
     match shape {
         Shape::Outcome { head, fields } => {
@@ -1162,7 +1240,16 @@ fn shape_samples(
                     FieldTy::Ty(Ty::Out(space)) => space
                         .0
                         .iter()
-                        .flat_map(|shape| shape_samples(shape, texts, numbers, named_heads))
+                        .flat_map(|shape| {
+                            shape_samples(
+                                shape,
+                                texts,
+                                numbers,
+                                named_heads,
+                                record_samples,
+                                max_list_len,
+                            )
+                        })
                         .take(4)
                         .collect(),
                     FieldTy::Ty(_) => texts.iter().map(|text| Val::Text(text.clone())).collect(),
@@ -1195,6 +1282,59 @@ fn shape_samples(
             }
             samples
         }
+        Shape::Value { ty, .. } => match ty {
+            Ty::Text => texts.iter().map(|text| Val::Text(text.clone())).collect(),
+            Ty::Number => numbers.iter().map(|number| Val::Number(*number)).collect(),
+            Ty::Record(record) => {
+                let mut matching: Vec<Val> = record_samples
+                    .iter()
+                    .filter(|val| matches!(val, Val::Record { ty, .. } if ty == &record.name))
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    matching.push(Val::Record {
+                        ty: record.name.clone(),
+                        fields: BTreeMap::new(),
+                    });
+                }
+                matching
+            }
+            Ty::List(each) => shape_samples(
+                &Space::list_of(Space::from_ty(each)),
+                texts,
+                numbers,
+                named_heads,
+                record_samples,
+                max_list_len,
+            ),
+            Ty::Out(space) => space
+                .0
+                .iter()
+                .flat_map(|inner| {
+                    shape_samples(
+                        inner,
+                        texts,
+                        numbers,
+                        named_heads,
+                        record_samples,
+                        max_list_len,
+                    )
+                })
+                .collect(),
+            Ty::Any => {
+                let mut out: Vec<Val> = texts.iter().map(|text| Val::Text(text.clone())).collect();
+                out.extend(numbers.iter().map(|number| Val::Number(*number)));
+                out.extend(shape_samples(
+                    &Shape::Anything,
+                    texts,
+                    numbers,
+                    named_heads,
+                    record_samples,
+                    max_list_len,
+                ));
+                out
+            }
+        },
         Shape::Anything => {
             let mut samples = Vec::new();
             let mut heads = vec![Head::Ok, Head::Fail];
@@ -1228,9 +1368,92 @@ fn shape_samples(
         Shape::Var { bound, .. } => bound
             .0
             .iter()
-            .flat_map(|inner| shape_samples(inner, texts, numbers, named_heads))
+            .flat_map(|inner| {
+                shape_samples(
+                    inner,
+                    texts,
+                    numbers,
+                    named_heads,
+                    record_samples,
+                    max_list_len,
+                )
+            })
             .collect(),
-        Shape::List { .. } | Shape::ListOf(_) => Vec::new(),
+        Shape::ListOf { each, min, max } => {
+            let mut samples = Vec::new();
+            if *min == 0 {
+                samples.push(Val::List(Vec::new()));
+            }
+            let elems: Vec<Val> = each
+                .0
+                .iter()
+                .flat_map(|inner| {
+                    shape_samples(
+                        inner,
+                        texts,
+                        numbers,
+                        named_heads,
+                        record_samples,
+                        max_list_len,
+                    )
+                })
+                .take(8)
+                .collect();
+            if elems.is_empty() {
+                return samples;
+            }
+            let upper = max.unwrap_or(max_list_len.max(2)).min(6);
+            for len in (*min).max(1)..=upper {
+                for elem in &elems {
+                    samples.push(Val::List(vec![elem.clone(); len]));
+                    if len >= 2 {
+                        let mut mixed = vec![elems[0].clone(); len];
+                        mixed[0] = elem.clone();
+                        samples.push(Val::List(mixed));
+                        let mut tail = vec![elems[0].clone(); len];
+                        tail[len - 1] = elem.clone();
+                        samples.push(Val::List(tail));
+                    }
+                    if samples.len() > 256 {
+                        return samples;
+                    }
+                }
+            }
+            samples
+        }
+        Shape::List { elements, .. } => {
+            let mut rows: Vec<Vec<Val>> = vec![Vec::new()];
+            for element in elements {
+                let choices: Vec<Val> = element
+                    .0
+                    .iter()
+                    .flat_map(|inner| {
+                        shape_samples(
+                            inner,
+                            texts,
+                            numbers,
+                            named_heads,
+                            record_samples,
+                            max_list_len,
+                        )
+                    })
+                    .take(4)
+                    .collect();
+                let mut next = Vec::new();
+                for row in &rows {
+                    for choice in &choices {
+                        let mut row = row.clone();
+                        row.push(choice.clone());
+                        next.push(row);
+                        if next.len() > 64 {
+                            break;
+                        }
+                    }
+                }
+                rows = next;
+            }
+            rows.into_iter().map(Val::List).collect()
+        }
     }
 }
 

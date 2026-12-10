@@ -1196,9 +1196,7 @@ impl<'p> Expanding<'p> {
                     .map(|ty| self.space(ty, module, type_params))
                     .collect();
                 if each.len() == 1 {
-                    space.add(Shape::ListOf(Box::new(
-                        each.into_iter().next().expect("one"),
-                    )));
+                    space.add(Space::list_of(each.into_iter().next().expect("one")));
                 } else {
                     space.add(Shape::List {
                         elements: each,
@@ -1836,6 +1834,14 @@ impl<'p> Expanding<'p> {
                 self.refuse(module, place, format!("`{name}` runs no work"));
                 (empty(), Space::default(), None)
             }
+            Written::Match(_) => {
+                self.refuse(
+                    module,
+                    place,
+                    format!("`{name}` uses `match`, which needs arms in a state"),
+                );
+                (empty(), Space::default(), None)
+            }
         }
     }
 }
@@ -1901,6 +1907,7 @@ fn missing(does: &Does) -> BTreeSet<String> {
             fold.items.missing(&mut missing);
             fold.init.missing(&mut missing);
         }
+        Does::Match(expr) => expr.missing(&mut missing),
         _ => {}
     }
     missing

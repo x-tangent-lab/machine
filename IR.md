@@ -58,7 +58,7 @@ Each `Step` flattens its `Does` variant directly into the object alongside optio
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| *(flattened `Does`)* | object entry | Exactly one of `work`, `wait`, `parallel`, `for-each`, `fold`, `call`, `end`, `open`. |
+| *(flattened `Does`)* | object entry | Exactly one of `work`, `wait`, `parallel`, `for-each`, `fold`, `call`, `match`, `end`, `open`. |
 | `renames` | array of `Rule` | Optional; applied before `arms`. |
 | `arms` | array of `Rule` | Optional; tried in order. |
 | `visits` | u32 | Optional; maximum entries per call before `@exhausted`. |
@@ -77,6 +77,7 @@ Each `Step` flattens its `Does` variant directly into the object alongside optio
 | `"for-each"` | `ForEach` | Dynamic fan-out (`for`, `sequential: false`) or sequential iteration (`each`, `sequential: true`) running `body` once per element of runtime list `items`. |
 | `"fold"` | `Fold` | Stateful sequential fold (`each ... with`) threading an accumulator from `init` across `items` through `body`. |
 | `"call"` | `{"start": To}` | Enters a copied-in call, resetting visit counts for states under `<state>/`. |
+| `"match"` | `Expr` | Evaluates `Expr` synchronously on entry and dispatches directly against `arms`. |
 | `"end"` | `{}` | Terminal state of the machine. |
 | `"open"` | `{}` | Unbound machine parameter; checkable and explorable, never runnable. |
 
@@ -185,6 +186,8 @@ Empty `environment` arrays are omitted.
 | `Kind` | `{"kind": {"bind": "<NAME>"}}` (`bind` optional) |
 | `Anything` | `{"anything": {"bind": "<NAME>"}}` (`bind` optional) |
 | `List` | `{"list": {"fields": [PatField, …], "bind": "<NAME>"}}` (`bind` optional) |
+| `Literal` | `{"literal": {"value": Val, "bind": "<NAME>"}}` (`bind` optional) |
+| `Bind` | `{"bind": {"name": "<NAME>", "reading": Reading}}` (`reading` optional) |
 
 | `PatField` variant | JSON form |
 | --- | --- |
@@ -379,6 +382,7 @@ Any conformant runtime executing a `Flat` IR validates structural integrity (`fl
    - If `step.visits` is `Some(cap)` and `pos.visits[state] >= cap`: do not increment visits or run renames; dispatch `@exhausted` directly against `step.arms`.
    - Otherwise, if `step.does` is not `End`: increment `pos.visits[state]` by 1.
    - `Call { start }`: delete every key in `pos.visits` starting with `"{state}/"`, then `follow(pos, start, {})`.
+   - `Match(expr)`: evaluate `expr` against `pos.slots` and call `feed(pos, state, value)`.
    - `Parallel(branches)`: set `pos.branches = [Pending; branches.len()]`, run `settle_branches`, then:
      - if every branch has an outcome (`Active` with `ended != None`, or `Blocked` → `@blocked`), `feed(pos, state, Val::List(outcomes))`;
      - else test leading `early: true` arms in order against the partial tuple `Vec<Option<Val>>` (`None` for `Pending` or active-not-ended); if one matches, clear `pos.branches` and `follow(pos, arm.to, bound)`;

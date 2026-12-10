@@ -192,6 +192,9 @@ pub enum Step {
     Wait { about: Value, limit: Option<Limit> },
     /// A call, a list of machines, or `()`.
     Run(Term),
+    /// `match EXPR`: synchronously matches a value or bound outcome against
+    /// the state's arms.
+    Match(Term),
 }
 
 /// A type, of values or of outcomes, as it is written. What a name stands
@@ -388,10 +391,21 @@ pub enum Pattern {
     Kind { bind: Option<String> },
     /// `*`: anything.
     Anything { bind: Option<String> },
-    /// `[@ok, *]`, `[..., @fail as F, ...]`: a list of outcomes.
+    /// `[@ok, *]`, `[..., @fail as F, ...]`: a list of outcomes or values.
     List {
         fields: Vec<PatternField>,
         bind: Option<String>,
+    },
+    /// `"prod"`, `0`, `-1`: a literal text or number value.
+    Literal {
+        value: Literal,
+        bind: Option<String>,
+    },
+    /// `PR: Pr`, `N: Number`, `X`: binds a value, optionally reading/checking
+    /// it as a type.
+    Bind {
+        name: String,
+        ty: Option<TypeExpression>,
     },
 }
 

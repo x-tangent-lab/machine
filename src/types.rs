@@ -87,8 +87,19 @@ pub(crate) enum Shape {
         elements: Vec<Space>,
         after: Vec<Option<BranchDep>>,
     },
-    /// Any number of these.
-    ListOf(Box<Space>),
+    /// A list of elements of `each`, with length in `min..=max` (`max == None`
+    /// means unbounded).
+    ListOf {
+        each: Box<Space>,
+        min: usize,
+        max: Option<usize>,
+    },
+    /// A non-outcome value of type `ty`, excluding any literal values already
+    /// handled by earlier arms of a `match` state.
+    Value {
+        ty: Ty,
+        excluded: Vec<Val>,
+    },
     /// An outcome type variable (e.g. `Out`, `Ok`, `Err`), refined by its
     /// upper bound (`*` when unbounded).
     Var {
@@ -188,6 +199,61 @@ impl Space {
             name: name.into(),
             bound: Box::new(bound),
         }
+    }
+
+    /// A list of any number of `each` (length `0..`).
+    pub(crate) fn list_of(each: Space) -> Shape {
+        Shape::ListOf {
+            each: Box::new(each),
+            min: 0,
+            max: None,
+        }
+    }
+
+    /// Converts a value type into the `Space` matched by a `match` state's arms.
+    pub(crate) fn from_ty(ty: &Ty) -> Space {
+        match ty {
+            Ty::Out(space) => space.clone(),
+            Ty::List(each) => Space::of(vec![Space::list_of(Space::from_ty(each))]),
+            Ty::Any => Space::anything(),
+            Ty::Text | Ty::Number | Ty::Record(_) => Space::of(vec![Shape::Value {
+                ty: ty.clone(),
+                excluded: Vec::new(),
+            }]),
+        }
+    }
+
+    /// Converts a matched `Space` back into its underlying `Ty` (`Text`,
+    /// `Number`, `Record`, `[T]`, `Any`, or `Ty::Out(self)`).
+    pub(crate) fn into_ty(self) -> Ty {
+        if self.0.len() == 1 {
+            return match &self.0[0] {
+                Shape::Value { ty, .. } => ty.clone(),
+                Shape::ListOf { each, .. } => {
+                    let elem = (**each).clone().into_ty();
+                    match elem {
+                        Ty::Out(_) => Ty::Out(self),
+                        other => Ty::List(Box::new(other)),
+                    }
+                }
+                Shape::List { elements, .. } if !elements.is_empty() => {
+                    let first = elements[0].clone().into_ty();
+                    if !matches!(first, Ty::Out(_))
+                        && elements
+                            .iter()
+                            .skip(1)
+                            .all(|e| e.clone().into_ty() == first)
+                    {
+                        Ty::List(Box::new(first))
+                    } else {
+                        Ty::Out(self)
+                    }
+                }
+                Shape::Anything => Ty::Any,
+                _ => Ty::Out(self),
+            };
+        }
+        Ty::Out(self)
     }
 
     /// Replaces outcome type variables according to `subst`, preserving any
@@ -356,7 +422,7 @@ impl Space {
     pub(crate) fn is_list(&self) -> bool {
         !self.0.is_empty()
             && self.0.iter().all(|shape| match shape {
-                Shape::List { .. } | Shape::ListOf(_) => true,
+                Shape::List { .. } | Shape::ListOf { .. } => true,
                 Shape::Var { bound, .. } => bound.is_list(),
                 _ => false,
             })
@@ -435,6 +501,14 @@ fn join(found: &mut BTreeMap<String, Ty>, name: &str, ty: Ty) {
             Ty::Out(more) => space.extend(more),
             _ => *found.get_mut(name).expect("a name found") = Ty::Any,
         },
+        Some(Ty::Record(existing)) => match ty {
+            Ty::Record(other) if existing.matches(&other) => {
+                if existing.id.is_none() && other.id.is_some() {
+                    *existing = other;
+                }
+            }
+            _ => *found.get_mut(name).expect("a name found") = Ty::Any,
+        },
         Some(known) if *known == ty => {}
         Some(known) => *known = Ty::Any,
     }
@@ -446,10 +520,19 @@ fn bind_shape(
     typed: &BTreeMap<String, Ty>,
     found: &mut BTreeMap<String, Ty>,
 ) {
+    if let Pat::Bind { name, reading } = pattern {
+        let ty = match reading {
+            Some(reading) => bound_reading_ty(name, reading, typed),
+            None => Space::of(vec![shape.clone()]).into_ty(),
+        };
+        join(found, name, ty);
+        return;
+    }
     let (bind, fields) = match pattern {
-        Pat::Anything { bind } | Pat::Kind { bind } => (bind, None),
+        Pat::Anything { bind } | Pat::Kind { bind } | Pat::Literal { bind, .. } => (bind, None),
         Pat::Outcome { bind, fields, .. } => (bind, fields.as_deref()),
         Pat::List { bind, fields } => (bind, Some(fields.as_slice())),
+        Pat::Bind { .. } => unreachable!("handled above"),
     };
     if let Shape::Var { name, bound } = shape {
         if let Some(bind_name) = bind {
@@ -477,11 +560,7 @@ fn bind_shape(
         return;
     }
     if let Some(name) = bind {
-        let whole = match shape {
-            Shape::Anything => Ty::Any,
-            shape => Ty::Out(Space::of(vec![shape.clone()])),
-        };
-        join(found, name, whole);
+        join(found, name, Space::of(vec![shape.clone()]).into_ty());
     }
     let Some(fields) = fields else { return };
     match (pattern, shape) {
@@ -507,7 +586,7 @@ fn bind_shape(
                         index, element, elements, after, found_one, typed,
                     ));
                 }
-                bind_field(found_one, Ty::Out(each), typed, found);
+                bind_field(found_one, each.into_ty(), typed, found);
                 return;
             }
             let aligned = align(fields, elements.len());
@@ -521,15 +600,16 @@ fn bind_shape(
             let source = pruned.as_deref().unwrap_or(elements.as_slice());
             for (index, field) in fields.iter().enumerate() {
                 let ty = match aligned.as_ref().and_then(|aligned| aligned[index]) {
-                    Some(at) => Ty::Out(source[at].clone()),
+                    Some(at) => source[at].clone().into_ty(),
                     None => Ty::Any,
                 };
                 bind_field(field, ty, typed, found);
             }
         }
-        (Pat::List { .. }, Shape::ListOf(element)) => {
+        (Pat::List { .. }, Shape::ListOf { each, .. }) => {
+            let elem_ty = (**each).clone().into_ty();
             for field in fields {
-                bind_field(field, Ty::Out((**element).clone()), typed, found);
+                bind_field(field, elem_ty.clone(), typed, found);
             }
         }
         (_, Shape::Anything) => {
@@ -671,6 +751,11 @@ fn strip_bind(pattern: &Pat) -> Pat {
             fields: fields.clone(),
             bind: None,
         },
+        Pat::Literal { value, .. } => Pat::Literal {
+            value: value.clone(),
+            bind: None,
+        },
+        Pat::Bind { .. } => Pat::Anything { bind: None },
     }
 }
 
@@ -678,7 +763,8 @@ fn shape_has_vars(shape: &Shape) -> bool {
     match shape {
         Shape::Var { .. } => true,
         Shape::Anything => false,
-        Shape::ListOf(each) => each.0.iter().any(shape_has_vars),
+        Shape::Value { ty, .. } => ty_has_vars(ty),
+        Shape::ListOf { each, .. } => each.0.iter().any(shape_has_vars),
         Shape::List { elements, .. } => elements
             .iter()
             .any(|space| space.0.iter().any(shape_has_vars)),
@@ -755,8 +841,18 @@ fn substitute_shape(shape: &Shape, subst: &BTreeMap<String, Space>, out: &mut Sp
                 after: after.clone(),
             });
         }
-        Shape::ListOf(each) => {
-            out.add(Shape::ListOf(Box::new(each.substitute(subst))));
+        Shape::ListOf { each, min, max } => {
+            out.add(Shape::ListOf {
+                each: Box::new(each.substitute(subst)),
+                min: *min,
+                max: *max,
+            });
+        }
+        Shape::Value { ty, excluded } => {
+            out.add(Shape::Value {
+                ty: ty.substitute(subst),
+                excluded: excluded.clone(),
+            });
         }
         Shape::Anything => out.add(Shape::Anything),
     }
@@ -830,7 +926,7 @@ fn infer_structural(
                     continue;
                 }
                 match theirs {
-                    Shape::ListOf(each_exp) => {
+                    Shape::ListOf { each: each_exp, .. } => {
                         for element in elements {
                             outside.extend(infer_space(element, each_exp, subst));
                         }
@@ -850,9 +946,9 @@ fn infer_structural(
             }
             false
         }
-        Shape::ListOf(each_act) => {
+        Shape::ListOf { each: each_act, .. } => {
             for theirs in &expected.0 {
-                if let Shape::ListOf(each_exp) = theirs
+                if let Shape::ListOf { each: each_exp, .. } = theirs
                     && shape_has_vars(theirs)
                 {
                     outside.extend(infer_space(each_act, each_exp, subst));
@@ -931,6 +1027,7 @@ fn field_fits(field: &FieldTy, other: &FieldTy) -> bool {
 
 fn shape_fits(shape: &Shape, other: &Shape) -> bool {
     match (shape, other) {
+        (Shape::Value { .. }, _) => false,
         (_, Shape::Anything) => true,
         (
             Shape::Outcome { head, fields },
@@ -964,10 +1061,27 @@ fn shape_fits(shape: &Shape, other: &Shape) -> bool {
                     .zip(theirs)
                     .all(|(one, other)| one.fits(other))
         }
-        (Shape::List { elements, .. }, Shape::ListOf(each)) => {
-            elements.iter().all(|one| one.fits(each))
+        (Shape::List { elements, .. }, Shape::ListOf { each, min, max }) => {
+            elements.len() >= *min
+                && max.is_none_or(|m| elements.len() <= m)
+                && elements.iter().all(|one| one.fits(each))
         }
-        (Shape::ListOf(each), Shape::ListOf(theirs)) => each.fits(theirs),
+        (
+            Shape::ListOf { each, min, max },
+            Shape::ListOf {
+                each: theirs,
+                min: their_min,
+                max: their_max,
+            },
+        ) => {
+            *min >= *their_min
+                && match (max, their_max) {
+                    (_, None) => true,
+                    (Some(a), Some(b)) => a <= b,
+                    (None, Some(_)) => false,
+                }
+                && each.fits(theirs)
+        }
         _ => false,
     }
 }
@@ -979,7 +1093,7 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, T
     }
     if let Shape::Var { bound, .. } = shape {
         return match pattern {
-            Pat::Anything { .. } => true,
+            Pat::Anything { .. } | Pat::Bind { reading: None, .. } => true,
             _ => bound.may_typed(&TypedPat {
                 pat: pattern,
                 types: typed,
@@ -988,6 +1102,37 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, T
     }
     match pattern {
         Pat::Anything { .. } => true,
+        Pat::Bind {
+            name,
+            reading: Some(reading),
+        } => {
+            let read = bound_reading_ty(name, reading, typed);
+            match shape {
+                Shape::Value { ty, .. } => match ty {
+                    Ty::Text | Ty::Any => true,
+                    other => ty_fits(other, &read),
+                },
+                Shape::ListOf { .. } | Shape::List { .. } => match &read {
+                    Ty::Any => true,
+                    Ty::List(_) => ty_fits(&Space::of(vec![shape.clone()]).into_ty(), &read),
+                    Ty::Out(space) => Space::of(vec![shape.clone()]).fits(space),
+                    _ => false,
+                },
+                Shape::Outcome { .. } => match &read {
+                    Ty::Any => true,
+                    Ty::Out(space) => Space::of(vec![shape.clone()]).fits(space),
+                    _ => false,
+                },
+                Shape::Anything | Shape::Var { .. } => unreachable!("handled above"),
+            }
+        }
+        Pat::Bind { reading: None, .. } => true,
+        Pat::Literal { value, .. } => match shape {
+            Shape::Value { ty, excluded } => {
+                ty_fits(&value_ty(value), ty) && !excluded.contains(value)
+            }
+            _ => false,
+        },
         Pat::Kind { .. } => {
             matches!(shape, Shape::Outcome { head, .. } if !matches!(head, Head::Named(_)))
         }
@@ -1034,9 +1179,22 @@ pub(crate) fn may_shape(pattern: &Pat, shape: &Shape, typed: &BTreeMap<String, T
                     }
                 }
             }
-            Shape::ListOf(each) => fields
-                .iter()
-                .all(|field| *field == PatField::Rest || may_element(field, each, typed)),
+            Shape::ListOf { each, min, max } => {
+                let has_rest = fields.contains(&PatField::Rest);
+                let fixed = fields.iter().filter(|f| **f != PatField::Rest).count();
+                if !has_rest && fixed < *min {
+                    return false;
+                }
+                if max.is_some_and(|m| fixed > m) {
+                    return false;
+                }
+                if each.is_empty() && fixed > 0 {
+                    return false;
+                }
+                fields
+                    .iter()
+                    .all(|field| *field == PatField::Rest || may_element(field, each, typed))
+            }
             _ => false,
         },
     }
@@ -1051,7 +1209,23 @@ fn may_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) 
             pat: pattern,
             types: typed,
         }),
-        PatField::Literal(_) => false,
+        PatField::Literal(val) => element.may_typed(&TypedPat {
+            pat: &Pat::Literal {
+                value: val.clone(),
+                bind: None,
+            },
+            types: typed,
+        }),
+        PatField::Bind {
+            name,
+            reading: Some(reading),
+        } => element.may_typed(&TypedPat {
+            pat: &Pat::Bind {
+                name: name.clone(),
+                reading: Some(reading.clone()),
+            },
+            types: typed,
+        }),
         _ => true,
     }
 }
@@ -1235,9 +1409,28 @@ fn meet_pat_typed(space: &Space, pat: &Pat, typed: &BTreeMap<String, Ty>) -> Spa
                 });
             }
             (Shape::Anything, Pat::List { .. }) => {
-                out.add(Shape::ListOf(Box::new(Space::anything())));
+                out.add(Space::list_of(Space::anything()));
             }
-            (Shape::Var { name, bound }, Pat::Anything { .. }) => {
+            (Shape::Anything, Pat::Literal { value, .. }) => {
+                out.add(Shape::Value {
+                    ty: value_ty(value),
+                    excluded: Vec::new(),
+                });
+            }
+            (Shape::Anything, Pat::Bind { reading: None, .. }) => out.add(Shape::Anything),
+            (
+                Shape::Anything,
+                Pat::Bind {
+                    name,
+                    reading: Some(reading),
+                },
+            ) => {
+                out.extend(Space::from_ty(&bound_reading_ty(name, reading, typed)));
+            }
+            (
+                Shape::Var { name, bound },
+                Pat::Anything { .. } | Pat::Bind { reading: None, .. },
+            ) => {
                 out.add(Shape::Var {
                     name: name.clone(),
                     bound: bound.clone(),
@@ -1251,6 +1444,15 @@ fn meet_pat_typed(space: &Space, pat: &Pat, typed: &BTreeMap<String, Ty>) -> Spa
                         bound: Box::new(narrowed),
                     });
                 }
+            }
+            (
+                Shape::Value { .. },
+                Pat::Bind {
+                    name,
+                    reading: Some(reading),
+                },
+            ) if may_shape(pat, shape, typed) => {
+                out.extend(Space::from_ty(&bound_reading_ty(name, reading, typed)));
             }
             _ if may_shape(pat, shape, typed) => out.add(shape.clone()),
             _ => {}
@@ -1266,7 +1468,25 @@ fn meet_pat(space: &Space, pat: &Pat) -> Space {
 fn meet_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) -> Space {
     match field {
         PatField::Pattern(pattern) => meet_pat_typed(element, pattern, typed),
-        PatField::Literal(_) => Space::default(),
+        PatField::Literal(val) => meet_pat_typed(
+            element,
+            &Pat::Literal {
+                value: val.clone(),
+                bind: None,
+            },
+            typed,
+        ),
+        PatField::Bind {
+            name,
+            reading: Some(reading),
+        } => meet_pat_typed(
+            element,
+            &Pat::Bind {
+                name: name.clone(),
+                reading: Some(reading.clone()),
+            },
+            typed,
+        ),
         _ => element.clone(),
     }
 }
@@ -1437,7 +1657,7 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
         return vec![shape.clone()];
     }
     match (pattern, shape) {
-        (Pat::Anything { .. }, _) => Vec::new(),
+        (Pat::Anything { .. } | Pat::Bind { reading: None, .. }, _) => Vec::new(),
         (_, Shape::Anything) => vec![shape.clone()],
         (_, Shape::Var { name, bound }) => {
             let rem = bound.minus_typed(&TypedPat {
@@ -1452,6 +1672,49 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                     bound: Box::new(rem),
                 }]
             }
+        }
+        (
+            Pat::Bind {
+                name,
+                reading: Some(reading),
+            },
+            shape,
+        ) => {
+            let read = bound_reading_ty(name, reading, typed);
+            let covered = match shape {
+                Shape::Value { ty, .. } => match (&read, ty) {
+                    (_, Ty::Any) => false,
+                    (Ty::Record(a), Ty::Record(b)) => a.matches(b),
+                    _ => read == *ty,
+                },
+                Shape::ListOf { .. } | Shape::List { .. } => {
+                    let shape_ty = Space::of(vec![shape.clone()]).into_ty();
+                    match (&read, &shape_ty) {
+                        (Ty::List(_), Ty::List(_)) => ty_fits(&shape_ty, &read),
+                        (Ty::Out(s), _) => Space::of(vec![shape.clone()]).fits(s),
+                        _ => false,
+                    }
+                }
+                Shape::Outcome { .. } => {
+                    matches!(&read, Ty::Out(s) if Space::of(vec![shape.clone()]).fits(s))
+                }
+                Shape::Anything | Shape::Var { .. } => unreachable!("handled above"),
+            };
+            if covered {
+                Vec::new()
+            } else {
+                vec![shape.clone()]
+            }
+        }
+        (Pat::Literal { value, .. }, Shape::Value { ty, excluded }) => {
+            let mut next = excluded.clone();
+            if !next.contains(value) {
+                next.push(value.clone());
+            }
+            vec![Shape::Value {
+                ty: ty.clone(),
+                excluded: next,
+            }]
         }
         (Pat::Kind { .. }, _) => Vec::new(),
         (Pat::Outcome { fields: None, .. }, _) => Vec::new(),
@@ -1536,17 +1799,95 @@ fn minus_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>) -> Ve
                 })
                 .collect()
         }
-        (Pat::List { fields, .. }, Shape::ListOf(each)) => {
-            if fields.iter().all(|field| *field == PatField::Rest)
-                && (!fields.is_empty() || each.is_empty())
-            {
-                return Vec::new();
-            }
+        (Pat::List { fields, .. }, Shape::ListOf { each, min, max }) => {
             if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
                 return match element_left(found, each, typed) {
-                    Some(left) => vec![Shape::ListOf(Box::new(left))],
+                    Some(left) if left.is_empty() => {
+                        if *min == 0 {
+                            vec![Shape::ListOf {
+                                each: each.clone(),
+                                min: 0,
+                                max: Some(0),
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Some(left) => vec![Shape::ListOf {
+                        each: Box::new(left),
+                        min: *min,
+                        max: *max,
+                    }],
                     None => vec![shape.clone()],
                 };
+            }
+            let has_rest = fields.contains(&PatField::Rest);
+            let fixed = fields.iter().filter(|f| **f != PatField::Rest).count();
+            if each.is_empty() {
+                return Vec::new();
+            }
+            let each_ft = FieldTy::Ty(Ty::Out((**each).clone()));
+            let all_cover = fields
+                .iter()
+                .all(|f| *f == PatField::Rest || covers_element(f, &each_ft, typed));
+            if all_cover {
+                if has_rest {
+                    if fixed <= *min {
+                        return Vec::new();
+                    }
+                    let upper = match max {
+                        Some(m) => (*m).min(fixed - 1),
+                        None => fixed - 1,
+                    };
+                    if *min <= upper {
+                        return vec![Shape::ListOf {
+                            each: each.clone(),
+                            min: *min,
+                            max: Some(upper),
+                        }];
+                    }
+                    return Vec::new();
+                }
+                // Exact length `fixed` (`*min <= fixed`, and `max.is_none_or(|m| fixed <= m)`).
+                let mut out = Vec::new();
+                if *min < fixed {
+                    out.push(Shape::ListOf {
+                        each: each.clone(),
+                        min: *min,
+                        max: Some(fixed - 1),
+                    });
+                }
+                if max.is_none_or(|m| fixed < m) {
+                    out.push(Shape::ListOf {
+                        each: each.clone(),
+                        min: fixed + 1,
+                        max: *max,
+                    });
+                }
+                return out;
+            }
+            if !has_rest && fixed >= *min && fixed - *min <= 4 && max.is_none_or(|m| fixed <= m) {
+                let mut out = Vec::new();
+                if *min < fixed {
+                    out.push(Shape::ListOf {
+                        each: each.clone(),
+                        min: *min,
+                        max: Some(fixed - 1),
+                    });
+                }
+                let exact = Shape::List {
+                    elements: vec![(**each).clone(); fixed],
+                    after: Vec::new(),
+                };
+                out.extend(minus_shape(&exact, pattern, typed));
+                if max.is_none_or(|m| fixed < m) {
+                    out.push(Shape::ListOf {
+                        each: each.clone(),
+                        min: fixed + 1,
+                        max: *max,
+                    });
+                }
+                return out;
             }
             vec![shape.clone()]
         }
@@ -1600,11 +1941,15 @@ fn minus_early_shape(shape: &Shape, pattern: &Pat, typed: &BTreeMap<String, Ty>)
             }
             vec![shape.clone()]
         }
-        (Pat::List { fields, .. }, Shape::ListOf(each)) => {
+        (Pat::List { fields, .. }, Shape::ListOf { each, min, max }) => {
             if let [PatField::Rest, found, PatField::Rest] = fields.as_slice() {
                 return match element_left(found, each, typed) {
                     Some(left) if left.is_empty() => Vec::new(),
-                    Some(left) => vec![Shape::ListOf(Box::new(left))],
+                    Some(left) => vec![Shape::ListOf {
+                        each: Box::new(left),
+                        min: *min,
+                        max: *max,
+                    }],
                     None => vec![shape.clone()],
                 };
             }
@@ -1636,8 +1981,25 @@ fn element_left(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>)
             pat: pattern,
             types: typed,
         })),
-        PatField::Any | PatField::Bind { .. } => Some(Space::default()),
-        _ => None,
+        PatField::Literal(val) => Some(element.minus_typed(&TypedPat {
+            pat: &Pat::Literal {
+                value: val.clone(),
+                bind: None,
+            },
+            types: typed,
+        })),
+        PatField::Bind {
+            name,
+            reading: Some(reading),
+        } => Some(element.minus_typed(&TypedPat {
+            pat: &Pat::Bind {
+                name: name.clone(),
+                reading: Some(reading.clone()),
+            },
+            types: typed,
+        })),
+        PatField::Any | PatField::Bind { reading: None, .. } => Some(Space::default()),
+        PatField::Rest => None,
     }
 }
 
@@ -1649,7 +2011,31 @@ fn covers_element(field: &PatField, ty: &FieldTy, typed: &BTreeMap<String, Ty>) 
                 types: typed,
             })
             .is_empty(),
-        (PatField::Any | PatField::Rest | PatField::Bind { .. }, _) => true,
+        (PatField::Literal(val), FieldTy::Ty(Ty::Out(space))) => space
+            .minus_typed(&TypedPat {
+                pat: &Pat::Literal {
+                    value: val.clone(),
+                    bind: None,
+                },
+                types: typed,
+            })
+            .is_empty(),
+        (
+            PatField::Bind {
+                name,
+                reading: Some(reading),
+            },
+            FieldTy::Ty(Ty::Out(space)),
+        ) => space
+            .minus_typed(&TypedPat {
+                pat: &Pat::Bind {
+                    name: name.clone(),
+                    reading: Some(reading.clone()),
+                },
+                types: typed,
+            })
+            .is_empty(),
+        (PatField::Any | PatField::Rest | PatField::Bind { reading: None, .. }, _) => true,
         _ => false,
     }
 }
@@ -1669,6 +2055,28 @@ fn element_field_left(
                 types: typed,
             })))])
         }
+        (PatField::Literal(val), FieldTy::Ty(Ty::Out(space))) => {
+            Some(vec![FieldTy::Ty(Ty::Out(space.minus_typed(&TypedPat {
+                pat: &Pat::Literal {
+                    value: val.clone(),
+                    bind: None,
+                },
+                types: typed,
+            })))])
+        }
+        (
+            PatField::Bind {
+                name,
+                reading: Some(reading),
+            },
+            FieldTy::Ty(Ty::Out(space)),
+        ) => Some(vec![FieldTy::Ty(Ty::Out(space.minus_typed(&TypedPat {
+            pat: &Pat::Bind {
+                name: name.clone(),
+                reading: Some(reading.clone()),
+            },
+            types: typed,
+        })))]),
         _ => None,
     }
 }
@@ -1751,8 +2159,27 @@ impl fmt::Display for Shape {
                 let each: Vec<String> = elements.iter().map(Space::to_string).collect();
                 write!(formatter, "[{}]", each.join(", "))
             }
-            Shape::ListOf(each) if each.is_empty() => write!(formatter, "[]"),
-            Shape::ListOf(each) => write!(formatter, "[{each}, ...]"),
+            Shape::ListOf {
+                each, max: Some(0), ..
+            } => {
+                let _ = each;
+                write!(formatter, "[]")
+            }
+            Shape::ListOf { each, .. } if each.is_empty() => write!(formatter, "[]"),
+            Shape::ListOf {
+                each,
+                min,
+                max: Some(max),
+            } if min == max => {
+                let repeated = vec![each.to_string(); *min];
+                write!(formatter, "[{}]", repeated.join(", "))
+            }
+            Shape::ListOf { each, min, .. } if *min >= 2 => {
+                let repeated = vec![each.to_string(); *min];
+                write!(formatter, "[{}, ...]", repeated.join(", "))
+            }
+            Shape::ListOf { each, .. } => write!(formatter, "[{each}, ...]"),
+            Shape::Value { ty, .. } => write!(formatter, "{ty}"),
             Shape::Var { name, .. } => write!(formatter, "{name}"),
             Shape::Anything => write!(formatter, "*"),
         }

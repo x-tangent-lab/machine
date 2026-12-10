@@ -673,8 +673,9 @@ fn parameter_names(parameters: &[Parameter], used: &mut BTreeSet<String>) {
 }
 
 fn step_names(step: &Step, used: &mut BTreeSet<String>) {
-    if let Step::Run(term) = step {
-        term_names(term, used);
+    match step {
+        Step::Run(term) | Step::Match(term) => term_names(term, used),
+        _ => {}
     }
 }
 
@@ -769,7 +770,14 @@ fn pattern_names(pattern: &Pattern, used: &mut BTreeSet<String>) {
     let fields = match pattern {
         Pattern::Outcome { fields, .. } => fields.as_deref().unwrap_or_default(),
         Pattern::List { fields, .. } => fields.as_slice(),
-        Pattern::Kind { .. } | Pattern::Anything { .. } => &[],
+        Pattern::Bind { ty: Some(ty), .. } => {
+            type_names(ty, used);
+            return;
+        }
+        Pattern::Kind { .. }
+        | Pattern::Anything { .. }
+        | Pattern::Literal { .. }
+        | Pattern::Bind { ty: None, .. } => &[],
     };
     for field in fields {
         match field {

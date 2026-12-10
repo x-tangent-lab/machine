@@ -5206,3 +5206,480 @@ bad(XS: [Text]) -> @ok
         "in a sequence, a `each` list is not a success",
     );
 }
+
+#[test]
+fn pure_value_and_outcome_match_runs_checks_explores_draws_and_refuses() {
+    // 1. Multi-module match on Text, Record field, Number (incl. negative),
+    //    List (`[]`, `[ONLY]`, `["us", ...]`, `[FIRST, ...]`), typed JSON
+    //    reading (`PR: Pr`), bound outcome (`match RES`), and capped cycle.
+    let types_src = r#"
+type Pr = (number: Number, env: Text)
+type Outcome = @ok(Text) | @fail(Text) | skipped
+"#;
+    let main_src = r#"
+use types: Pr, Outcome
+
+route(PR: Pr, CODE: Number, REGIONS: [Text], RAW: Text) -> @ok(Text) | @ok(Number) | @fail(Text)
+  env: match PR.env
+    "prod"                      -> code
+    "staging" | "qa"            -> list
+    * as OTHER                  -> ^@fail(OTHER)
+  code: match CODE
+    0                           -> list
+    -1 | 2                      -> ^@fail(retryable)
+    N                           -> ^@ok(N)
+  list: match REGIONS
+    []                          -> ^@fail(empty)
+    [ONLY]                      -> ^@ok(ONLY)
+    ["us", ...]                 -> decode
+    [FIRST, ...]                -> ^@ok(FIRST)
+  decode: match RAW
+    DECODED: Pr                 -> ^@ok(DECODED.number)
+    *                           -> ^@fail(invalid)
+
+inspect(RES: Outcome) -> Outcome
+  check: match RES
+    @ok(VAL)                    -> ^@ok(VAL)
+    skipped                     -> ^skipped
+    @fail                       -> ^
+
+spin(MODE) -> @ok | @fail(capped)
+  loop[3]: match MODE
+    "again"                     -> loop
+    @exhausted                  -> ^@fail(capped)
+    *                           -> ^@ok
+"#;
+    let main_mod = machine::parse(main_src).unwrap();
+    let formatted = machine::format(main_src).unwrap();
+    assert_eq!(machine::parse(&formatted).unwrap(), main_mod);
+    let printed = machine::format_module(&main_mod).unwrap();
+    assert_eq!(machine::parse(&printed).unwrap(), main_mod);
+
+    let prog = Program::of(
+        main_mod,
+        &BTreeMap::from([("types.machine".into(), machine::parse(types_src).unwrap())]),
+    )
+    .unwrap();
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+
+    // 1a. Missing values -> check, explore, and graph all succeed; check_runnable refuses.
+    let open_flat = prog.flatten(Some("route"), &BTreeMap::new()).unwrap();
+    assert!(open_flat.check().is_empty());
+    assert!(matches!(
+        open_flat.check_runnable(),
+        Err(machine::Stopped::Missing { .. })
+    ));
+    let dot = open_flat.graph();
+    assert!(
+        dot.contains("shape=diamond"),
+        "expected diamond in DOT:\n{dot}"
+    );
+    assert!(
+        dot.contains("match "),
+        "expected match tooltip in DOT:\n{dot}"
+    );
+    let exp = open_flat.explore();
+    assert!(exp.unreached.is_empty(), "{exp:?}");
+    assert!(exp.untaken.is_empty(), "{exp:?}");
+    assert!(exp.refused.is_empty(), "{exp:?}");
+    assert!(!exp.cut_short);
+
+    // 1b. Synchronous execution across every branch without creating any pending task.
+    let run_route = |env: &str, code: i64, regions: &[&str], raw: &str| -> Val {
+        let pr = Val::Record {
+            ty: "Pr".into(),
+            fields: BTreeMap::from([
+                ("number".into(), Val::Number(7)),
+                ("env".into(), Val::Text(env.into())),
+            ]),
+        };
+        let flat = prog
+            .flatten(
+                Some("route"),
+                &BTreeMap::from([
+                    ("PR".into(), pr),
+                    ("CODE".into(), Val::Number(code)),
+                    (
+                        "REGIONS".into(),
+                        Val::List(regions.iter().map(|r| Val::Text((*r).into())).collect()),
+                    ),
+                    ("RAW".into(), Val::Text(raw.into())),
+                ]),
+            )
+            .unwrap();
+        // Flat JSON round-trip (`schema_version = 2`).
+        let flat: machine::Flat =
+            serde_json::from_str(&serde_json::to_string(&flat).unwrap()).unwrap();
+        let pos = flat.start().unwrap();
+        match flat.at(&pos) {
+            At::End(_, out) => out.clone(),
+            other => panic!("expected synchronous End, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        run_route("dev", 0, &[], ""),
+        Val::outcome(Head::Fail, vec![Val::Text("dev".into())])
+    );
+    assert_eq!(
+        run_route("prod", -1, &[], ""),
+        Val::outcome(Head::Fail, vec![Val::Text("retryable".into())])
+    );
+    assert_eq!(
+        run_route("prod", 404, &[], ""),
+        Val::outcome(Head::Ok, vec![Val::Number(404)])
+    );
+    assert_eq!(
+        run_route("staging", 99, &[], ""),
+        Val::outcome(Head::Fail, vec![Val::Text("empty".into())])
+    );
+    assert_eq!(
+        run_route("qa", 99, &["eu"], ""),
+        Val::outcome(Head::Ok, vec![Val::Text("eu".into())])
+    );
+    assert_eq!(
+        run_route("prod", 0, &["ap", "eu"], ""),
+        Val::outcome(Head::Ok, vec![Val::Text("ap".into())])
+    );
+    assert_eq!(
+        run_route("prod", 0, &["us", "eu"], r#"{"number": 42, "env": "prod"}"#),
+        Val::outcome(Head::Ok, vec![Val::Number(42)])
+    );
+    assert_eq!(
+        run_route("prod", 0, &["us", "eu"], "not-json"),
+        Val::outcome(Head::Fail, vec![Val::Text("invalid".into())])
+    );
+
+    // 1c. Bound outcome matching (`inspect`) with bare `^` passthrough and explore.
+    let inspect_flat = prog.flatten(Some("inspect"), &BTreeMap::new()).unwrap();
+    assert!(inspect_flat.check().is_empty());
+    let iexp = inspect_flat.explore();
+    assert!(iexp.unreached.is_empty(), "{iexp:?}");
+    assert!(iexp.untaken.is_empty(), "{iexp:?}");
+    assert!(iexp.refused.is_empty(), "{iexp:?}");
+
+    // 1d. Capped `match` cycle terminates via `@exhausted` at runtime and in `explore`.
+    let spin_again = prog
+        .flatten(
+            Some("spin"),
+            &BTreeMap::from([("MODE".into(), Val::Text("again".into()))]),
+        )
+        .unwrap();
+    assert!(spin_again.check().is_empty());
+    let end_capped = spin_again.start().unwrap();
+    assert_eq!(
+        spin_again.at(&end_capped),
+        At::End(
+            "^@fail(capped)",
+            &Val::outcome(Head::Fail, vec![Val::Text("capped".into())])
+        )
+    );
+    assert_eq!(end_capped.visits.get("loop"), Some(&3));
+    let sexp = spin_again.explore();
+    assert!(sexp.unreached.is_empty(), "{sexp:?}");
+    assert!(sexp.untaken.is_empty(), "{sexp:?}");
+    assert!(sexp.refused.is_empty(), "{sexp:?}");
+
+    // 2. Advanced list matching: out-of-order exact lengths, record list field
+    //    preservation, and `* as REST` keeping `[Text]` type across split shapes.
+    let lists_src = r#"
+type Item = (id: Number)
+
+order(XS: [Text]) -> @ok(Number)
+  pick: match XS
+    [A, B]                      -> ^@ok(2)
+    []                          -> ^@ok(0)
+    [ONLY]                      -> ^@ok(1)
+    [A, B, C, ...]              -> ^@ok(3)
+
+head-id(ITEMS: [Item]) -> @ok(Number) | @fail(empty)
+  pick: match ITEMS
+    []                          -> ^@fail(empty)
+    [FIRST, ...]                -> ^@ok(FIRST.id)
+
+keep-list(XS: [Text]) -> @ok([Text])
+  pick: match XS
+    [ONLY]                      -> ^@ok(XS)
+    * as REST                   -> ^@ok(REST)
+
+template-match(A, B) -> @ok(both) | @ok(other)
+  pick: match "{{A}}:{{B}}"
+    "x:y"                       -> ^@ok(both)
+    *                           -> ^@ok(other)
+"#;
+    let lists_prog = Program::of(machine::parse(lists_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(lists_prog.check_all(&BTreeMap::new()).is_empty());
+    for entry in ["order", "head-id", "keep-list", "template-match"] {
+        let f = lists_prog.flatten(Some(entry), &BTreeMap::new()).unwrap();
+        assert!(f.check().is_empty());
+        let e = f.explore();
+        assert!(e.unreached.is_empty(), "{entry}: {e:?}");
+        assert!(e.untaken.is_empty(), "{entry}: {e:?}");
+        assert!(e.refused.is_empty(), "{entry}: {e:?}");
+    }
+    let tm = lists_prog
+        .flatten(
+            Some("template-match"),
+            &BTreeMap::from([
+                ("A".into(), Val::Text("x".into())),
+                ("B".into(), Val::Text("y".into())),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        tm.at(&tm.start().unwrap()),
+        At::End(
+            "^@ok(both)",
+            &Val::outcome(Head::Ok, vec![Val::Text("both".into())])
+        )
+    );
+
+    // 3. Matching a bound outcome from a preceding state (zero extra shell/work).
+    let chained_src = r#"
+probe -> @ok(Text) | @fail(Text) | skipped
+  s: {"op": "probe"}
+    @ok(V: Text)                -> ^@ok(V)
+    skipped                     -> ^skipped
+    *                           -> ^@fail(err)
+
+flow -> @ok(Text) | @fail(Text) | skipped
+  run: probe
+    * as RES                    -> decide(RES)
+  decide(RES: @ok(Text) | @fail(Text) | skipped): match RES
+    @ok(V)                      -> ^@ok(V)
+    skipped                     -> ^skipped
+    @fail(E)                    -> ^@fail(E)
+"#;
+    let chained_flat = Program::of(machine::parse(chained_src).unwrap(), &BTreeMap::new())
+        .unwrap()
+        .flatten(Some("flow"), &BTreeMap::new())
+        .unwrap();
+    assert!(chained_flat.check().is_empty());
+    let p = chained_flat.start().unwrap();
+    let p = chained_flat
+        .next(
+            &p,
+            "run/probe/s",
+            &Val::outcome(Head::Named("skipped".into()), Vec::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        chained_flat.at(&p),
+        At::End(
+            "^skipped",
+            &Val::outcome(Head::Named("skipped".into()), Vec::new())
+        )
+    );
+
+    // 4. Static refusals (both `check_all` and `flatten` agree):
+    let assert_refused = |bad_src: &str, needle: &str| {
+        let p = Program::of(machine::parse(bad_src).unwrap(), &BTreeMap::new()).unwrap();
+        let chk = p.check_all(&BTreeMap::new());
+        let flt = p.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+        assert!(
+            chk.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in check_all: {chk:?}"
+        );
+        assert!(
+            flt.0.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in flatten: {flt}"
+        );
+    };
+
+    // 4a. Non-exhaustive Text match (missing catch-all).
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick: match ENV
+    "prod"                      -> ^@ok
+"#,
+        "can end with Text, which no arm takes",
+    );
+
+    // 4b. Duplicate Text literal.
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick: match ENV
+    "prod"                      -> ^@ok
+    "prod"                      -> ^@ok
+    *                           -> ^@ok
+"#,
+        "\"prod\" can never match",
+    );
+
+    // 4c. Duplicate Number literal across `|`.
+    assert_refused(
+        r#"
+bad(N: Number) -> @ok
+  pick: match N
+    0 | 1                       -> ^@ok
+    1                           -> ^@ok
+    *                           -> ^@ok
+"#,
+        "1 can never match",
+    );
+
+    // 4d. Wrong literal type (Number on Text, Text on Number).
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick: match ENV
+    0                           -> ^@ok
+    *                           -> ^@ok
+"#,
+        "0 is a number, and the value it stands for is text",
+    );
+    assert_refused(
+        r#"
+bad(N: Number) -> @ok
+  pick: match N
+    "0"                         -> ^@ok
+    *                           -> ^@ok
+"#,
+        "\"0\" is text, and the value it stands for is a Number",
+    );
+
+    // 4e. Bare word outcome pattern on Text suggests quoting.
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick: match ENV
+    prod                        -> ^@ok
+    *                           -> ^@ok
+"#,
+        "quote it as \"prod\"",
+    );
+
+    // 4f. Duplicate `[]` arm on list.
+    assert_refused(
+        r#"
+bad(XS: [Text]) -> @ok
+  pick: match XS
+    []                          -> ^@ok
+    []                          -> ^@ok
+    [FIRST, ...]                -> ^@ok
+"#,
+        "[] can never match",
+    );
+
+    // 4g. Unreachable `[ONLY]` after `[FIRST, ...]`.
+    assert_refused(
+        r#"
+bad(XS: [Text]) -> @ok
+  pick: match XS
+    [FIRST, ...]                -> ^@ok
+    [ONLY]                      -> ^@ok
+    []                          -> ^@ok
+"#,
+        "[ONLY] can never match",
+    );
+
+    // 4h. Duplicate `["us"]` arm on list.
+    assert_refused(
+        r#"
+bad(XS: [Text]) -> @ok
+  pick: match XS
+    ["us"]                      -> ^@ok
+    ["us"]                      -> ^@ok
+    *                           -> ^@ok
+"#,
+        "[\"us\"] can never match",
+    );
+
+    // 4i. Non-exhaustive list (`[]` + `[ONLY]`, missing length >= 2).
+    assert_refused(
+        r#"
+bad(XS: [Text]) -> @ok
+  pick: match XS
+    []                          -> ^@ok
+    [ONLY]                      -> ^@ok
+"#,
+        "[Text, Text, ...]",
+    );
+
+    // 4j. Bare `^` on `match ENV` (raw Text is not an outcome).
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick: match ENV
+    *                           -> ^
+"#,
+        "does not list",
+    );
+
+    // 4k. `match` as a one-step machine body (no arms).
+    assert_refused("bad(ENV) = match ENV\n", "needs arms");
+
+    // 4l. Time limit on a `match` state.
+    assert_refused(
+        r#"
+bad(ENV) -> @ok
+  pick 5s: match ENV
+    *                           -> ^@ok
+"#,
+        "time limit applies to work states",
+    );
+
+    // 4m. Early (`!`) arm on `match REGIONS`.
+    assert_refused(
+        r#"
+bad(XS: [Text]) -> @ok
+  pick: match XS
+    ![..., "us", ...]           -> ^@ok
+    *                           -> ^@ok
+"#,
+        "early arms (`!`) can only appear on a parallel state",
+    );
+
+    // 4n. Unreachable `*` after exact record type match, and nominal record mismatch.
+    assert_refused(
+        r#"
+type RecA = (n: Number)
+bad(A: RecA) -> @ok(Number)
+  pick: match A
+    X: RecA                     -> ^@ok(X.n)
+    *                           -> ^@ok(0)
+"#,
+        "* can never match",
+    );
+    assert_refused(
+        r#"
+type RecA = (n: Number)
+type RecB = (n: Number)
+bad(A: RecA) -> @ok
+  pick: match A
+    X: RecB                     -> ^@ok
+    *                           -> ^@ok
+"#,
+        "can never match",
+    );
+
+    // 4o. Uncapped loop through a `match` state is caught by `Flat::check`.
+    let uncapped = Program::of(
+        machine::parse(
+            r#"
+bad(MODE) -> @ok
+  spin: match MODE
+    "again"                     -> spin
+    *                           -> ^@ok
+"#,
+        )
+        .unwrap(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let diags = uncapped.check(Some("bad"), &BTreeMap::new());
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("go round for ever")),
+        "{diags:?}"
+    );
+    let flat_uncapped = uncapped.flatten(Some("bad"), &BTreeMap::new()).unwrap();
+    assert!(
+        flat_uncapped
+            .check()
+            .iter()
+            .any(|d| d.message.contains("go round for ever"))
+    );
+}

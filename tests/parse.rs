@@ -653,4 +653,65 @@ dag(REGIONS: [Text]) = (prep & deploy(R) each R in REGIONS < prep)
     let wrong = refused("a = b each R in RS with CUR 0\n");
     assert_eq!(wrong.line, 1);
     assert!(wrong.message.contains("`=`"));
+
+    // Pure value/outcome `match`, literal/bind patterns, and contextual `match` machine name.
+    let match_mod = parse(
+        r#"
+match(X) = ["echo", "{{X}}"]
+
+caller -> @ok | @fail(...)
+  run: match("ok")
+    @ok                         -> ^@ok
+    @fail as F                  -> ^F
+
+router(PR: Pr, CODE: Number, REGIONS: [Text], RAW: Text) -> @ok | @fail(...)
+  env: match PR.env
+    "prod"                      -> code
+    "staging" | "qa"            -> code
+    * as E                      -> ^@fail(E)
+  code: match CODE
+    0                           -> list
+    -1 | 2                      -> ^@fail(bad)
+    N                           -> ^@fail(N)
+  list: match REGIONS
+    []                          -> ^@fail(empty)
+    [ONLY]                      -> ^@fail(ONLY)
+    ["us", ...]                 -> decode
+    [FIRST, ...]                -> ^@fail(FIRST)
+  decode: match RAW
+    P: Pr                       -> ^@ok
+    *                           -> ^@fail(bad)
+"#,
+    )
+    .unwrap();
+    let router = machine(&match_mod, "router");
+    let Body::States(states) = &router.body else {
+        panic!("states")
+    };
+    assert!(matches!(
+        &states.states[0].step,
+        Step::Match(Term::Value { name, field: Some(field), .. }) if name == "PR" && field == "env"
+    ));
+    assert!(matches!(
+        &states.states[0].arms[0].patterns[0],
+        Pattern::Literal { value: Literal::Text(t), bind: None } if t == "prod"
+    ));
+    assert!(matches!(
+        &states.states[1].arms[1].patterns[0],
+        Pattern::Literal {
+            value: Literal::Number(-1),
+            bind: None
+        }
+    ));
+    assert!(matches!(
+        &states.states[1].arms[2].patterns[0],
+        Pattern::Bind { name, ty: None } if name == "N"
+    ));
+    assert!(matches!(
+        &states.states[3].arms[0].patterns[0],
+        Pattern::Bind { name, ty: Some(TypeExpression::Named(ty)) } if name == "P" && ty == "Pr"
+    ));
+    let wrong = refused("a(X) -> @ok\n  s: match X\n    Y as Z -> ^@ok\n");
+    assert_eq!(wrong.line, 3);
+    assert!(wrong.message.contains("`as`"));
 }

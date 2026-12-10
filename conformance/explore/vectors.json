@@ -285,5 +285,122 @@
       "refused": [],
       "cut_short": false
     }
+  },
+  {
+    "name": "pure-value-and-outcome-match",
+    "source": "type Pr = (number: Number, env: Text)\ntype Req = (env: Text, raw: Text)\n\ntop -> @ok(Number) | @ok(Text) | @fail(Text)\n  fetch: {\"op\": \"load\"}\n    @ok(REQ: Req, REGIONS: [Text]) -> env(REQ, REGIONS)\n    *                           -> ^@fail(load)\n  env(REQ: Req, REGIONS: [Text]): match REQ.env\n    \"prod\" | \"staging\" | \"qa\"   -> list(REGIONS, REQ.raw)\n    * as OTHER                  -> ^@fail(OTHER)\n  list(REGIONS: [Text], RAW: Text): match REGIONS\n    []                          -> ^@fail(empty)\n    [ONLY]                      -> ^@ok(ONLY)\n    [\"us\", ...]                 -> decode(RAW)\n    [FIRST, ...]                -> ^@ok(FIRST)\n  decode(RAW: Text): match RAW\n    DECODED: Pr                 -> ^@ok(DECODED.number)\n    *                           -> ^@fail(invalid)\n",
+    "start": "top",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@fail(OTHER)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:* as OTHER",
+            "^@fail(OTHER)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:* as OTHER",
+            "^@fail(OTHER)"
+          ]
+        },
+        "^@fail(empty)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[]",
+            "^@fail(empty)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[]",
+            "^@fail(empty)"
+          ]
+        },
+        "^@fail(invalid)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[\"us\", ...]",
+            "decode:*",
+            "^@fail(invalid)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[\"us\", ...]",
+            "decode:*",
+            "^@fail(invalid)"
+          ]
+        },
+        "^@fail(load)": {
+          "paths": 3,
+          "shortest": [
+            "fetch:*",
+            "^@fail(load)"
+          ],
+          "longest": [
+            "fetch:*",
+            "^@fail(load)"
+          ]
+        },
+        "^@ok(DECODED.number)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[\"us\", ...]",
+            "decode:DECODED: Pr",
+            "^@ok(DECODED.number)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[\"us\", ...]",
+            "decode:DECODED: Pr",
+            "^@ok(DECODED.number)"
+          ]
+        },
+        "^@ok(FIRST)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[FIRST, ...]",
+            "^@ok(FIRST)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[FIRST, ...]",
+            "^@ok(FIRST)"
+          ]
+        },
+        "^@ok(ONLY)": {
+          "paths": 1,
+          "shortest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[ONLY]",
+            "^@ok(ONLY)"
+          ],
+          "longest": [
+            "fetch:@ok(REQ: Req, REGIONS: [Text])",
+            "env:\"prod\" | \"staging\" | \"qa\"",
+            "list:[ONLY]",
+            "^@ok(ONLY)"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
   }
 ]

@@ -30,6 +30,11 @@
     "expected": "use std: fail-fast\n\ndeploy(R) = [\"echo\", \"{{R}}\"]\n\napply(F, CUR: Number) -> @ok(Number)\n  s: [\"echo\", \"{{F}}\", \"{{CUR}}\"]\n    @                           -> ^@ok(CUR)\n\nflow(REGIONS: [Text], FILES: [Text]) -> @ok(Number) | @fail(...)\n  roll: fail-fast(deploy(R) each R in REGIONS)\n    @ok                         -> fold\n    @fail as F                  -> ^F\n  fold: apply(F, CUR) each F in FILES with CUR = 0\n    @ok(N)                      -> ^@ok(N)\n"
   },
   {
+    "name": "pure-value-and-outcome-match",
+    "input": "type Pr = (number: Number, env: Text)\nroute(PR:Pr,REGIONS:[Text],RAW:Text)->@ok(Number)|@fail(Text)\n  env:match PR.env\n    \"prod\" -> list\n    \"staging\"|\"qa\" -> list\n    * as E -> ^@fail(E)\n  list:match REGIONS\n    [] -> ^@fail(empty)\n    [ONLY] -> ^@fail(ONLY)\n    [FIRST,...] -> decode\n  decode:match RAW\n    P:Pr -> ^@ok(P.number)\n    * -> ^@fail(bad)\n",
+    "expected": "type Pr = (number: Number, env: Text)\n\nroute(PR: Pr, REGIONS: [Text], RAW: Text) -> @ok(Number) | @fail(Text)\n  env: match PR.env\n    \"prod\"                      -> list\n    \"staging\" | \"qa\"            -> list\n    * as E                      -> ^@fail(E)\n  list: match REGIONS\n    []                          -> ^@fail(empty)\n    [ONLY]                      -> ^@fail(ONLY)\n    [FIRST, ...]                -> decode\n  decode: match RAW\n    P: Pr                       -> ^@ok(P.number)\n    *                           -> ^@fail(bad)\n"
+  },
+  {
     "name": "refuses-tab-indentation",
     "input": "top -> @ok\n\trun: ()\n\t\t@ok -> ^@ok\n",
     "error_line": 2

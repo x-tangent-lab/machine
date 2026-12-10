@@ -332,6 +332,16 @@ pub enum Pat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
     },
+    Literal {
+        value: Val,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+    },
+    Bind {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading: Option<Reading>,
+    },
 }
 
 /// One place of a pattern, as a run matches it.
@@ -387,6 +397,21 @@ impl Pat {
                 };
                 (fits, bind)
             }
+            Pat::Literal {
+                value: literal,
+                bind,
+            } => (literal == value, bind),
+            Pat::Bind { name, reading } => {
+                let read = match reading {
+                    Some(reading) => reading.read(value),
+                    None => Some(value.clone()),
+                };
+                if let Some(read) = read {
+                    taken.insert(name.clone(), read);
+                    return true;
+                }
+                return false;
+            }
         };
         if fits && let Some(name) = bind {
             taken.insert(name.clone(), value.clone());
@@ -438,7 +463,13 @@ impl Pat {
         let (fields, bind) = match self {
             Pat::Outcome { fields, bind, .. } => (fields.as_deref().unwrap_or_default(), bind),
             Pat::List { fields, bind } => (fields.as_slice(), bind),
-            Pat::Kind { bind } | Pat::Anything { bind } => (&[][..], bind),
+            Pat::Kind { bind } | Pat::Anything { bind } | Pat::Literal { bind, .. } => {
+                (&[][..], bind)
+            }
+            Pat::Bind { name, .. } => {
+                names.insert(name.clone());
+                return;
+            }
         };
         names.extend(bind.clone());
         for field in fields {

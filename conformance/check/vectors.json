@@ -212,5 +212,39 @@
     "start": "bad",
     "ok": false,
     "contains": "in a sequence, a `each` list is not a success"
+  },
+  {
+    "name": "accepts-pure-value-match",
+    "source": "type Pr = (number: Number, env: Text)\n\nroute(PR: Pr, CODE: Number, REGIONS: [Text], RAW: Text) -> @ok(Number) | @ok(Text) | @fail(Text)\n  env: match PR.env\n    \"prod\"                      -> code\n    \"staging\" | \"qa\"            -> list\n    * as OTHER                  -> ^@fail(OTHER)\n  code: match CODE\n    0                           -> list\n    -1 | 2                      -> ^@fail(retryable)\n    N                           -> ^@ok(N)\n  list: match REGIONS\n    []                          -> ^@fail(empty)\n    [ONLY]                      -> ^@ok(ONLY)\n    [\"us\", ...]                 -> decode\n    [FIRST, ...]                -> ^@ok(FIRST)\n  decode: match RAW\n    DECODED: Pr                 -> ^@ok(DECODED.number)\n    *                           -> ^@fail(invalid)\n",
+    "start": "route",
+    "ok": true
+  },
+  {
+    "name": "refuses-match-duplicate-literal",
+    "source": "bad(ENV) -> @ok\n  pick: match ENV\n    \"prod\"                      -> ^@ok\n    \"prod\"                      -> ^@ok\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "\"prod\" can never match"
+  },
+  {
+    "name": "refuses-match-missing-list-length",
+    "source": "bad(XS: [Text]) -> @ok\n  pick: match XS\n    []                          -> ^@ok\n    [ONLY]                      -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "[Text, Text, ...]"
+  },
+  {
+    "name": "refuses-match-bare-caret-on-text",
+    "source": "bad(ENV) -> @ok\n  pick: match ENV\n    *                           -> ^\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "does not list"
+  },
+  {
+    "name": "refuses-match-early-arm",
+    "source": "bad(XS: [Text]) -> @ok\n  pick: match XS\n    ![..., \"us\", ...]           -> ^@ok\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "early arms (`!`) can only appear on a parallel state"
   }
 ]

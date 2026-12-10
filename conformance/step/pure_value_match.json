@@ -1,0 +1,667 @@
+{
+  "name": "pure-value-and-outcome-match",
+  "source": "type Pr = (number: Number, env: Text)\ntype Req = (env: Text, raw: Text)\n\ntop -> @ok(Number) | @ok(Text) | @fail(Text)\n  fetch: {\"op\": \"load\"}\n    @ok(REQ: Req, REGIONS: [Text]) -> env(REQ, REGIONS)\n    *                           -> ^@fail(load)\n  env(REQ: Req, REGIONS: [Text]): match REQ.env\n    \"prod\" | \"staging\" | \"qa\"   -> list(REGIONS, REQ.raw)\n    * as OTHER                  -> ^@fail(OTHER)\n  list(REGIONS: [Text], RAW: Text): match REGIONS\n    []                          -> ^@fail(empty)\n    [ONLY]                      -> ^@ok(ONLY)\n    [\"us\", ...]                 -> decode(RAW)\n    [FIRST, ...]                -> ^@ok(FIRST)\n  decode(RAW: Text): match RAW\n    DECODED: Pr                 -> ^@ok(DECODED.number)\n    *                           -> ^@fail(invalid)\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 2,
+    "machine": "top",
+    "start": "fetch",
+    "states": {
+      "^@fail(OTHER)": {
+        "end": {}
+      },
+      "^@fail(empty)": {
+        "end": {}
+      },
+      "^@fail(invalid)": {
+        "end": {}
+      },
+      "^@fail(load)": {
+        "end": {}
+      },
+      "^@ok(DECODED.number)": {
+        "end": {}
+      },
+      "^@ok(FIRST)": {
+        "end": {}
+      },
+      "^@ok(ONLY)": {
+        "end": {}
+      },
+      "decode": {
+        "match": {
+          "slot": "decode:RAW"
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "bind": {
+                  "name": "DECODED",
+                  "reading": {
+                    "record": {
+                      "ty": "Pr",
+                      "fields": [
+                        [
+                          "number",
+                          "number"
+                        ],
+                        [
+                          "env",
+                          "text"
+                        ]
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "written": "DECODED: Pr",
+            "to": {
+              "end": {
+                "state": "^@ok(DECODED.number)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "field": [
+                          {
+                            "bound": "DECODED"
+                          },
+                          "number"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "end": {
+                "state": "^@fail(invalid)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "invalid"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          "{\"env\":\"x\",\"number\":1}",
+          "x"
+        ]
+      },
+      "env": {
+        "match": {
+          "field": [
+            {
+              "slot": "env:REQ"
+            },
+            "env"
+          ]
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "literal": {
+                  "value": "prod"
+                }
+              },
+              {
+                "literal": {
+                  "value": "staging"
+                }
+              },
+              {
+                "literal": {
+                  "value": "qa"
+                }
+              }
+            ],
+            "written": "\"prod\" | \"staging\" | \"qa\"",
+            "to": {
+              "enter": {
+                "state": "list",
+                "binds": [
+                  [
+                    "list:REGIONS",
+                    {
+                      "slot": "env:REGIONS"
+                    }
+                  ],
+                  [
+                    "list:RAW",
+                    {
+                      "field": [
+                        {
+                          "slot": "env:REQ"
+                        },
+                        "raw"
+                      ]
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {
+                  "bind": "OTHER"
+                }
+              }
+            ],
+            "written": "* as OTHER",
+            "to": {
+              "end": {
+                "state": "^@fail(OTHER)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "OTHER"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          "prod",
+          "x"
+        ]
+      },
+      "fetch": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "op",
+                {
+                  "text": [
+                    {
+                      "text": "load"
+                    }
+                  ]
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "REQ",
+                        "reading": {
+                          "record": {
+                            "ty": "Req",
+                            "fields": [
+                              [
+                                "env",
+                                "text"
+                              ],
+                              [
+                                "raw",
+                                "text"
+                              ]
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "bind": {
+                        "name": "REGIONS",
+                        "reading": {
+                          "list": "text"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(REQ: Req, REGIONS: [Text])",
+            "to": {
+              "enter": {
+                "state": "env",
+                "binds": [
+                  [
+                    "env:REQ",
+                    {
+                      "bound": "REQ"
+                    }
+                  ],
+                  [
+                    "env:REGIONS",
+                    {
+                      "bound": "REGIONS"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "end": {
+                "state": "^@fail(load)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "load"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": [
+              "{\"env\":\"x\",\"raw\":\"x\"}",
+              "[\"x\"]"
+            ]
+          },
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      },
+      "list": {
+        "match": {
+          "slot": "list:REGIONS"
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": []
+                }
+              }
+            ],
+            "written": "[]",
+            "to": {
+              "end": {
+                "state": "^@fail(empty)",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "empty"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "ONLY"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "[ONLY]",
+            "to": {
+              "end": {
+                "state": "^@ok(ONLY)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "ONLY"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    {
+                      "literal": "us"
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "[\"us\", ...]",
+            "to": {
+              "enter": {
+                "state": "decode",
+                "binds": [
+                  [
+                    "decode:RAW",
+                    {
+                      "slot": "list:RAW"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "FIRST"
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "[FIRST, ...]",
+            "to": {
+              "end": {
+                "state": "^@ok(FIRST)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "FIRST"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "samples": [
+          [],
+          [
+            "x"
+          ],
+          [
+            "us",
+            "us"
+          ],
+          [
+            "x",
+            "x"
+          ]
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "env-unknown-routes-synchronously",
+      "initial_pending": [
+        {
+          "state": "fetch",
+          "doing": {
+            "data": {
+              "op": "load"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              {
+                "record": "Req",
+                "fields": {
+                  "env": "dev",
+                  "raw": ""
+                }
+              },
+              []
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(OTHER)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "dev"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-empty-fails",
+      "initial_pending": [
+        {
+          "state": "fetch",
+          "doing": {
+            "data": {
+              "op": "load"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              {
+                "record": "Req",
+                "fields": {
+                  "env": "staging",
+                  "raw": ""
+                }
+              },
+              []
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(empty)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "empty"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-singleton-binds-only",
+      "initial_pending": [
+        {
+          "state": "fetch",
+          "doing": {
+            "data": {
+              "op": "load"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              {
+                "record": "Req",
+                "fields": {
+                  "env": "qa",
+                  "raw": ""
+                }
+              },
+              [
+                "eu"
+              ]
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(ONLY)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                "eu"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-us-decodes-json-record",
+      "initial_pending": [
+        {
+          "state": "fetch",
+          "doing": {
+            "data": {
+              "op": "load"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              {
+                "record": "Req",
+                "fields": {
+                  "env": "prod",
+                  "raw": "{\"number\": 42, \"env\": \"prod\"}"
+                }
+              },
+              [
+                "us",
+                "eu"
+              ]
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(DECODED.number)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                42
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-us-rejects-invalid-json",
+      "initial_pending": [
+        {
+          "state": "fetch",
+          "doing": {
+            "data": {
+              "op": "load"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              {
+                "record": "Req",
+                "fields": {
+                  "env": "prod",
+                  "raw": "not-json"
+                }
+              },
+              [
+                "us",
+                "eu"
+              ]
+            ]
+          },
+          "expect_end": {
+            "state": "^@fail(invalid)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "invalid"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
