@@ -485,6 +485,13 @@ impl<'a> Layout<'a> {
                 let before = lexed.iter().rposition(|lexed| lexed.line <= comment.line);
                 before.map(|before| before + 1)
             };
+            let token = token.map(|at| {
+                if at > 0 && joins.contains(&(at - 1)) {
+                    at - 1
+                } else {
+                    at
+                }
+            });
             breaks.extend(token);
         }
         Layout {
