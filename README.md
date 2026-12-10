@@ -6,9 +6,9 @@ Describe state machines in a language of their own, load them into one flat mach
 
 - Write machines in files of the machine language. A file is a module and a folder a namespace: a file imports machines and types by name, renamed or not, or a module whole. Modules are found from the folder of the entry, then under roots, and the standard library ships with the command.
 - A machine is a function: its header names its parameters, values or machines with their types, and every outcome it ends with. Then comes one step, or states. A state is a function too: it sees its machine's parameters and its own, and an arm that leads to it gives it its own. A machine can be written inside another, and `^^` ends both.
-- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with an optional limit, a call of a machine, machines side by side (optionally with `<` static DAG dependencies and explicit `label: expr` names), dynamic fan-out over a runtime list (`term for X in XS`), machines one after the other, items that run a machine once for each, or `()`.
-- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side and `for` fan-outs end with the list of their outcomes, which polymorphic combinators (`all`, `any`, `fail-fast`, `race`) of the standard library join alongside `retry`, `fallback` and `with-cleanup`.
-- Arms match outcomes against patterns, and the first that matches wins: literals, names that take values, `*` for any one value, `...` for any number, names with a type that read JSON, `as` for a whole outcome, lists, `!` early-exit arms on parallel states, and alternatives.
+- A step is a command line for the shell, an argument list run with no shell, data for the caller, a wait for an answer from outside with an optional limit, a call of a machine, machines side by side (with optional `<` outcome-filtered, disjunctive `|`, and value-passing static DAG dependencies plus explicit `label: expr` names), dynamic parallel fan-out (`term for X in XS`), sequential dynamic iteration (`term each X in XS`), stateful sequential fold (`term each X in XS with ACC = INIT`), pure synchronous value/outcome matching (`match EXPR`), machines one after the other, items that run a machine once for each, or `()`.
+- Outcomes are values: a kind, `@ok`, `@fail`, `@exhausted`, `@timeout` or `@blocked`, or a name of a machine's own, with the values it carries. A command ends with its output and errors, or with its exit status, output and errors. Machines side by side and list-returning `for`/`each` loops end with the list of their outcomes, which polymorphic combinators (`all`, `any`, `fail-fast`, `race`) of the standard library join alongside `retry`, `fallback` and `with-cleanup`. A stateful fold (`each ... with`) ends with `@ok(T) | Rest` and composes directly in sequences and DAGs.
+- Arms match outcomes, lists, or runtime values (`match EXPR`) against patterns, and the first that matches wins: literals, names that take values, `*` for any one value, `...` for any number, names with a type that read JSON, `as` for a whole outcome or value, lists (`[]`, `[ONLY]`, `[FIRST, ...]`), `!` early-exit arms on parallel and sequential `each` states, and alternatives.
 - Types: text, signed 64-bit numbers, lists, records, named outcome types, and the types of machines. A call takes its arguments as Python does: by position, then by name, with defaults.
 - Give values to work: a command finds them in its environment, `{{!NAME}}` pastes one into a command line on purpose, and `{{NAME}}` fills text, argument lists, data (emitting native JSON types for standalone `"{{NAME}}"` slots) and what a wait is about.
 - Cap how many times one call of a machine may enter a state (`state[CAP]:`), and limit how long a work state or wait may take (`state[CAP] LIMIT:` / `? "…" LIMIT`, as a literal duration or a machine parameter). Exceeding a cap ends with `@exhausted`; exceeding a time limit ends with `@timeout` and terminates the command's process group.
@@ -24,7 +24,7 @@ Describe state machines in a language of their own, load them into one flat mach
 - Draw the flat machine as a graph in DOT, the language of Graphviz: each state with what it does and its cap, each arm with its pattern, and a box for each call and each machine side by side.
 - Run the flat machine, once nothing in it misses a value or a machine:
   - step by step: from a position, what it waits for, filled in, and the next position once one of them has ended with an outcome, which changes nothing;
-  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time (with optional work-only `concurrency` limit and `Cancel` handle), to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are versioned JSON (`schema_version = 1`) that can be kept or executed by any conformant runtime.
+  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time (with optional work-only `concurrency` limit and `Cancel` handle), to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are versioned JSON (`schema_version = 2`) that can be kept or executed by any conformant runtime.
 - Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes (automatically prefixed with `[<state>] ` when multiple work tasks run concurrently, or routed through a line-buffered `on_output` hook), kept in files for each run of each state, both, or neither. Working directory (`dir`), base environment (`env`), a prefix such as `time` or `nice`, and `before`/`after` hooks configure how commands run, and Unix process groups ensure timeouts, cancellation, and `!` early-exit arms terminate entire process trees.
 - Write a machine file in one layout, which changes nothing it means:
   - two spaces for each level, and the `->` of all the arms of a machine in one column: 32 columns in, or one space after its longest pattern;
@@ -39,13 +39,13 @@ Describe state machines in a language of their own, load them into one flat mach
   - `run`: adds filesystem loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`), and shell command work/wait runners (`Running`, `answer`).
   - `command` (default, implies `run`): adds the `machine` CLI binary.
 
-See [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 1`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
+See [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 2`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
 
 ## What it does not do
 
 - Know what data means, or what a wait is for. Both are for the caller.
-- Build arbitrary new machines during a run. Every state graph and arm is known and verified when the files load (dynamic fan-out instantiates a statically checked body per element of a runtime list).
-- Let machines side by side tell each other anything.
+- Build arbitrary new machines during a run. Every state graph and arm is known and verified when the files load (dynamic `for`/`each` and stateful folds instantiate a statically checked body over a runtime list).
+- Let independent concurrent branches communicate mid-flight (downstream DAG branches receive outcomes and typed values from earlier branches once they finish).
 
 ## The language
 
@@ -60,7 +60,11 @@ A file holds imports, then types and machines:
 | `ask(TITLE)[5]: ? "Create {{TICKET}}?" 7d` | a state with a parameter and a cap: a wait of seven days at most |
 | `run[3] TIMEOUT: $ cargo test` | a work state with a visit cap and a time limit (literal `10m` or parameter `TIMEOUT`) |
 | `a & b & c < a & e2e: run < (a, b)` | a static DAG in a parallel list (`c` waits for `a`, `e2e` waits for `a` and `b`) |
+| `deploy(IMG) < build(@ok(IMG)) & alert < (build(@fail) \| test(@fail))` | outcome-filtered, disjunctive (`\|`), and value-passing DAG edges evaluated in Kleene 3-valued logic |
 | `fail-fast(deploy(T) for T in TARGETS)` | dynamic parallel fan-out over a runtime list (`[]` when empty), composable with `std` combinators |
+| `fail-fast(deploy(R) each R in REGIONS)` | sequential dynamic iteration over a runtime list, stopping before later elements on early exit |
+| `apply(F, CUR) each F in FILES with CUR = BASE` | stateful sequential fold threading a typed accumulator via `@ok(NEXT)` and stopping early on non-`@ok` |
+| `route: match PR.env` / `pick: match REGIONS` | synchronous value or bound-outcome matching with exact exhaustiveness, literal deduplication, and list-length coverage |
 | `![..., @fail as F, ...] -> ^F` | an early-exit arm on a parallel state: exits as soon as any branch fails and cancels the rest |
 | `@fail(3, NOTES, *) -> address(NOTES)` | an arm: what a failure with exit status 3 printed, given to a state |
 | `@ok(PR: Pr, *) -> ^@ok(exists, PR)` | an arm that reads JSON into a record, and ends the machine with it |
@@ -740,6 +744,175 @@ assert_eq!(
         )
     )
 );
+```
+
+</details>
+
+### Route, fold migrations, deploy with a value-passing DAG, and roll out sequentially
+
+A release pipeline routes on environment and list length with synchronous `match`, threads a schema version through database migrations with a stateful `each ... with` fold, builds and passes a typed image tag across a DAG with an `OR`-triggered failure alert, and performs a rolling sequential `each` rollout that stops before touching later regions on failure.
+
+```machine
+# release.machine
+use std: fail-fast
+
+# Applies one migration file, advancing the schema version via `@ok(NEXT)`.
+migrate-one(FILE, VER: Number) -> @ok(Number) | @fail(Text)
+  apply: $ echo "$(($VER + 1))"
+    @ok(NEXT: Number, *)        -> ^@ok(NEXT)
+    *                           -> ^@fail(FILE)
+
+# Produces an image digest on success.
+build -> @ok(Text) | @fail(Text)
+  run: $ echo "sha256:abc123"
+    @ok(IMG, *)                 -> ^@ok(IMG)
+    *                           -> ^@fail(build)
+
+# Publishes the image produced by `build`, and notifies on any failure.
+publish(IMG) = ["echo", "publish", "{{IMG}}"]
+alert = ["echo", "alert: release failed"]
+
+# Deploys one region at a time.
+deploy-region(IMG, REGION) -> @ok(Text) | @fail(Text)
+  run: ["echo", "deploy", "{{IMG}}", "to", "{{REGION}}"]
+    @ok                         -> ^@ok(REGION)
+    *                           -> ^@fail(REGION)
+
+release(ENV, MIGRATIONS: [Text], REGIONS: [Text]) -> @ok(Number) | @fail(Text)
+  # Pure synchronous value matching on environment text.
+  check-env: match ENV
+    "prod" | "staging"          -> check-regions
+    * as OTHER                  -> ^@fail(OTHER)
+  # Exact list-length matching: `[]` and `[*, ...]` prove exhaustiveness without `*`.
+  check-regions: match REGIONS
+    []                          -> ^@fail(no-regions)
+    [*, ...]                    -> migrate
+  # Stateful sequential fold threading `VER` from `0` across `MIGRATIONS`.
+  migrate: migrate-one(F, VER) each F in MIGRATIONS with VER = 0
+    @ok(FINAL)                  -> ship(FINAL)
+    @fail(WHY)                  -> ^@fail(WHY)
+  # Value-passing DAG (`< build(@ok(IMG))`) + disjunctive OR alert (`< (build(@fail) | publish(@fail))`).
+  ship(VER: Number): build
+      & publish(IMG) < build(@ok(IMG))
+      & alert < (build(@fail) | publish(@fail))
+    [@ok(IMG), @ok, @blocked]   -> roll(IMG, VER)
+    [@fail(WHY), @blocked, *]   -> ^@fail(WHY)
+    [@ok(*), @fail, *]          -> ^@fail(publish)
+  # Rolling sequential `each`: stops before remaining regions as soon as any region fails.
+  roll(IMG, VER: Number): fail-fast(deploy-region(IMG, R) each R in REGIONS)
+    @ok                         -> ^@ok(VER)
+    @fail(WHO)                  -> ^@fail(WHO)
+```
+
+```console
+$ machine check --json entry=release.machine
+[]
+$ machine run entry=release.machine start=release arg.ENV=prod 'arg.MIGRATIONS=["001.sql","002.sql"]' 'arg.REGIONS=["us","eu"]' | tail -n 1
+{"ended":"@ok(2)"}
+```
+
+<details>
+<summary>The same in code</summary>
+
+```rust
+use std::collections::BTreeMap;
+
+use machine::syntax::Head;
+use machine::{At, Doing, Program, SCHEMA_VERSION, Val};
+
+let src = r#"
+use std: fail-fast
+
+migrate-one(FILE, VER: Number) -> @ok(Number) | @fail(Text)
+  apply: {"migrate": "{{FILE}}", "ver": "{{VER}}"}
+    @ok(NEXT: Number)           -> ^@ok(NEXT)
+    *                           -> ^@fail(FILE)
+
+build -> @ok(Text) | @fail(Text)
+  run: {"op": "build"}
+    @ok(IMG: Text)              -> ^@ok(IMG)
+    *                           -> ^@fail(build)
+
+publish(IMG) -> @ok | @fail
+  run: {"publish": "{{IMG}}"}
+    @ok                         -> ^@ok
+    *                           -> ^@fail
+
+alert -> @ok
+  run: {"op": "alert"}
+    *                           -> ^@ok
+
+deploy-region(IMG, REGION) -> @ok(Text) | @fail(Text)
+  run: {"deploy": "{{IMG}}", "region": "{{REGION}}"}
+    @ok                         -> ^@ok(REGION)
+    *                           -> ^@fail(REGION)
+
+release(ENV, MIGRATIONS: [Text], REGIONS: [Text]) -> @ok(Number) | @fail(Text)
+  check-env: match ENV
+    "prod" | "staging"          -> check-regions
+    * as OTHER                  -> ^@fail(OTHER)
+  check-regions: match REGIONS
+    []                          -> ^@fail(no-regions)
+    [*, ...]                    -> migrate
+  migrate: migrate-one(F, VER) each F in MIGRATIONS with VER = 0
+    @ok(FINAL)                  -> ship(FINAL)
+    @fail(WHY)                  -> ^@fail(WHY)
+  ship(VER: Number): build
+      & publish(IMG) < build(@ok(IMG))
+      & alert < (build(@fail) | publish(@fail))
+    [@ok(IMG), @ok, @blocked]   -> roll(IMG, VER)
+    [@fail(WHY), @blocked, *]   -> ^@fail(WHY)
+    [@ok(*), @fail, *]          -> ^@fail(publish)
+  roll(IMG, VER: Number): fail-fast(deploy-region(IMG, R) each R in REGIONS)
+    @ok                         -> ^@ok(VER)
+    @fail(WHO)                  -> ^@fail(WHO)
+"#;
+let program = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
+assert!(program.check_all(&BTreeMap::new()).is_empty());
+
+let args = BTreeMap::from([
+    ("ENV".into(), Val::Text("prod".into())),
+    (
+        "MIGRATIONS".into(),
+        Val::List(vec![Val::Text("001.sql".into()), Val::Text("002.sql".into())]),
+    ),
+    (
+        "REGIONS".into(),
+        Val::List(vec![Val::Text("us".into()), Val::Text("eu".into())]),
+    ),
+]);
+let flat = program.flatten(Some("release"), &args).unwrap();
+assert!(flat.check().is_empty());
+assert_eq!(serde_json::to_value(&flat).unwrap()["schema_version"], SCHEMA_VERSION);
+
+// Synchronous `match` states run on `start()`, landing directly on migration 0.
+let p0 = flat.start().unwrap();
+let At::Pending(tasks) = flat.at(&p0) else { panic!("pending") };
+assert_eq!(tasks.len(), 1);
+assert_eq!(tasks[0].doing, Doing::Data(serde_json::json!({"migrate": "001.sql", "ver": 0})));
+
+// Fold threads VER = 0 -> 1 -> 2, then enters the value-passing DAG.
+let p1 = flat.next(&p0, &tasks[0].state, &Val::outcome(Head::Ok, vec![Val::Number(1)])).unwrap();
+let At::Pending(tasks) = flat.at(&p1) else { panic!("pending") };
+assert_eq!(tasks[0].doing, Doing::Data(serde_json::json!({"migrate": "002.sql", "ver": 1})));
+let p2 = flat.next(&p1, &tasks[0].state, &Val::outcome(Head::Ok, vec![Val::Number(2)])).unwrap();
+
+// Build finishes with an image tag -> publish receives IMG, alert becomes @blocked.
+let p3 = flat.next(&p2, "ship/build/run", &Val::outcome(Head::Ok, vec![Val::Text("sha256:abc".into())])).unwrap();
+let At::Pending(tasks) = flat.at(&p3) else { panic!("pending publish") };
+assert_eq!(tasks[0].doing, Doing::Data(serde_json::json!({"publish": "sha256:abc"})));
+let p4 = flat.next(&p3, &tasks[0].state, &Val::ok()).unwrap();
+
+// Rolling sequential `each`: only "us" starts first; completing "us" starts "eu".
+let At::Pending(tasks) = flat.at(&p4) else { panic!("pending us") };
+assert_eq!(tasks.len(), 1);
+assert_eq!(tasks[0].doing, Doing::Data(serde_json::json!({"deploy": "sha256:abc", "region": "us"})));
+let p5 = flat.next(&p4, &tasks[0].state, &Val::ok()).unwrap();
+let At::Pending(tasks) = flat.at(&p5) else { panic!("pending eu") };
+assert_eq!(tasks.len(), 1);
+assert_eq!(tasks[0].doing, Doing::Data(serde_json::json!({"deploy": "sha256:abc", "region": "eu"})));
+let done = flat.next(&p5, &tasks[0].state, &Val::ok()).unwrap();
+assert_eq!(flat.at(&done), At::End("^@ok(VER)", &Val::outcome(Head::Ok, vec![Val::Number(2)])));
 ```
 
 </details>
