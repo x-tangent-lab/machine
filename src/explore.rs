@@ -233,43 +233,156 @@ fn join_key(arm_index: usize, arm: &Rule, outcome: &Val) -> (usize, Option<Strin
     (arm_index, forwarded)
 }
 
-/// Applies DAG blocking rules in topological order: any branch with a
-/// non-`@ok` predecessor becomes `@blocked`.
+/// Applies DAG dependency gates in topological order: any branch whose `after`
+/// gate evaluates to false becomes `@blocked`.
 fn enforce_dag(branches: &[Branch], list: &mut [Val]) {
     let blocked = Val::outcome(Head::Blocked, Vec::new());
     for (index, branch) in branches.iter().enumerate() {
         let is_blocked = branch
             .after
-            .iter()
-            .any(|&dep| !matches!(list[dep], Val::Outcome { head: Head::Ok, .. }));
+            .as_ref()
+            .is_some_and(|dep| !dep.eval_complete(list));
         if is_blocked {
             list[index] = blocked.clone();
         }
     }
 }
 
-/// Sets every transitive ancestor of `target` to an `@ok` outcome in `list` so
-/// `target` can actually execute; returns `false` if any ancestor has no `@ok`.
+/// Collects every transitive predecessor index of `target` in topological order.
+fn transitive_ancestors(branches: &[Branch], target: usize) -> Vec<usize> {
+    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
+    if let Some(dep) = &branches[target].after {
+        dep.referenced_branches(&mut visited);
+        stack.extend(visited.iter().copied());
+    }
+    while let Some(dep_idx) = stack.pop() {
+        if let Some(dep) = &branches[dep_idx].after {
+            let mut next = BTreeSet::new();
+            dep.referenced_branches(&mut next);
+            for n in next {
+                if visited.insert(n) {
+                    stack.push(n);
+                }
+            }
+        }
+    }
+    visited.into_iter().collect()
+}
+
+/// Finds a dependency-consistent assignment for all transitive ancestors of
+/// `target` that satisfies `branches[target].after`, writing each ancestor's
+/// chosen outcome into `assigned` (leaving non-ancestors `None`).
+fn solve_ancestors(
+    branches: &[Branch],
+    ends: &[Vec<Val>],
+    target: usize,
+) -> Option<Vec<Option<Val>>> {
+    let anc = transitive_ancestors(branches, target);
+    let mut assigned: Vec<Option<Val>> = vec![None; branches.len()];
+    if anc.is_empty() {
+        return Some(assigned);
+    }
+    let blocked = Val::outcome(Head::Blocked, Vec::new());
+    let mut budget = SEARCH_BUDGET;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        branches: &[Branch],
+        ends: &[Vec<Val>],
+        target: usize,
+        anc: &[usize],
+        k: usize,
+        blocked: &Val,
+        assigned: &mut [Option<Val>],
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        if k == anc.len() {
+            *budget -= 1;
+            let Some(dep) = &branches[target].after else {
+                return true;
+            };
+            let refs: Vec<Option<&Val>> = assigned.iter().map(Option::as_ref).collect();
+            return matches!(dep.eval_kleene(&refs), crate::DepTruth::True(_));
+        }
+        let branch = anc[k];
+        let must_block = branches[branch].after.as_ref().is_some_and(|dep| {
+            let refs: Vec<Option<&Val>> = assigned.iter().map(Option::as_ref).collect();
+            matches!(dep.eval_kleene(&refs), crate::DepTruth::False)
+        });
+        if must_block {
+            assigned[branch] = Some(blocked.clone());
+            if dfs(
+                branches,
+                ends,
+                target,
+                anc,
+                k + 1,
+                blocked,
+                assigned,
+                budget,
+            ) {
+                return true;
+            }
+            assigned[branch] = None;
+            return false;
+        }
+        for outcome in &ends[branch] {
+            assigned[branch] = Some(outcome.clone());
+            if dfs(
+                branches,
+                ends,
+                target,
+                anc,
+                k + 1,
+                blocked,
+                assigned,
+                budget,
+            ) {
+                return true;
+            }
+            if *budget == 0 {
+                break;
+            }
+        }
+        assigned[branch] = None;
+        false
+    }
+
+    if dfs(
+        branches,
+        ends,
+        target,
+        &anc,
+        0,
+        &blocked,
+        &mut assigned,
+        &mut budget,
+    ) {
+        Some(assigned)
+    } else {
+        None
+    }
+}
+
+/// Sets every transitive ancestor of `target` in `list` to a consistent
+/// assignment that lets `target` execute; returns `false` if none exists.
 fn enable_ancestors(
     branches: &[Branch],
     ends: &[Vec<Val>],
     target: usize,
     list: &mut [Val],
 ) -> bool {
-    let mut stack: Vec<usize> = branches[target].after.clone();
-    let mut visited = BTreeSet::new();
-    while let Some(dep) = stack.pop() {
-        if !visited.insert(dep) {
-            continue;
+    let Some(assigned) = solve_ancestors(branches, ends, target) else {
+        return false;
+    };
+    for (index, outcome) in assigned.into_iter().enumerate() {
+        if let Some(outcome) = outcome {
+            list[index] = outcome;
         }
-        let Some(ok) = ends[dep]
-            .iter()
-            .find(|outcome| matches!(outcome, Val::Outcome { head: Head::Ok, .. }))
-        else {
-            return false;
-        };
-        list[dep] = ok.clone();
-        stack.extend(&branches[dep].after);
     }
     true
 }
@@ -322,7 +435,7 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
     else {
         return Vec::new();
     };
-    let has_dag = branches.iter().any(|branch| !branch.after.is_empty());
+    let has_dag = branches.iter().any(|branch| branch.after.is_some());
     let mut base = first.clone();
     if has_dag {
         enforce_dag(branches, &mut base);
@@ -416,27 +529,9 @@ fn joins(flat: &Flat, state: &str, branches: &[Branch], ends: &[Vec<Val>]) -> Ve
             if joins.len() >= JOINS {
                 break;
             }
-            let mut ancestor_ok: Vec<Option<Val>> = vec![None; ends.len()];
-            let mut stack = branches[pivot].after.clone();
-            let mut visited = BTreeSet::new();
-            let mut reachable = true;
-            while let Some(dep) = stack.pop() {
-                if !visited.insert(dep) {
-                    continue;
-                }
-                let Some(ok) = ends[dep]
-                    .iter()
-                    .find(|outcome| matches!(outcome, Val::Outcome { head: Head::Ok, .. }))
-                else {
-                    reachable = false;
-                    break;
-                };
-                ancestor_ok[dep] = Some(ok.clone());
-                stack.extend(&branches[dep].after);
-            }
-            if !reachable {
+            let Some(ancestor_ok) = solve_ancestors(branches, ends, pivot) else {
                 continue;
-            }
+            };
             for outcome in outcomes {
                 if joins.len() >= JOINS {
                     break;
@@ -524,7 +619,7 @@ fn for_each_joins(flat: &Flat, state: &str, elem_outcomes: &[Val]) -> Vec<JoinMo
                 let branches: Vec<Branch> = (0..len)
                     .map(|_| Branch {
                         flat: dummy_flat(),
-                        after: Vec::new(),
+                        after: None,
                     })
                     .collect();
                 let ends: Vec<Vec<Val>> = vec![elem_outcomes.to_vec(); len];
@@ -598,7 +693,7 @@ fn find_arm_witness(
         .enumerate()
         .map(|(index, outcomes)| {
             let mut list = outcomes.clone();
-            if !branches[index].after.is_empty() && !list.contains(&blocked) {
+            if branches[index].after.is_some() && !list.contains(&blocked) {
                 list.push(blocked.clone());
             }
             list
@@ -722,8 +817,8 @@ fn search_witness(
         }
         let must_block = branches[branch]
             .after
-            .iter()
-            .any(|&dep| !matches!(current[dep], Val::Outcome { head: Head::Ok, .. }));
+            .as_ref()
+            .is_some_and(|dep| !dep.eval_complete(current));
         for value in &domains[branch] {
             let is_blocked = matches!(
                 value,

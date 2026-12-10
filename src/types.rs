@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::BranchDep;
 use crate::syntax::Head;
 use crate::value::{Pat, PatField, Reading, Val, head_name, under};
 
@@ -81,10 +82,10 @@ pub(crate) enum Shape {
         fields: Fields,
     },
     /// Exactly these, in this order: machines side by side, with optional
-    /// DAG dependencies (`after[j]` lists predecessor indices `< j`).
+    /// DAG dependency gates (`after[j]` depends only on branch indices `< j`).
     List {
         elements: Vec<Space>,
-        after: Vec<Vec<usize>>,
+        after: Vec<Option<BranchDep>>,
     },
     /// Any number of these.
     ListOf(Box<Space>),
@@ -203,36 +204,66 @@ impl Space {
     }
 
     /// Builds a `Shape::List` for a parallel or DAG state, adding `@blocked`
-    /// to any branch that has a predecessor able to end non-`@ok`.
-    pub(crate) fn dag_list(raw: Vec<Space>, after: Vec<Vec<usize>>) -> Shape {
-        if after.iter().all(Vec::is_empty) {
-            return Shape::List {
-                elements: raw,
-                after: Vec::new(),
-            };
+    /// to any branch whose dependency gate can fail, and returning per-branch
+    /// reachability (`can_run`) and effective outcome spaces.
+    pub(crate) fn dag_list_checked(
+        raw: Vec<Space>,
+        after: Vec<Option<BranchDep>>,
+    ) -> (Shape, Vec<Space>, Vec<bool>) {
+        if after.iter().all(Option::is_none) {
+            let can_run = vec![true; raw.len()];
+            let effective = raw.clone();
+            return (
+                Shape::List {
+                    elements: raw,
+                    after: Vec::new(),
+                },
+                effective,
+                can_run,
+            );
         }
-        let ok = Pat::Outcome {
-            head: Head::Ok,
-            fields: None,
-            bind: None,
-        };
         let mut effective: Vec<Space> = Vec::with_capacity(raw.len());
+        let mut can_runs: Vec<bool> = Vec::with_capacity(raw.len());
         for (index, mut space) in raw.into_iter().enumerate() {
-            let can_block = after[index]
-                .iter()
-                .any(|&dep| !effective[dep].minus(&ok).is_empty());
-            let can_run = after[index].iter().all(|&dep| effective[dep].may(&ok));
+            let (can_run, can_block) = match &after[index] {
+                None => (true, false),
+                Some(dep) => {
+                    let local_run = dep_can_run(dep, &effective);
+                    let local_block = dep_can_block(dep, &effective);
+                    let can_run = local_run && {
+                        let mut trial = effective.clone();
+                        trial.push(Space::ok());
+                        prune_dag_row(trial, &after[..=index]).is_some()
+                    };
+                    let can_block = local_block && {
+                        let mut trial = effective.clone();
+                        trial.push(Space::blocked());
+                        prune_dag_row(trial, &after[..=index]).is_some()
+                    };
+                    (can_run, can_block)
+                }
+            };
             if !can_run {
                 space = Space::blocked();
             } else if can_block {
                 space.add(Space::outcome(Head::Blocked, Vec::new()));
             }
             effective.push(space);
+            can_runs.push(can_run);
         }
-        Shape::List {
-            elements: effective,
-            after,
-        }
+        (
+            Shape::List {
+                elements: effective.clone(),
+                after,
+            },
+            effective,
+            can_runs,
+        )
+    }
+
+    /// Builds a `Shape::List` for a parallel or DAG state.
+    pub(crate) fn dag_list(raw: Vec<Space>, after: Vec<Option<BranchDep>>) -> Shape {
+        Self::dag_list_checked(raw, after).0
     }
 
     /// Whether a plain pattern (no typed bindings) can match this space.
@@ -1026,34 +1057,23 @@ fn may_element(field: &PatField, element: &Space, typed: &BTreeMap<String, Ty>) 
 }
 
 /// For `[..., found, ...]` left-to-right matching on a DAG list, `@blocked` at
-/// `index` can never be the first matching element if every predecessor's
-/// non-`@ok` outcomes are already surely matched by `found`.
+/// `index` can never be the first matching element if every falsifying path of
+/// `after[index]` guarantees some predecessor already matched `found`.
 fn first_match_space(
     index: usize,
     element: &Space,
     elements: &[Space],
-    after: &[Vec<usize>],
+    after: &[Option<BranchDep>],
     found: &PatField,
     typed: &BTreeMap<String, Ty>,
 ) -> Space {
-    if after.is_empty() || after[index].is_empty() {
+    let Some(dep) = after.get(index).and_then(Option::as_ref) else {
         return element.clone();
-    }
+    };
     let PatField::Pattern(pat) = found else {
         return element.clone();
     };
-    let ok = Pat::Outcome {
-        head: Head::Ok,
-        fields: None,
-        bind: None,
-    };
-    let covered_by_pred = after[index].iter().all(|&pred| {
-        elements[pred]
-            .minus(&ok)
-            .minus_typed(&TypedPat { pat, types: typed })
-            .is_empty()
-    });
-    if covered_by_pred {
+    if dep_block_covered_by(dep, elements, pat, typed) {
         let blocked = Pat::Outcome {
             head: Head::Blocked,
             fields: None,
@@ -1062,6 +1082,130 @@ fn first_match_space(
         element.minus(&blocked)
     } else {
         element.clone()
+    }
+}
+
+fn dep_block_covered_by(
+    dep: &BranchDep,
+    elements: &[Space],
+    pat: &Pat,
+    typed: &BTreeMap<String, Ty>,
+) -> bool {
+    match dep {
+        BranchDep::On { branch, when } => space_minus_when(&elements[*branch], when)
+            .minus_typed(&TypedPat { pat, types: typed })
+            .is_empty(),
+        BranchDep::All(items) => items
+            .iter()
+            .all(|item| dep_block_covered_by(item, elements, pat, typed)),
+        BranchDep::Any(items) => items
+            .iter()
+            .any(|item| dep_block_covered_by(item, elements, pat, typed)),
+    }
+}
+
+fn space_may_when(space: &Space, when: &[Pat]) -> bool {
+    if when.is_empty() {
+        space.may(&BranchDep::ok_pat())
+    } else {
+        when.iter().any(|pat| space.may(pat))
+    }
+}
+
+fn space_minus_when(space: &Space, when: &[Pat]) -> Space {
+    if when.is_empty() {
+        space.minus(&BranchDep::ok_pat())
+    } else {
+        when.iter()
+            .fold(space.clone(), |remaining, pat| remaining.minus(pat))
+    }
+}
+
+fn space_meet_when(space: &Space, when: &[Pat]) -> Space {
+    if when.is_empty() {
+        meet_pat(space, &BranchDep::ok_pat())
+    } else {
+        let mut out = Space::default();
+        for pat in when {
+            out.extend(meet_pat(space, pat));
+        }
+        out
+    }
+}
+
+fn dep_can_run(dep: &BranchDep, elements: &[Space]) -> bool {
+    match dep {
+        BranchDep::On { branch, when } => space_may_when(&elements[*branch], when),
+        BranchDep::All(items) => items.iter().all(|item| dep_can_run(item, elements)),
+        BranchDep::Any(items) => items.iter().any(|item| dep_can_run(item, elements)),
+    }
+}
+
+fn dep_can_block(dep: &BranchDep, elements: &[Space]) -> bool {
+    match dep {
+        BranchDep::On { branch, when } => !space_minus_when(&elements[*branch], when).is_empty(),
+        BranchDep::All(items) => items.iter().any(|item| dep_can_block(item, elements)),
+        BranchDep::Any(items) => items.iter().all(|item| dep_can_block(item, elements)),
+    }
+}
+
+fn enforce_dep_true(dep: &BranchDep, elements: &mut [Space], changed: &mut bool) -> bool {
+    match dep {
+        BranchDep::On { branch, when } => {
+            let narrowed = space_meet_when(&elements[*branch], when);
+            if narrowed.is_empty() {
+                return false;
+            }
+            if narrowed != elements[*branch] {
+                elements[*branch] = narrowed;
+                *changed = true;
+            }
+            true
+        }
+        BranchDep::All(items) => items
+            .iter()
+            .all(|item| enforce_dep_true(item, elements, changed)),
+        BranchDep::Any(items) => {
+            let viable: Vec<&BranchDep> = items
+                .iter()
+                .filter(|item| dep_can_run(item, elements))
+                .collect();
+            match viable.as_slice() {
+                [] => false,
+                [only] => enforce_dep_true(only, elements, changed),
+                _ => true,
+            }
+        }
+    }
+}
+
+fn enforce_dep_false(dep: &BranchDep, elements: &mut [Space], changed: &mut bool) -> bool {
+    match dep {
+        BranchDep::On { branch, when } => {
+            let narrowed = space_minus_when(&elements[*branch], when);
+            if narrowed.is_empty() {
+                return false;
+            }
+            if narrowed != elements[*branch] {
+                elements[*branch] = narrowed;
+                *changed = true;
+            }
+            true
+        }
+        BranchDep::Any(items) => items
+            .iter()
+            .all(|item| enforce_dep_false(item, elements, changed)),
+        BranchDep::All(items) => {
+            let blocking: Vec<&BranchDep> = items
+                .iter()
+                .filter(|item| dep_can_block(item, elements))
+                .collect();
+            match blocking.as_slice() {
+                [] => false,
+                [only] => enforce_dep_false(only, elements, changed),
+                _ => true,
+            }
+        }
     }
 }
 
@@ -1133,7 +1277,7 @@ fn intersect_dag_row(
     fields: &[PatField],
     aligned: &[Option<usize>],
     elements: &[Space],
-    after: &[Vec<usize>],
+    after: &[Option<BranchDep>],
     typed: &BTreeMap<String, Ty>,
 ) -> Option<Vec<Space>> {
     let mut row = elements.to_vec();
@@ -1149,20 +1293,14 @@ fn intersect_dag_row(
 }
 
 /// Enforces DAG consistency on a tuple of branch outcome spaces:
-/// - if a predecessor cannot be `@ok`, the dependent must be `@blocked`;
-/// - if all predecessors can only be `@ok`, the dependent cannot be `@blocked`;
-/// - if a dependent cannot be `@blocked`, every predecessor must be `@ok`;
-/// - if a dependent with one predecessor must be `@blocked`, that predecessor
-///   cannot be `@ok`.
-fn prune_dag_row(mut elements: Vec<Space>, after: &[Vec<usize>]) -> Option<Vec<Space>> {
+/// - if a branch's dependency gate cannot be satisfied, it must be `@blocked`;
+/// - if its gate cannot fail, it cannot be `@blocked`;
+/// - backward pass narrows predecessors whenever a dependent must or cannot be
+///   `@blocked`.
+fn prune_dag_row(mut elements: Vec<Space>, after: &[Option<BranchDep>]) -> Option<Vec<Space>> {
     if after.is_empty() {
         return Some(elements);
     }
-    let ok = Pat::Outcome {
-        head: Head::Ok,
-        fields: None,
-        bind: None,
-    };
     let blocked = Pat::Outcome {
         head: Head::Blocked,
         fields: None,
@@ -1171,13 +1309,11 @@ fn prune_dag_row(mut elements: Vec<Space>, after: &[Vec<usize>]) -> Option<Vec<S
     loop {
         let mut changed = false;
         for index in 0..elements.len() {
-            if after[index].is_empty() {
+            let Some(dep) = after.get(index).and_then(Option::as_ref) else {
                 continue;
-            }
-            let must_block = after[index].iter().any(|&dep| !elements[dep].may(&ok));
-            let cannot_block = after[index]
-                .iter()
-                .all(|&dep| elements[dep].minus(&ok).is_empty());
+            };
+            let must_block = !dep_can_run(dep, &elements);
+            let cannot_block = !dep_can_block(dep, &elements);
             let narrowed = if must_block {
                 meet_pat(&elements[index], &blocked)
             } else if cannot_block {
@@ -1194,30 +1330,17 @@ fn prune_dag_row(mut elements: Vec<Space>, after: &[Vec<usize>]) -> Option<Vec<S
             }
         }
         for index in (0..elements.len()).rev() {
-            if after[index].is_empty() {
+            let Some(dep) = after.get(index).and_then(Option::as_ref) else {
                 continue;
-            }
+            };
             if !elements[index].may(&blocked) {
-                for &dep in &after[index] {
-                    let narrowed = meet_pat(&elements[dep], &ok);
-                    if narrowed.is_empty() {
-                        return None;
-                    }
-                    if narrowed != elements[dep] {
-                        elements[dep] = narrowed;
-                        changed = true;
-                    }
-                }
-            } else if elements[index].minus(&blocked).is_empty() && after[index].len() == 1 {
-                let dep = after[index][0];
-                let narrowed = elements[dep].minus(&ok);
-                if narrowed.is_empty() {
+                if !enforce_dep_true(dep, &mut elements, &mut changed) {
                     return None;
                 }
-                if narrowed != elements[dep] {
-                    elements[dep] = narrowed;
-                    changed = true;
-                }
+            } else if elements[index].minus(&blocked).is_empty()
+                && !enforce_dep_false(dep, &mut elements, &mut changed)
+            {
+                return None;
             }
         }
         if !changed {

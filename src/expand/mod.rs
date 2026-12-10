@@ -26,7 +26,7 @@ use crate::syntax::{
 };
 use crate::types::{FieldTy, Fields, RecordTy, Shape, Space, Ty, ty_fits};
 use crate::value::{Data, Expr, Pat, Piece, Reading, Val};
-use crate::{Asking, Does, Flat, Rule, Step, To, WHOLE, Work};
+use crate::{Asking, BranchDep, Does, Flat, Rule, Step, To, WHOLE, Work};
 
 /// Names that a value cannot take, since commands find values in their
 /// environment.
@@ -197,10 +197,11 @@ impl Then {
     }
 }
 
-/// One branch of a parallel plan, with resolved predecessor indices (`< index`).
+/// One branch of a parallel plan, with an optional resolved DAG dependency gate.
 struct SideItem<'p> {
     plan: Plan<'p>,
-    after: Vec<usize>,
+    after: Option<BranchDep>,
+    after_place: Place,
 }
 
 /// A dynamic `for` comprehension plan: runtime list expression, slot key for

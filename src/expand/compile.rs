@@ -12,7 +12,7 @@ use crate::syntax::{
 };
 use crate::types::{FieldTy, Fields, Shape, Space, Ty, TypedPat, ty_fits, unify_ty};
 use crate::value::{Expr, Pat, PatField, Val};
-use crate::{Branch, Call, Does, Flat, Rule, To, WHOLE};
+use crate::{Branch, BranchDep, Call, Does, Flat, Rule, To, WHOLE};
 
 use super::plan::plan_label;
 use super::{
@@ -699,10 +699,14 @@ impl<'p> Expanding<'p> {
         let Plan::Side(items) = plan else {
             unreachable!("a parallel state runs a list");
         };
-        let (mut plans, afters): (Vec<Plan<'p>>, Vec<Vec<usize>>) = items
-            .into_iter()
-            .map(|item| (item.plan, item.after))
-            .unzip();
+        let mut plans = Vec::with_capacity(items.len());
+        let mut afters: Vec<Option<BranchDep>> = Vec::with_capacity(items.len());
+        let mut after_places: Vec<Place> = Vec::with_capacity(items.len());
+        for item in items {
+            plans.push(item.plan);
+            afters.push(item.after);
+            after_places.push(item.after_place);
+        }
         self.disambiguate_siblings(&mut plans, true, module, place);
         let mut branches = Vec::new();
         let mut spaces = Vec::new();
@@ -758,31 +762,13 @@ impl<'p> Expanding<'p> {
                 format!("two states would be named `{state}`"),
             );
         }
-        // Check that every DAG predecessor can end with `@ok`, otherwise the
-        // dependent branch could never start.
-        let ok = Pat::Outcome {
-            head: Head::Ok,
-            fields: None,
-            bind: None,
-        };
-        for (index, after) in afters.iter().enumerate() {
-            for &dep in after {
-                if !spaces[dep].may(&ok) {
-                    self.refuse(
-                        module,
-                        place,
-                        format!(
-                            "branch `{}` can never start because `{}` never ends with `@ok`",
-                            branches[index].flat.machine, branches[dep].flat.machine
-                        ),
-                    );
-                }
-            }
-        }
-        (
-            Does::Parallel(branches),
-            Space::of(vec![Space::dag_list(spaces, afters)]),
-        )
+        let names: Vec<String> = branches
+            .iter()
+            .map(|branch| branch.flat.machine.clone())
+            .collect();
+        let origins: Vec<(usize, Place)> = after_places.iter().map(|&p| (module, p)).collect();
+        let dag_space = self.check_dag_deps(spaces, afters, &names, &origins);
+        (Does::Parallel(branches), dag_space)
     }
 
     /// Disambiguates colliding unnamed siblings in source order (`-1`, `-2`, …),
