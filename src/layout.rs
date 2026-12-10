@@ -535,6 +535,9 @@ impl<'a> Layout<'a> {
         item: bool,
         outs: &mut Vec<Out>,
     ) {
+        if range.is_empty() {
+            return;
+        }
         let flat = self.flat(range.clone());
         let forced = self
             .breaks
@@ -550,8 +553,7 @@ impl<'a> Layout<'a> {
             return;
         }
         let levels = self.levels(range.clone());
-        let joins: Vec<usize> = range
-            .clone()
+        let joins: Vec<usize> = (range.start + 1..range.end)
             .filter(|at| self.joins.contains(at) && levels[at - range.start] == 0)
             .collect();
         if !joins.is_empty() {

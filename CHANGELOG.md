@@ -2,6 +2,12 @@
 
 All notable changes to `machine` are documented in this file.
 
+## 2.0.1 — 2026-12-10
+
+### Fixes
+- Fixed infinite recursion and stack overflow in `format` and `format_module` (`src/layout.rs`) when any `&`-prefixed parallel branch exceeds `WIDTH` (100 columns) or contains an interior comment break; `Layout::lay` now guards empty ranges and splits only on strictly interior `&` positions `(range.start + 1..range.end)`.
+- Updated `machine flatten` CLI help text to report `schema_version = 2`.
+
 ## 2.0.0 — 2026-12-10
 
 Major language and IR release (`SCHEMA_VERSION = 2`) closing the remaining statically checkable flow gaps: outcome-filtered, disjunctive, and value-passing DAG edges; sequential dynamic iteration and stateful folds; and pure synchronous value and bound-outcome matching.

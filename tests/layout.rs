@@ -362,3 +362,120 @@ retry-with-cleanup<Out, Err: @fail(...)>(job: Out | Err, cleanup: @ok(...) | @fa
         parse(poly).unwrap()
     );
 }
+
+#[test]
+fn wide_parallel_branches_break_without_recursing_on_leading_amp() {
+    let check_roundtrip = |src: &str| {
+        let ast = parse(src).expect("input parses");
+        let formatted = format(src).expect("format succeeds");
+        assert_eq!(parse(&formatted).expect("formatted parses"), ast);
+        assert_eq!(format(&formatted).expect("format is idempotent"), formatted);
+        let printed = format_module(&ast).expect("format_module succeeds");
+        assert_eq!(parse(&printed).expect("printed parses"), ast);
+        assert_eq!(format(&printed).expect("printed is canonical"), printed);
+        formatted
+    };
+
+    // 1. Wide `&`-prefixed branch whose `< (dep1, dep2, ...)` exceeds 100 columns.
+    let wide_deps = "\
+use std: all
+
+build-a = $ echo a
+build-b = $ echo b
+build-c = $ echo c
+test-a = $ echo ta
+test-b = $ echo tb
+test-c = $ echo tc
+verify-schema = $ echo vs
+lint-docs = $ echo ld
+deploy-everything-to-production = $ echo deploy
+
+check = all(build-a & build-b & build-c & test-a & test-b & test-c & verify-schema & lint-docs & deploy-everything-to-production < (build-a, build-b, build-c, test-a, test-b, test-c, verify-schema, lint-docs))
+";
+    let formatted_deps = check_roundtrip(wide_deps);
+    assert!(
+        formatted_deps.contains("& deploy-everything-to-production < (\n"),
+        "{formatted_deps}"
+    );
+
+    // 2. Multi-gate v2.0.0 value-passing `|` dependencies inside a call and a state.
+    let multi_gate = "\
+gate-a -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)
+  guard: $ exit 1
+    @fail(1, *, *)              -> ^skipped
+    @ok                         -> run
+    @fail as F                  -> ^F
+  run: $ echo gate-a
+    @ok as O                    -> ^O
+    @fail as F                  -> ^F
+
+gate-b -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)
+  guard: $ exit 0
+    @fail(1, *, *)              -> ^skipped
+    @ok                         -> run
+    @fail as F                  -> ^F
+  run: $ echo gate-b
+    @ok as O                    -> ^O
+    @fail as F                  -> ^F
+
+mid(GATE_0: @ok(...) | skipped, GATE_1: @ok(...) | skipped) -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)
+  gate-0: match GATE_0
+    skipped                     -> ^skipped
+    @ok                         -> gate-1
+  gate-1: match GATE_1
+    skipped                     -> ^skipped
+    @ok                         -> run
+  run: $ echo mid
+    @ok as O                    -> ^O
+    @fail as F                  -> ^F
+
+run-all<Out>(jobs: [Out]) -> @ok | @fail(failed)
+  run: jobs
+    [..., @fail(*, ...), ...]   -> ^@fail(failed)
+    [...]                       -> ^@ok
+
+check = run-all(gate-a & gate-b & mid(GATE_0, GATE_1) < (gate-a(@ok as GATE_0 | skipped as GATE_0), gate-b(@ok as GATE_1 | skipped as GATE_1)))
+
+state-check -> @ok | @fail(failed)
+  run: gate-a & gate-b & mid(GATE_0, GATE_1) < (gate-a(@ok as GATE_0 | skipped as GATE_0), gate-b(@ok as GATE_1 | skipped as GATE_1))
+    [..., @fail(*, ...), ...]   -> ^@fail(failed)
+    [...]                       -> ^@ok
+";
+    let formatted_gate = check_roundtrip(multi_gate);
+    assert!(
+        formatted_gate.contains("& mid(GATE_0, GATE_1) < (\n"),
+        "{formatted_gate}"
+    );
+
+    // 3. Over-100-column `&`-prefixed branch with no breakable group terminates flat.
+    let long_name = format!("job-{}", "x".repeat(110));
+    let unbreakable = format!(
+        "use std: all\n\na = $ echo a\n{long_name} = $ echo long\n\ncheck = all(a & {long_name})\n"
+    );
+    let formatted_long = check_roundtrip(&unbreakable);
+    assert!(
+        formatted_long.contains(&format!("  & {long_name}\n")),
+        "{formatted_long}"
+    );
+
+    // 4. Short `&`-prefixed branch with an interior comment (`forced == true`).
+    let commented = "\
+use std: all
+
+a = $ echo a
+b(X) = $ echo \"$X\"
+
+check = all(
+  a
+  & b(
+    # note inside branch
+    \"hi\"
+  )
+)
+";
+    let formatted_commented = check_roundtrip(commented);
+    assert!(
+        formatted_commented.contains("# note inside branch"),
+        "{formatted_commented}"
+    );
+}
