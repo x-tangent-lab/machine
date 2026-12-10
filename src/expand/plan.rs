@@ -480,7 +480,7 @@ impl<'p> Expanding<'p> {
                     let mut elem = Space::default();
                     for shape in &space.0 {
                         match shape {
-                            Shape::ListOf(each) => elem.extend((**each).clone()),
+                            Shape::ListOf { each, .. } => elem.extend((**each).clone()),
                             Shape::List { elements, .. } => {
                                 for each in elements {
                                     elem.extend(each.clone());
@@ -488,7 +488,7 @@ impl<'p> Expanding<'p> {
                             }
                             Shape::Var { bound, .. } => {
                                 for inner in &bound.0 {
-                                    if let Shape::ListOf(each) = inner {
+                                    if let Shape::ListOf { each, .. } = inner {
                                         elem.extend((**each).clone());
                                     }
                                 }
@@ -1579,7 +1579,7 @@ impl<'p> Expanding<'p> {
             }
             Plan::ForEach(fe) => {
                 let each = self.plan_space(&fe.body);
-                Space::of(vec![Shape::ListOf(Box::new(each))])
+                Space::of(vec![Space::list_of(each)])
             }
             Plan::Fold(fold) => {
                 let body_space = self.plan_space(&fold.body);
@@ -1655,6 +1655,10 @@ impl<'p> Expanding<'p> {
                 Written::Command(_) | Written::Arguments(_) => Space::command(),
                 Written::Wait { .. } => Space::wait(),
                 Written::Data(_) => Space::of(vec![Shape::Anything]),
+                Written::Match(term) => match self.value(term, &seen, state.place) {
+                    Some(known) => Space::from_ty(&known.ty),
+                    None => Space::default(),
+                },
             };
             if state.cap.is_some() {
                 left.add(Space::outcome(Head::Exhausted, Vec::new()));
@@ -2096,7 +2100,7 @@ impl<'p> Expanding<'p> {
                     }
                     refused_body = true;
                 }
-                Shape::List { .. } | Shape::ListOf(_) => {
+                Shape::List { .. } | Shape::ListOf { .. } | Shape::Value { .. } => {
                     if report {
                         self.refuse(
                             module,
@@ -2432,7 +2436,7 @@ fn collapse_outcome_lists(space: Space) -> Space {
                                                     for elem in elements {
                                                         union.extend(elem);
                                                     }
-                                                    Shape::ListOf(Box::new(union))
+                                                    Space::list_of(union)
                                                 }
                                                 other => other,
                                             })
