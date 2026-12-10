@@ -173,6 +173,10 @@ impl Flat {
                 "shape=box style=dashed"
             }
             Does::Call { .. } => "shape=circle",
+            Does::Match(expr) => {
+                tooltip = format!("{tooltip}\nmatch {}", written_expr(expr));
+                "shape=diamond"
+            }
         };
         if let Some(visits) = step.visits {
             label = format!("{label}\nvisits {visits}");
@@ -325,6 +329,8 @@ pub(crate) fn written_pat(pat: &Pat) -> String {
             let each: Vec<String> = fields.iter().map(written_pat_field).collect();
             (format!("[{}]", each.join(", ")), bind)
         }
+        Pat::Literal { value, bind } => (value.to_string(), bind),
+        Pat::Bind { name, .. } => return name.clone(),
     };
     match bind {
         Some(name) => format!("{core} as {name}"),

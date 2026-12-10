@@ -645,6 +645,9 @@ pub enum Does {
     Call {
         start: To,
     },
+    /// Pure synchronous value or outcome matching: evaluates the expression
+    /// on entry and dispatches directly against the state's arms.
+    Match(Expr),
     /// An end of the machine.
     End {},
     /// Nothing yet: a machine that the run was not given. It may end with
@@ -1126,7 +1129,7 @@ impl Flat {
                 entry: position.visits.get(state).copied().unwrap_or(1),
                 limit: asking.limit,
             }],
-            Does::Call { .. } | Does::End {} | Does::Open {} => Vec::new(),
+            Does::Call { .. } | Does::Match(_) | Does::End {} | Does::Open {} => Vec::new(),
         }
     }
 
@@ -1190,7 +1193,7 @@ impl Flat {
             Does::Work(_) | Does::Wait(_) => {
                 keys.insert(format!("{prefix}{}", position.state), chain.clone());
             }
-            Does::Call { .. } | Does::End {} | Does::Open {} => {}
+            Does::Call { .. } | Does::Match(_) | Does::End {} | Does::Open {} => {}
         }
         chain.pop();
     }
@@ -1603,6 +1606,17 @@ impl Flat {
                 let inside = format!("{state}/");
                 position.visits.retain(|name, _| !name.starts_with(&inside));
                 self.follow(position, start, &Bindings::new(), moves, exploring)
+            }
+            Does::Match(expr) => {
+                if exploring {
+                    return Ok(position);
+                }
+                let none = Bindings::new();
+                let value = expr.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                self.feed(position, state, value, moves, false)
             }
             Does::Parallel(branches) => {
                 position.branches = vec![BranchState::Pending; branches.len()];
