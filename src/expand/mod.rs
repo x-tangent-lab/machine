@@ -204,13 +204,30 @@ struct SideItem<'p> {
     after_place: Place,
 }
 
-/// A dynamic `for` comprehension plan: runtime list expression, slot key for
-/// each element, source loop variable name, and planned body.
+/// A dynamic `for` or `each` comprehension plan: runtime list expression,
+/// slot key for each element, source loop variable name, whether elements
+/// run sequentially, and planned body.
 struct ForEachPlan<'p> {
     items: Expr,
     slot: String,
     item: String,
+    sequential: bool,
     body: Box<Plan<'p>>,
+    place: Place,
+}
+
+/// A stateful sequential fold plan (`body each ITEM in LIST with ACC = INIT`).
+struct FoldPlan<'p> {
+    items: Expr,
+    slot: String,
+    item: String,
+    init: Expr,
+    acc_slot: String,
+    acc: String,
+    init_ty: Ty,
+    state_name: String,
+    body: Box<Plan<'p>>,
+    module: usize,
     place: Place,
 }
 
@@ -230,6 +247,7 @@ enum Plan<'p> {
     },
     Side(Vec<SideItem<'p>>),
     ForEach(ForEachPlan<'p>),
+    Fold(FoldPlan<'p>),
     Sequence(Vec<Plan<'p>>),
 }
 
@@ -423,7 +441,7 @@ impl<'p> Expanding<'p> {
                     Term::Labeled { term, .. } | Term::After { term, .. } => {
                         terms.push((term, via.clone()));
                     }
-                    Term::ForEach { body, .. } => {
+                    Term::ForEach { body, .. } | Term::Each { body, .. } => {
                         terms.push((body, via.clone()));
                     }
                     Term::Name {
@@ -819,6 +837,30 @@ impl<'p> Expanding<'p> {
                         let mut step = plain(does);
                         step.arms = then.arms(&mut ends);
                         self.keep(&machine.name, step, entry, machine.place);
+                        (Some(machine.name.clone()), space)
+                    }
+                    Plan::Fold(fold) => {
+                        let (does, space) = self.fold(fold, entry, machine.place);
+                        if let Some(header) = &machine.ends {
+                            let header = self.space(header, entry, &scope.declared_type_params);
+                            if let Some(outside) = space.outside(&header).first() {
+                                self.refuse(
+                                    entry,
+                                    machine.place,
+                                    format!(
+                                        "{} can end with {outside}, which its header does not list",
+                                        machine.name
+                                    ),
+                                );
+                            }
+                        }
+                        let mut step = plain(does);
+                        step.arms = then.arms(&mut ends);
+                        self.keep(&machine.name, step, entry, machine.place);
+                        let space = match &machine.ends {
+                            Some(header) => self.space(header, entry, &scope.declared_type_params),
+                            None => space,
+                        };
                         (Some(machine.name.clone()), space)
                     }
                     plan => {
@@ -1855,6 +1897,10 @@ fn missing(does: &Does) -> BTreeSet<String> {
         Does::Work(Work::Data(data)) => data.missing(&mut missing),
         Does::Wait(asking) => asking.about.missing(&mut missing),
         Does::ForEach(for_each) => for_each.items.missing(&mut missing),
+        Does::Fold(fold) => {
+            fold.items.missing(&mut missing);
+            fold.init.missing(&mut missing);
+        }
         _ => {}
     }
     missing

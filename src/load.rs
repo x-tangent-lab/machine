@@ -692,6 +692,15 @@ fn term_names(term: &Term, used: &mut BTreeSet<String>) {
             term_names(body, used);
             term_names(list, used);
         }
+        Term::Each {
+            body, list, with, ..
+        } => {
+            term_names(body, used);
+            term_names(list, used);
+            if let Some((_, init)) = with {
+                term_names(init, used);
+            }
+        }
         Term::Name {
             module,
             name,

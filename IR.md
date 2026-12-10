@@ -6,7 +6,7 @@ This document specifies the versioned JSON wire formats produced and consumed by
 
 - Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 2` (exposed as `machine::SCHEMA_VERSION`).
 - Deserialization strictly requires `"schema_version": 2`. Missing or unsupported versions are rejected with an error.
-- Nested sub-machines (`Branch` inside `parallel`, `body` inside `for-each`) and nested branch positions (`active` inside `branches`) inherit the enclosing document's version and omit `schema_version`.
+- Nested sub-machines (`Branch` inside `parallel`, `body` inside `for-each` and `fold`) and nested branch positions (`active` inside `branches`) inherit the enclosing document's version and omit `schema_version`.
 - Durations (`limit`) are serialized as human-readable duration strings via `humantime` (e.g. `"500ms"`, `"10m"`, `"1h30m"`). Timestamps (`since`, `until`) are RFC 3339 strings.
 - Unless noted otherwise, enums use Serde's default externally tagged representation with `kebab-case` variant names, and empty collections or `None` fields are omitted on serialization and default to empty/`None` on deserialization.
 
@@ -58,7 +58,7 @@ Each `Step` flattens its `Does` variant directly into the object alongside optio
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| *(flattened `Does`)* | object entry | Exactly one of `work`, `wait`, `parallel`, `for-each`, `call`, `end`, `open`. |
+| *(flattened `Does`)* | object entry | Exactly one of `work`, `wait`, `parallel`, `for-each`, `fold`, `call`, `end`, `open`. |
 | `renames` | array of `Rule` | Optional; applied before `arms`. |
 | `arms` | array of `Rule` | Optional; tried in order. |
 | `visits` | u32 | Optional; maximum entries per call before `@exhausted`. |
@@ -74,7 +74,8 @@ Each `Step` flattens its `Does` variant directly into the object alongside optio
 | `"work"` | `Work` | Command line, argument list, or caller-interpreted JSON data. |
 | `"wait"` | `Asking` | External wait with `about: Data`, optional `limit` duration string, and optional `answers: [string]`. |
 | `"parallel"` | array of `Branch` | Sub-machines running side by side with optional static DAG dependency gates (`after: BranchDep`). |
-| `"for-each"` | `ForEach` | Dynamic fan-out running one `body` flat machine per element of runtime list `items`. |
+| `"for-each"` | `ForEach` | Dynamic fan-out (`for`, `sequential: false`) or sequential iteration (`each`, `sequential: true`) running `body` once per element of runtime list `items`. |
+| `"fold"` | `Fold` | Stateful sequential fold (`each ... with`) threading an accumulator from `init` across `items` through `body`. |
 | `"call"` | `{"start": To}` | Enters a copied-in call, resetting visit counts for states under `<state>/`. |
 | `"end"` | `{}` | Terminal state of the machine. |
 | `"open"` | `{}` | Unbound machine parameter; checkable and explorable, never runnable. |
@@ -107,16 +108,36 @@ Every referenced `branch` index satisfies `branch < branch_index` (topological s
 
 ### `ForEach`
 
-`"for-each"` holds the runtime list expression, the slot key bound per element, and the body flat machine (without `schema_version`):
+`"for-each"` holds the runtime list expression, the slot key bound per element, an optional `sequential` flag (omitted when `false`), and the body flat machine (without `schema_version`):
 
 ```json
 {
   "items": { "slot": "fan:TARGETS" },
   "slot": "@for:T",
+  "sequential": true,
   "body": {
     "machine": "work",
     "item": "T",
     "start": "work",
+    "states": { ... }
+  }
+}
+```
+
+### `Fold`
+
+`"fold"` holds the runtime list expression, the per-element slot key, the initial accumulator expression, the accumulator slot key, and the body flat machine (without `schema_version`):
+
+```json
+{
+  "items": { "slot": "run:FILES" },
+  "slot": "@for:F",
+  "init": { "known": 0 },
+  "acc_slot": "@acc:CUR",
+  "body": {
+    "machine": "apply",
+    "item": "F",
+    "start": "apply",
     "states": { ... }
   }
 }
@@ -351,7 +372,7 @@ When finished, `"run"` is `{"ended": {"state": "<end-state>", "outcome": <Val>}}
 
 ## Deterministic Stepping Semantics
 
-Any conformant runtime executing a `Flat` IR validates structural integrity (`flat.start` exists in `flat.states`, every `To::Enter`/`Feed`/`End` target exists in `flat.states`, every `Branch.after` index is strictly less than its branch index, and nested `Parallel` branches / `ForEach` bodies satisfy the same invariants; `Position` references existing states and matching parallel branch counts) and implements three pure operations:
+Any conformant runtime executing a `Flat` IR validates structural integrity (`flat.start` exists in `flat.states`, every `To::Enter`/`Feed`/`End` target exists in `flat.states`, every `Branch.after` index is strictly less than its branch index, and nested `Parallel` branches / `ForEach` / `Fold` bodies satisfy the same invariants; `Position` references existing states and matching parallel branch counts) and implements three pure operations:
 
 1. **`start(flat) -> Position`:** Initialize `state = flat.start`, empty `visits`/`branches`/`slots`, `ended = None`, then `enter(pos, flat.start)`.
 2. **`enter(pos, state)`:**
@@ -362,19 +383,21 @@ Any conformant runtime executing a `Flat` IR validates structural integrity (`fl
      - if every branch has an outcome (`Active` with `ended != None`, or `Blocked` → `@blocked`), `feed(pos, state, Val::List(outcomes))`;
      - else test leading `early: true` arms in order against the partial tuple `Vec<Option<Val>>` (`None` for `Pending` or active-not-ended); if one matches, clear `pos.branches` and `follow(pos, arm.to, bound)`;
      - else pause at `pos`.
-   - `ForEach { items, slot, body }`: evaluate `items` against `pos.slots`; refuse if not `Val::List(elements)`. If `elements` is empty, clear `pos.branches` and `feed(pos, state, Val::List([]))`. Otherwise start `body` once per element with `pos.slots` cloned plus `slot -> element` into `pos.branches = [Active(started), …]`, then `feed` if all ended, else test leading `early: true` arms against the partial tuple, else pause at `pos`.
+   - `ForEach { items, slot, sequential, body }`: evaluate `items` against `pos.slots`; refuse if not `Val::List(elements)`. If `elements` is empty, clear `pos.branches` and `feed(pos, state, Val::List([]))`. When `sequential` is `false`, start `body` once per element with `pos.slots` cloned plus `slot -> element` into `pos.branches = [Active(started), …]`, then `feed` if all ended, else test leading `early: true` arms against the partial tuple, else pause at `pos`. When `sequential` is `true`, initialize `pos.branches = [Pending; elements.len()]` and run `settle_sequential_for_each`: in a loop (bounded by `MOVES`), if every branch has ended clear `pos.branches` and `feed(pos, state, Val::List(outcomes))`; else test leading `early: true` arms against the partial tuple and if matched clear `pos.branches` and `follow`; else if any `Active` branch is unfinished pause at `pos`; else start the first `Pending` index `i` with `slot -> elements[i]` into `pos.branches[i] = Active(started)` and repeat.
+   - `Fold { items, slot, init, acc_slot, body }`: evaluate `items` (refusing if not `Val::List(elements)`) and `init` (`init_val`) against `pos.slots`. If `elements` is empty, clear `pos.branches` and `feed(pos, state, Val::Outcome(@ok, [init_val]))`. Otherwise initialize `pos.branches = [Pending; elements.len()]` and run `settle_fold`: in a loop (bounded by `MOVES`), inspect the last `Active` branch (if any): if unfinished pause at `pos`; if ended with `@ok(next_acc)` (exact 1 value), either clear `pos.branches` and `feed(pos, state, Val::Outcome(@ok, [next_acc]))` when it was the last element, or advance to `idx + 1` with `acc = next_acc`; if ended with any other outcome, clear `pos.branches` and `feed(pos, state, outcome)`. When no branch is active yet, start index `0` with `acc = init_val`. Starting index `i` clones `pos.slots`, inserts `slot -> elements[i]` and `acc_slot -> acc`, starts `body`, stores `pos.branches[i] = Active(started)`, and repeats.
    - `Work` / `Wait` / `Open` / `End`: pause at `pos`.
 3. **`settle_branches(branches, pos)`:** In index order `0..branches.len()`, for each `Pending` branch evaluate `branch.after` (defaulting to `True({})` when `None`) in Kleene 3-valued logic over `pos.branches.map(outcome)`:
    - `On { branch, when }`: `Unknown` if `branch` has no outcome yet; `True(bound)` for the first pattern in `when` (or `@ok` when `when` is empty) that matches its outcome (evaluating typed `Reading`s); else `False`.
    - `All(items)`: `False` if any child is `False`; else `True(merged_bindings)` if every child is `True`; else `Unknown`.
    - `Any(items)`: `True(bound)` for the first child in order that is `True`; else `False` if every child is `False`; else `Unknown`.
    - If the gate evaluates to `False`, set `pos.branches[i] = Blocked`. If it evaluates to `True(bound)`, start `branch.flat` with a clone of `pos.slots` extended by `"@dag:{name}" -> val` for each `(name, val)` in `bound` and set `pos.branches[i] = Active(started)`. If `Unknown`, remain `Pending`.
-4. **`at(flat, pos)`:** If `pos.ended` is `Some(v)`, return `End(pos.state, v)`. Otherwise return `Pending(tasks)` collecting `Work`/`Wait` tasks (recursing into `Active` branches of `Parallel`, and into `Active` branches `i` of `ForEach` while prefixing each inner task's `state` with `"{pos.state}/{i}/"`), filling `Piece`/`Data`/`environment` from `pos.slots` (in `Work::Arguments`, a single-piece `Piece::Fill` evaluating to `Val::List` expands into one argument per element).
+4. **`at(flat, pos)`:** If `pos.ended` is `Some(v)`, return `End(pos.state, v)`. Otherwise return `Pending(tasks)` collecting `Work`/`Wait` tasks (recursing into `Active` branches of `Parallel`, and into `Active` branches `i` of `ForEach` and `Fold` while prefixing each inner task's `state` with `"{pos.state}/{i}/"`), filling `Piece`/`Data`/`environment` from `pos.slots` (in `Work::Arguments`, a single-piece `Piece::Fill` evaluating to `Val::List` expands into one argument per element).
 5. **`next(flat, pos, state, outcome)`:**
    - If `pos.ended` is `Some(_)`, refuse.
    - If `pos.state` is `Work`/`Wait` and `pos.state == state`, run `feed(pos, state, outcome)`.
    - If `pos.state` is `Parallel(branches)`, find the `Active` branch containing `state`, advance it recursively, run `settle_branches`, then either `feed` if all branches have outcomes or check leading `early: true` arms against the partial tuple; if an early arm matches, clear `pos.branches` and `follow`.
-   - If `pos.state` is `ForEach { body, .. }`, match `state` as `"{pos.state}/{i}/{inner}"`, advance `pos.branches[i]` with `body.advance(branch_pos, inner, outcome)`, then either `feed` if every branch has ended or check leading `early: true` arms against the partial tuple; if an early arm matches, clear `pos.branches` and `follow`.
+   - If `pos.state` is `ForEach { sequential, body, .. }`, match `state` as `"{pos.state}/{i}/{inner}"`, advance `pos.branches[i]` with `body.advance(branch_pos, inner, outcome)`, then run `settle_sequential_for_each` when `sequential` is `true`, or else either `feed` if every branch has ended or check leading `early: true` arms against the partial tuple (clearing `pos.branches` and following on an early match).
+   - If `pos.state` is `Fold { body, .. }`, match `state` as `"{pos.state}/{i}/{inner}"`, advance `pos.branches[i]` with `body.advance(branch_pos, inner, outcome)`, and run `settle_fold`.
    - **`feed(pos, state, outcome)`:** Apply the first matching rule in `step.renames` (if any), then the first matching rule in `step.arms` (binding `"^"` to `outcome`), and `follow` its `To` target (`Enter` evaluates `binds` into `pos.slots` then calls `enter`; `Feed` evaluates `outcome` then calls `feed`; `End` evaluates `outcome` and sets `pos.state` and `pos.ended`). Refuse if no arm matches or if a single step exceeds 100,000 internal moves.
    - **Kind hierarchy in `Pat::Outcome`:** `@fail` matches `@fail`, `@exhausted`, `@timeout`, and `@blocked`; all other heads match exact equality. `Pat::Kind` (`@`) matches any non-`Named` head.
    - **Partial matching for `early: true` arms:** Only `Pat::List` with `bind: None` matches partial tuples. `[Rest, found, Rest]` scans left-to-right skipping `None` slots and returns the first matching finished slot. Positional patterns align fields against `branches.len()`, skipping `Rest` and requiring `Some(val)` at every non-`Rest` slot.

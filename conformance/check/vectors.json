@@ -185,5 +185,32 @@
     "start": "bad",
     "ok": false,
     "contains": "both sides of | take the same names"
+  },
+  {
+    "name": "accepts-sequential-each-and-fold",
+    "source": "use std: fail-fast\n\ndeploy(R) -> @ok(Text) | @fail(Text)\n  s: {\"deploy\": \"{{R}}\"}\n    @ok                         -> ^@ok(R)\n    *                           -> ^@fail(R)\n\napply(F, CUR: Number) -> @ok(Number) | @fail(Text)\n  s: {\"file\": \"{{F}}\", \"cur\": \"{{CUR}}\"}\n    @ok(N: Number)              -> ^@ok(N)\n    *                           -> ^@fail(F)\n\nflow(REGIONS: [Text], FILES: [Text]) -> @ok(Number) | @fail(Text)\n  roll: fail-fast(deploy(R) each R in REGIONS)\n    @ok                         -> fold\n    @fail(WHO)                  -> ^@fail(WHO)\n  fold: apply(F, CUR) each F in FILES with CUR = 0\n    @ok(TOTAL)                  -> ^@ok(TOTAL)\n    @fail(WHY)                  -> ^@fail(WHY)\n",
+    "start": "flow",
+    "ok": true
+  },
+  {
+    "name": "refuses-fold-mismatched-ok-type",
+    "source": "apply(F, CUR: Number) -> @ok(Text)\n  s: [\"echo\", \"{{F}}\", \"{{CUR}}\"]\n    @                           -> ^@ok(\"wrong\")\n\nbad(FILES: [Text]) -> @ok(Number)\n  run: apply(F, CUR) each F in FILES with CUR = 0\n    @ok(N)                      -> ^@ok(N)\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "CUR needs @ok(Number)"
+  },
+  {
+    "name": "refuses-fold-early-arm",
+    "source": "apply(F, CUR: Number) -> @ok(Number) | @fail(Text)\n  s: [\"echo\", \"{{F}}\", \"{{CUR}}\"]\n    @ok                         -> ^@ok(CUR)\n    @fail                       -> ^@fail(F)\n\nbad(FILES: [Text]) -> @ok(Number) | @fail(Text)\n  run: apply(F, CUR) each F in FILES with CUR = 0\n    ![..., @fail(E), ...]       -> ^@fail(E)\n    @ok(N)                      -> ^@ok(N)\n    @fail(E)                    -> ^@fail(E)\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "early arms (`!`) can only appear on a parallel state"
+  },
+  {
+    "name": "refuses-sequential-each-in-sequence",
+    "source": "deploy(R) = [\"echo\", \"{{R}}\"]\n\nbad(REGIONS: [Text]) -> @ok\n  run: ((), deploy(R) each R in REGIONS)\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "in a sequence, a `each` list is not a success"
   }
 ]

@@ -606,4 +606,51 @@ timed(MAX: Number = 2, LIMIT = 10m, WAIT_FOR = 5m) -> @ok | @fail(...)
     ));
     assert!(states.states[3].arms[0].early);
     assert!(!states.states[3].arms[1].early);
+
+    // Sequential `each` and stateful `each ... with` parse into `Term::Each`,
+    // while `each` and `with` remain usable as ordinary machine names.
+    let each_mod = parse(
+        r#"
+each(X) = $ echo "$X"
+with(X) = $ echo "$X"
+roll(REGIONS: [Text]) = deploy(R) each R in REGIONS
+fold(FILES: [Text], BASE: Number) = apply(F, CUR) each F in FILES with CUR = BASE
+dag(REGIONS: [Text]) = (prep & deploy(R) each R in REGIONS < prep)
+"#,
+    )
+    .unwrap();
+    assert_eq!(each_mod.definitions.len(), 5);
+    assert!(matches!(
+        &machine(&each_mod, "roll").body,
+        Body::Step(Step::Run(Term::Each {
+            item,
+            with: None,
+            ..
+        })) if item == "R"
+    ));
+    assert!(matches!(
+        &machine(&each_mod, "fold").body,
+        Body::Step(Step::Run(Term::Each {
+            item,
+            with: Some((acc, _)),
+            ..
+        })) if item == "F" && acc == "CUR"
+    ));
+    assert!(matches!(
+        &machine(&each_mod, "dag").body,
+        Body::Step(Step::Run(Term::Side(branches)))
+            if matches!(&branches[1], Term::After { term, .. } if matches!(term.as_ref(), Term::Each { .. }))
+    ));
+    let wrong = refused("a = b each r in RS\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("capitals"));
+    let wrong = refused("a = b each R RS\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("`in`"));
+    let wrong = refused("a = b each R in RS with cur = 0\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("capitals"));
+    let wrong = refused("a = b each R in RS with CUR 0\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("`=`"));
 }

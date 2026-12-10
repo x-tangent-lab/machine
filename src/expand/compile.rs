@@ -16,7 +16,7 @@ use crate::{Branch, BranchDep, Call, Does, Flat, Rule, To, WHOLE};
 
 use super::plan::plan_label;
 use super::{
-    Callee, Expanding, ForEachPlan, Inner, Known, Level, Plan, Run, Scope, Then, a_ty,
+    Callee, Expanding, FoldPlan, ForEachPlan, Inner, Known, Level, Plan, Run, Scope, Then, a_ty,
     has_machine_params, literal_value, parameter_name, plain,
 };
 
@@ -237,6 +237,10 @@ impl<'p> Expanding<'p> {
                     let state_name = format!("{prefix}{name}");
                     self.compile_for_each(fe, &state_name, then, within, module, label_place, ends)
                 }
+                Plan::Fold(fold) => {
+                    let state_name = format!("{prefix}{name}");
+                    self.compile_fold(fold, &state_name, then, within, module, label_place, ends)
+                }
                 Plan::Named {
                     explicit: false,
                     plan: inner,
@@ -270,11 +274,14 @@ impl<'p> Expanding<'p> {
                         self.refuse(module, place, "in a sequence, a list side by side is not a success: join it with all or any");
                         continue;
                     }
-                    if matches!(plan, Plan::ForEach(_)) {
+                    if let Plan::ForEach(fe) = &plan {
+                        let kw = if fe.sequential { "each" } else { "for" };
                         self.refuse(
                             module,
                             place,
-                            "in a sequence, a `for` list is not a success: join it with all or any",
+                            format!(
+                                "in a sequence, a `{kw}` list is not a success: join it with all or any"
+                            ),
                         );
                         continue;
                     }
@@ -309,9 +316,15 @@ impl<'p> Expanding<'p> {
                 (then.to(Expr::Known(Val::ok()), ends), Space::default())
             }
             Plan::ForEach(fe) => {
-                let state_name = format!("{prefix}for-{}", fe.item);
+                let kw = if fe.sequential { "each" } else { "for" };
+                let state_name = format!("{prefix}{kw}-{}", fe.item);
                 let for_place = fe.place;
                 self.compile_for_each(fe, &state_name, then, within, module, for_place, ends)
+            }
+            Plan::Fold(fold) => {
+                let state_name = format!("{prefix}{}", fold.state_name);
+                let fold_place = fold.place;
+                self.compile_fold(fold, &state_name, then, within, module, fold_place, ends)
             }
         }
     }
@@ -341,21 +354,47 @@ impl<'p> Expanding<'p> {
         )
     }
 
-    /// Compiles a dynamic `for` comprehension into a `Does::ForEach` state
-    /// body `Flat` and its `[BodySpace]` outcome space.
-    pub(super) fn for_each(
+    #[allow(clippy::too_many_arguments)]
+    fn compile_fold(
         &mut self,
-        fe: ForEachPlan<'p>,
+        fold: FoldPlan<'p>,
+        state_name: &str,
+        then: &Then,
+        within: &[Call],
         module: usize,
         place: Place,
-    ) -> (Does, Space) {
-        let body_name = plan_label(&fe.body).to_owned();
+        ends: &mut BTreeSet<String>,
+    ) -> (To, Space) {
+        let (does, space) = self.fold(fold, module, place);
+        let mut step = plain(does);
+        step.arms = then.arms(ends);
+        step.within = within.to_vec();
+        self.keep(state_name, step, module, place);
+        (
+            To::Enter {
+                state: state_name.to_owned(),
+                binds: Vec::new(),
+            },
+            space,
+        )
+    }
+
+    /// Compiles the body plan of a `for`, `each`, or `each ... with` loop into
+    /// its own `Flat` and outcome space.
+    fn compile_loop_body(
+        &mut self,
+        body: Plan<'p>,
+        item: String,
+        module: usize,
+        place: Place,
+    ) -> (Flat, Space) {
+        let body_name = plan_label(&body).to_owned();
         self.flats.push(BTreeMap::new());
         let mut ends = BTreeSet::new();
         let then = Then::End("^".into());
-        let (start, body_space) = match *fe.body {
+        let (start, body_space) = match body {
             Plan::Side(_) => {
-                let (does, space) = self.parallel(*fe.body, "", module, place);
+                let (does, space) = self.parallel(body, "", module, place);
                 let mut step = plain(does);
                 step.arms = then.arms(&mut ends);
                 self.keep("parallel", step, module, place);
@@ -376,19 +415,64 @@ impl<'p> Expanding<'p> {
         for end in ends {
             self.keep(&end, plain(Does::End {}), module, place);
         }
-        let states = self.flats.pop().expect("a for-each body under way");
+        let states = self.flats.pop().expect("a loop body under way");
+        (
+            Flat {
+                machine: body_name,
+                item: Some(item),
+                start,
+                states,
+            },
+            body_space,
+        )
+    }
+
+    /// Compiles a dynamic `for` or `each` comprehension into a `Does::ForEach`
+    /// state body `Flat` and its `[BodySpace]` outcome space.
+    pub(super) fn for_each(
+        &mut self,
+        fe: ForEachPlan<'p>,
+        module: usize,
+        place: Place,
+    ) -> (Does, Space) {
+        let (body, body_space) = self.compile_loop_body(*fe.body, fe.item, module, place);
         (
             Does::ForEach(Box::new(crate::ForEach {
                 items: fe.items,
                 slot: fe.slot,
-                body: Flat {
-                    machine: body_name,
-                    item: Some(fe.item),
-                    start,
-                    states,
-                },
+                sequential: fe.sequential,
+                body,
             })),
             Space::of(vec![Shape::ListOf(Box::new(body_space))]),
+        )
+    }
+
+    /// Compiles a stateful sequential fold (`each ... with`) into a
+    /// `Does::Fold` state and its `@ok(T) | Rest` outcome space.
+    pub(super) fn fold(
+        &mut self,
+        fold: FoldPlan<'p>,
+        module: usize,
+        place: Place,
+    ) -> (Does, Space) {
+        let (body, body_space) = self.compile_loop_body(*fold.body, fold.item, module, place);
+        let space = self.check_fold_space(
+            &body_space,
+            &fold.init_ty,
+            &fold.acc,
+            fold.module,
+            fold.place,
+            true,
+        );
+        (
+            Does::Fold(Box::new(crate::Fold {
+                items: fold.items,
+                slot: fold.slot,
+                init: fold.init,
+                acc_slot: fold.acc_slot,
+                body,
+            })),
+            space,
         )
     }
 
@@ -1043,6 +1127,7 @@ impl<'p> Expanding<'p> {
                 let (does, space) = match plan {
                     Plan::Side(_) => self.parallel(plan, &step_prefix, module, state.place),
                     Plan::ForEach(fe) => self.for_each(fe, module, state.place),
+                    Plan::Fold(fold) => self.fold(fold, module, state.place),
                     plan => {
                         let (start, space) = self.compile(
                             plan,
@@ -1764,6 +1849,7 @@ fn sibling_key(plan: &Plan<'_>) -> Option<String> {
                 Some(seg)
             }
         }
+        Plan::Fold(fold) => Some(fold.state_name.clone()),
         Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => None,
     }
 }
@@ -1772,6 +1858,7 @@ fn root_segment<'a>(plan: &'a Plan<'_>) -> Option<&'a str> {
     match plan {
         Plan::One(run) => Some(&run.name),
         Plan::Named { name, .. } => Some(name),
+        Plan::Fold(fold) => Some(&fold.state_name),
         Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => None,
     }
 }
@@ -1782,6 +1869,7 @@ fn suffix_leaf(plan: &mut Plan<'_>, suffix: usize) {
             Some(item) => *item = format!("{item}-{suffix}"),
             None => run.name = format!("{}-{suffix}", run.name),
         },
+        Plan::Fold(fold) => fold.state_name = format!("{}-{suffix}", fold.state_name),
         Plan::Named {
             name,
             item,
@@ -1812,6 +1900,7 @@ fn suffix_root(plan: &mut Plan<'_>, suffix: usize) {
     match plan {
         Plan::One(run) => run.name = format!("{}-{suffix}", run.name),
         Plan::Named { name, .. } => *name = format!("{name}-{suffix}"),
+        Plan::Fold(fold) => fold.state_name = format!("{}-{suffix}", fold.state_name),
         _ => {}
     }
 }
@@ -1853,6 +1942,11 @@ fn branch_meta(plan: &Plan<'_>, prefix: &str) -> (String, Option<String>, String
                 )
             }
         }
+        Plan::Fold(fold) => (
+            fold.state_name.clone(),
+            None,
+            format!("{prefix}{}/^", fold.state_name),
+        ),
         Plan::Unit | Plan::Sequence(_) | Plan::Side(_) | Plan::ForEach(_) => {
             unreachable!("anonymous branches are named before compiling")
         }

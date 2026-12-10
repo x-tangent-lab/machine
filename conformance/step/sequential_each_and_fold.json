@@ -1,0 +1,1033 @@
+{
+  "name": "sequential-each-and-fold",
+  "source": "use std: fail-fast\n\nplan -> @ok([Text], [Text]) | @fail(Text)\n  fetch: {\"op\": \"plan\"}\n    @ok(REGIONS: [Text], FILES: [Text]) -> ^@ok(REGIONS, FILES)\n    *                           -> ^@fail(plan)\n\ndeploy(R) -> @ok(Text) | @fail(Text)\n  step: {\"deploy\": \"{{R}}\"}\n    @ok                         -> ^@ok(R)\n    *                           -> ^@fail(R)\n\napply(F, CUR: Number) -> @ok(Number) | @fail(Text)\n  step: {\"file\": \"{{F}}\", \"cur\": \"{{CUR}}\"}\n    @ok(N: Number)              -> ^@ok(N)\n    *                           -> ^@fail(F)\n\ntop -> @ok(Number) | @fail(Text)\n  init: plan\n    @ok(REGIONS, FILES)         -> roll(REGIONS, FILES)\n    @fail(WHY)                  -> ^@fail(WHY)\n  roll(REGIONS: [Text], FILES: [Text]): fail-fast(deploy(R) each R in REGIONS)\n    @ok                         -> fold(FILES)\n    @fail(WHO)                  -> ^@fail(WHO)\n  fold(FILES: [Text]): apply(F, CUR) each F in FILES with CUR = 0\n    @ok(TOTAL)                  -> ^@ok(TOTAL)\n    @fail(WHY)                  -> ^@fail(WHY)\n",
+  "start": "top",
+  "args": {},
+  "flat": {
+    "schema_version": 2,
+    "machine": "top",
+    "start": "init",
+    "states": {
+      "^@fail(WHO)": {
+        "end": {}
+      },
+      "^@fail(WHY)": {
+        "end": {}
+      },
+      "^@ok(TOTAL)": {
+        "end": {}
+      },
+      "fold": {
+        "fold": {
+          "items": {
+            "slot": "fold:FILES"
+          },
+          "slot": "@for:F",
+          "init": {
+            "known": 0
+          },
+          "acc_slot": "@acc:CUR",
+          "body": {
+            "machine": "apply",
+            "item": "F",
+            "start": "apply",
+            "states": {
+              "^": {
+                "end": {}
+              },
+              "apply": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "apply/step"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "apply/step": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "cur",
+                        {
+                          "value": {
+                            "slot": "@acc:CUR"
+                          }
+                        }
+                      ],
+                      [
+                        "file",
+                        {
+                          "value": {
+                            "slot": "@for:F"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok",
+                          "fields": [
+                            {
+                              "bind": {
+                                "name": "N",
+                                "reading": "number"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "written": "@ok(N: Number)",
+                    "to": {
+                      "feed": {
+                        "state": "apply",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "bound": "N"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "apply",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@fail",
+                            "values": [
+                              {
+                                "slot": "@for:F"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "",
+                    "machine": "apply"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": [
+                      "1"
+                    ]
+                  },
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "TOTAL"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(TOTAL)",
+            "to": {
+              "end": {
+                "state": "^@ok(TOTAL)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "TOTAL"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHY"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHY)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHY)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHY"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "init": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "init/plan"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "REGIONS"
+                      }
+                    },
+                    {
+                      "bind": {
+                        "name": "FILES"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(REGIONS, FILES)",
+            "to": {
+              "enter": {
+                "state": "roll",
+                "binds": [
+                  [
+                    "roll:REGIONS",
+                    {
+                      "bound": "REGIONS"
+                    }
+                  ],
+                  [
+                    "roll:FILES",
+                    {
+                      "bound": "FILES"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHY"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHY)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHY)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHY"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "init/plan": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "init/plan/fetch"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "init",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "init/plan/fetch": {
+        "work": {
+          "data": {
+            "object": [
+              [
+                "op",
+                {
+                  "text": [
+                    {
+                      "text": "plan"
+                    }
+                  ]
+                }
+              ]
+            ]
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "REGIONS",
+                        "reading": {
+                          "list": "text"
+                        }
+                      }
+                    },
+                    {
+                      "bind": {
+                        "name": "FILES",
+                        "reading": {
+                          "list": "text"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@ok(REGIONS: [Text], FILES: [Text])",
+            "to": {
+              "feed": {
+                "state": "init/plan",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "REGIONS"
+                      },
+                      {
+                        "bound": "FILES"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "init/plan",
+                "outcome": {
+                  "known": {
+                    "kind": "@fail",
+                    "values": [
+                      "plan"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "init",
+            "machine": "plan"
+          }
+        ],
+        "samples": [
+          {
+            "kind": "@ok",
+            "values": [
+              "[\"x\"]",
+              "[\"x\"]"
+            ]
+          },
+          {
+            "kind": "@ok",
+            "values": []
+          },
+          {
+            "kind": "@fail",
+            "values": []
+          },
+          {
+            "kind": "other",
+            "values": []
+          }
+        ]
+      },
+      "roll": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "roll/fail-fast"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@ok"
+                }
+              }
+            ],
+            "written": "@ok",
+            "to": {
+              "enter": {
+                "state": "fold",
+                "binds": [
+                  [
+                    "fold:FILES",
+                    {
+                      "slot": "roll:FILES"
+                    }
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "outcome": {
+                  "head": "@fail",
+                  "fields": [
+                    {
+                      "bind": {
+                        "name": "WHO"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "written": "@fail(WHO)",
+            "to": {
+              "end": {
+                "state": "^@fail(WHO)",
+                "outcome": {
+                  "outcome": {
+                    "head": "@fail",
+                    "values": [
+                      {
+                        "bound": "WHO"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "roll/fail-fast": {
+        "call": {
+          "start": {
+            "enter": {
+              "state": "roll/fail-fast/run"
+            }
+          }
+        },
+        "arms": [
+          {
+            "patterns": [
+              {
+                "anything": {}
+              }
+            ],
+            "written": "*",
+            "to": {
+              "feed": {
+                "state": "roll",
+                "outcome": {
+                  "bound": "^"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "roll/fail-fast/run": {
+        "for-each": {
+          "items": {
+            "slot": "roll:REGIONS"
+          },
+          "slot": "@for:R",
+          "sequential": true,
+          "body": {
+            "machine": "deploy",
+            "item": "R",
+            "start": "deploy",
+            "states": {
+              "^": {
+                "end": {}
+              },
+              "deploy": {
+                "call": {
+                  "start": {
+                    "enter": {
+                      "state": "deploy/step"
+                    }
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "end": {
+                        "state": "^",
+                        "outcome": {
+                          "bound": "^"
+                        }
+                      }
+                    }
+                  }
+                ]
+              },
+              "deploy/step": {
+                "work": {
+                  "data": {
+                    "object": [
+                      [
+                        "deploy",
+                        {
+                          "value": {
+                            "slot": "@for:R"
+                          }
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "arms": [
+                  {
+                    "patterns": [
+                      {
+                        "outcome": {
+                          "head": "@ok"
+                        }
+                      }
+                    ],
+                    "written": "@ok",
+                    "to": {
+                      "feed": {
+                        "state": "deploy",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@ok",
+                            "values": [
+                              {
+                                "slot": "@for:R"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "patterns": [
+                      {
+                        "anything": {}
+                      }
+                    ],
+                    "written": "*",
+                    "to": {
+                      "feed": {
+                        "state": "deploy",
+                        "outcome": {
+                          "outcome": {
+                            "head": "@fail",
+                            "values": [
+                              {
+                                "slot": "@for:R"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "within": [
+                  {
+                    "state": "",
+                    "machine": "deploy"
+                  }
+                ],
+                "samples": [
+                  {
+                    "kind": "@ok",
+                    "values": []
+                  },
+                  {
+                    "kind": "@fail",
+                    "values": []
+                  },
+                  {
+                    "kind": "other",
+                    "values": []
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "arms": [
+          {
+            "early": true,
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest",
+                    {
+                      "pattern": {
+                        "outcome": {
+                          "head": "@fail",
+                          "bind": "F"
+                        }
+                      }
+                    },
+                    "rest"
+                  ]
+                }
+              }
+            ],
+            "written": "![..., @fail as F, ...]",
+            "to": {
+              "feed": {
+                "state": "roll/fail-fast",
+                "outcome": {
+                  "bound": "F"
+                }
+              }
+            }
+          },
+          {
+            "patterns": [
+              {
+                "list": {
+                  "fields": [
+                    "rest"
+                  ],
+                  "bind": "OKS"
+                }
+              }
+            ],
+            "written": "[...] as OKS",
+            "to": {
+              "feed": {
+                "state": "roll/fail-fast",
+                "outcome": {
+                  "outcome": {
+                    "head": "@ok",
+                    "values": [
+                      {
+                        "bound": "OKS"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "within": [
+          {
+            "state": "roll",
+            "machine": "fail-fast"
+          }
+        ]
+      }
+    }
+  },
+  "traces": [
+    {
+      "name": "empty-lists-end-with-fold-init",
+      "initial_pending": [
+        {
+          "state": "init/plan/fetch",
+          "doing": {
+            "data": {
+              "op": "plan"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "init/plan/fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [],
+              []
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(TOTAL)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "sequential-each-early-exit-skips-remaining",
+      "initial_pending": [
+        {
+          "state": "init/plan/fetch",
+          "doing": {
+            "data": {
+              "op": "plan"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "init/plan/fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [
+                "us",
+                "eu"
+              ],
+              [
+                "f1",
+                "f2"
+              ]
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "roll/fail-fast/run/0/deploy/step",
+              "doing": {
+                "data": {
+                  "deploy": "us"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "roll/fail-fast/run/0/deploy/step",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(WHO)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "us"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "sequential-each-then-fold-full-success",
+      "initial_pending": [
+        {
+          "state": "init/plan/fetch",
+          "doing": {
+            "data": {
+              "op": "plan"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "init/plan/fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [
+                "us",
+                "eu"
+              ],
+              [
+                "f1",
+                "f2"
+              ]
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "roll/fail-fast/run/0/deploy/step",
+              "doing": {
+                "data": {
+                  "deploy": "us"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "roll/fail-fast/run/0/deploy/step",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "roll/fail-fast/run/1/deploy/step",
+              "doing": {
+                "data": {
+                  "deploy": "eu"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "roll/fail-fast/run/1/deploy/step",
+          "outcome": {
+            "kind": "@ok",
+            "values": []
+          },
+          "expect_pending": [
+            {
+              "state": "fold/0/apply/step",
+              "doing": {
+                "data": {
+                  "cur": 0,
+                  "file": "f1"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fold/0/apply/step",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              10
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fold/1/apply/step",
+              "doing": {
+                "data": {
+                  "cur": 10,
+                  "file": "f2"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fold/1/apply/step",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              25
+            ]
+          },
+          "expect_end": {
+            "state": "^@ok(TOTAL)",
+            "outcome": {
+              "kind": "@ok",
+              "values": [
+                25
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "fold-early-stop-on-failure",
+      "initial_pending": [
+        {
+          "state": "init/plan/fetch",
+          "doing": {
+            "data": {
+              "op": "plan"
+            }
+          },
+          "entry": 1
+        }
+      ],
+      "steps": [
+        {
+          "state": "init/plan/fetch",
+          "outcome": {
+            "kind": "@ok",
+            "values": [
+              [],
+              [
+                "f1",
+                "f2"
+              ]
+            ]
+          },
+          "expect_pending": [
+            {
+              "state": "fold/0/apply/step",
+              "doing": {
+                "data": {
+                  "cur": 0,
+                  "file": "f1"
+                }
+              },
+              "entry": 1
+            }
+          ]
+        },
+        {
+          "state": "fold/0/apply/step",
+          "outcome": {
+            "kind": "@fail",
+            "values": []
+          },
+          "expect_end": {
+            "state": "^@fail(WHY)",
+            "outcome": {
+              "kind": "@fail",
+              "values": [
+                "f1"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

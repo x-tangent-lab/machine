@@ -19,8 +19,8 @@ use crate::types::{
 use crate::value::{Expr, Pat, Val};
 
 use super::{
-    Callee, Expanding, ForEachPlan, Given, Inner, Known, Level, Plan, Run, Scope, SideItem, Taken,
-    Then, a_ty, has_machine_params, parameter_name,
+    Callee, Expanding, FoldPlan, ForEachPlan, Given, Inner, Known, Level, Plan, Run, Scope,
+    SideItem, Taken, Then, a_ty, has_machine_params, parameter_name,
 };
 
 impl<'p> Expanding<'p> {
@@ -269,11 +269,16 @@ impl<'p> Expanding<'p> {
                             "in a sequence, a list side by side is not a success: join it with all or any",
                         );
                     }
-                    if plans.iter().any(|plan| matches!(plan, Plan::ForEach(_))) {
+                    if let Some(Plan::ForEach(fe)) =
+                        plans.iter().find(|plan| matches!(plan, Plan::ForEach(_)))
+                    {
+                        let kw = if fe.sequential { "each" } else { "for" };
                         self.refuse(
                             module,
                             place,
-                            "in a sequence, a `for` list is not a success: join it with all or any",
+                            format!(
+                                "in a sequence, a `{kw}` list is not a success: join it with all or any"
+                            ),
                         );
                     }
                 }
@@ -284,61 +289,66 @@ impl<'p> Expanding<'p> {
                 item,
                 list,
                 place: for_place,
+            } => self.plan_each_loop(body, item, list, false, scope, module, *for_place),
+            Term::Each {
+                body,
+                item,
+                list,
+                with: None,
+                place: each_place,
+            } => self.plan_each_loop(body, item, list, true, scope, module, *each_place),
+            Term::Each {
+                body,
+                item,
+                list,
+                with: Some((acc, init)),
+                place: each_place,
             } => {
-                let (items, elem_ty) = match self.value(list, scope, *for_place) {
-                    Some(known) => match known.ty {
-                        Ty::List(elem) => (known.expr, *elem),
-                        Ty::Out(ref space) if space.is_list() => {
-                            let mut elem = Space::default();
-                            for shape in &space.0 {
-                                match shape {
-                                    Shape::ListOf(each) => elem.extend((**each).clone()),
-                                    Shape::List { elements, .. } => {
-                                        for each in elements {
-                                            elem.extend(each.clone());
-                                        }
-                                    }
-                                    Shape::Var { bound, .. } => {
-                                        for inner in &bound.0 {
-                                            if let Shape::ListOf(each) = inner {
-                                                elem.extend((**each).clone());
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            (known.expr, Ty::Out(elem))
-                        }
-                        Ty::Any => (known.expr, Ty::Any),
-                        other => {
-                            let shown = shown_term(list);
-                            self.refuse(
-                                module,
-                                *for_place,
-                                format!("{shown} is {}, and `for` needs a list", a_ty(&other)),
-                            );
-                            (known.expr, Ty::Any)
-                        }
-                    },
+                let (items, elem_ty) =
+                    self.plan_list_expr(list, scope, module, *each_place, "each");
+                let (init_expr, init_ty) = match self.value(init, scope, *each_place) {
+                    Some(known) => (known.expr, known.ty),
                     None => (Expr::Missing("?".into()), Ty::Any),
                 };
-                self.value_name(module, *for_place, item);
+                self.value_name(module, *each_place, item);
                 if scope.values.contains_key(item) {
                     self.refuse(
                         module,
-                        *for_place,
+                        *each_place,
                         format!(
                             "{item} is already a value that {} sees: values never change, so a name is taken once",
                             scope.owner
                         ),
                     );
                 }
+                self.value_name(module, *each_place, acc);
+                if acc == item {
+                    self.refuse(
+                        module,
+                        *each_place,
+                        format!("{acc} cannot be both the item and the accumulator in `each`"),
+                    );
+                } else if scope.values.contains_key(acc) {
+                    self.refuse(
+                        module,
+                        *each_place,
+                        format!(
+                            "{acc} is already a value that {} sees: values never change, so a name is taken once",
+                            scope.owner
+                        ),
+                    );
+                }
                 let slot = format!("@for:{item}");
-                let origin = (
+                let acc_slot = format!("@acc:{acc}");
+                let item_origin = (
                     module,
-                    format!("{}:for@{}", scope.owner, for_place.line),
+                    format!("{}:each@{}", scope.owner, each_place.line),
                     item.clone(),
+                );
+                let acc_origin = (
+                    module,
+                    format!("{}:with@{}", scope.owner, each_place.line),
+                    acc.clone(),
                 );
                 let mut body_scope = scope.clone();
                 body_scope.values.insert(
@@ -346,32 +356,62 @@ impl<'p> Expanding<'p> {
                     Known {
                         expr: Expr::Slot(slot.clone()),
                         ty: elem_ty,
-                        origin: Some(origin.clone()),
+                        origin: Some(item_origin.clone()),
                     },
                 );
-                let was_used = self.used.remove(&origin);
-                let wrong_before = self.wrong.len();
-                let planned_body = self.plan(body, &body_scope, module, *for_place);
-                let used = self.used.remove(&origin);
-                if was_used {
-                    self.used.insert(origin);
-                }
-                if !used && self.wrong.len() == wrong_before {
-                    self.refuse(
-                        module,
-                        *for_place,
-                        format!(
-                            "{item} in `for {item} in {}` is never used",
-                            shown_term(list)
-                        ),
+                if acc != item {
+                    body_scope.values.insert(
+                        acc.clone(),
+                        Known {
+                            expr: Expr::Slot(acc_slot.clone()),
+                            ty: init_ty.clone(),
+                            origin: Some(acc_origin.clone()),
+                        },
                     );
                 }
-                Plan::ForEach(ForEachPlan {
+                let item_was_used = self.used.remove(&item_origin);
+                let acc_was_used = self.used.remove(&acc_origin);
+                let wrong_before = self.wrong.len();
+                let planned_body = self.plan(body, &body_scope, module, *each_place);
+                let item_used = self.used.remove(&item_origin);
+                let acc_used = self.used.remove(&acc_origin);
+                if item_was_used {
+                    self.used.insert(item_origin);
+                }
+                if acc_was_used {
+                    self.used.insert(acc_origin);
+                }
+                if self.wrong.len() == wrong_before {
+                    if !item_used {
+                        self.refuse(
+                            module,
+                            *each_place,
+                            format!(
+                                "{item} in `each {item} in {}` is never used",
+                                shown_term(list)
+                            ),
+                        );
+                    }
+                    if !acc_used {
+                        self.refuse(
+                            module,
+                            *each_place,
+                            format!("{acc} in `with {acc} = {}` is never used", shown_term(init)),
+                        );
+                    }
+                }
+                Plan::Fold(FoldPlan {
                     items,
                     slot,
                     item: item.clone(),
+                    init: init_expr,
+                    acc_slot,
+                    acc: acc.clone(),
+                    init_ty,
+                    state_name: format!("each-{item}"),
                     body: Box::new(planned_body),
-                    place: *for_place,
+                    module,
+                    place: *each_place,
                 })
             }
             Term::Labeled {
@@ -421,6 +461,123 @@ impl<'p> Expanding<'p> {
                 Plan::Unit
             }
         }
+    }
+
+    /// Resolves the list expression of a `for` or `each` loop into its runtime
+    /// expression and element type.
+    fn plan_list_expr(
+        &mut self,
+        list: &Term,
+        scope: &Scope<'p>,
+        module: usize,
+        place: Place,
+        kw: &str,
+    ) -> (Expr, Ty) {
+        match self.value(list, scope, place) {
+            Some(known) => match known.ty {
+                Ty::List(elem) => (known.expr, *elem),
+                Ty::Out(ref space) if space.is_list() => {
+                    let mut elem = Space::default();
+                    for shape in &space.0 {
+                        match shape {
+                            Shape::ListOf(each) => elem.extend((**each).clone()),
+                            Shape::List { elements, .. } => {
+                                for each in elements {
+                                    elem.extend(each.clone());
+                                }
+                            }
+                            Shape::Var { bound, .. } => {
+                                for inner in &bound.0 {
+                                    if let Shape::ListOf(each) = inner {
+                                        elem.extend((**each).clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (known.expr, Ty::Out(elem))
+                }
+                Ty::Any => (known.expr, Ty::Any),
+                other => {
+                    let shown = shown_term(list);
+                    self.refuse(
+                        module,
+                        place,
+                        format!("{shown} is {}, and `{kw}` needs a list", a_ty(&other)),
+                    );
+                    (known.expr, Ty::Any)
+                }
+            },
+            None => (Expr::Missing("?".into()), Ty::Any),
+        }
+    }
+
+    /// Plans a list-returning `for` (parallel) or `each` (sequential) loop.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_each_loop(
+        &mut self,
+        body: &'p Term,
+        item: &str,
+        list: &Term,
+        sequential: bool,
+        scope: &Scope<'p>,
+        module: usize,
+        place: Place,
+    ) -> Plan<'p> {
+        let kw = if sequential { "each" } else { "for" };
+        let (items, elem_ty) = self.plan_list_expr(list, scope, module, place, kw);
+        self.value_name(module, place, item);
+        if scope.values.contains_key(item) {
+            self.refuse(
+                module,
+                place,
+                format!(
+                    "{item} is already a value that {} sees: values never change, so a name is taken once",
+                    scope.owner
+                ),
+            );
+        }
+        let slot = format!("@for:{item}");
+        let origin = (
+            module,
+            format!("{}:{kw}@{}", scope.owner, place.line),
+            item.to_owned(),
+        );
+        let mut body_scope = scope.clone();
+        body_scope.values.insert(
+            item.to_owned(),
+            Known {
+                expr: Expr::Slot(slot.clone()),
+                ty: elem_ty,
+                origin: Some(origin.clone()),
+            },
+        );
+        let was_used = self.used.remove(&origin);
+        let wrong_before = self.wrong.len();
+        let planned_body = self.plan(body, &body_scope, module, place);
+        let used = self.used.remove(&origin);
+        if was_used {
+            self.used.insert(origin);
+        }
+        if !used && self.wrong.len() == wrong_before {
+            self.refuse(
+                module,
+                place,
+                format!(
+                    "{item} in `{kw} {item} in {}` is never used",
+                    shown_term(list)
+                ),
+            );
+        }
+        Plan::ForEach(ForEachPlan {
+            items,
+            slot,
+            item: item.to_owned(),
+            sequential,
+            body: Box::new(planned_body),
+            place,
+        })
     }
 
     /// Plans a call, by the name of what it calls.
@@ -953,6 +1110,16 @@ impl<'p> Expanding<'p> {
                     });
                     Plan::ForEach(fe)
                 }
+                Plan::Fold(mut fold) => {
+                    fold.body = Box::new(Plan::Named {
+                        name: called.to_owned(),
+                        item,
+                        explicit: false,
+                        place,
+                        plan: fold.body,
+                    });
+                    Plan::Fold(fold)
+                }
                 plan => Plan::Named {
                     name: called.to_owned(),
                     item,
@@ -1414,6 +1581,17 @@ impl<'p> Expanding<'p> {
                 let each = self.plan_space(&fe.body);
                 Space::of(vec![Shape::ListOf(Box::new(each))])
             }
+            Plan::Fold(fold) => {
+                let body_space = self.plan_space(&fold.body);
+                self.check_fold_space(
+                    &body_space,
+                    &fold.init_ty,
+                    &fold.acc,
+                    fold.module,
+                    fold.place,
+                    self.modular,
+                )
+            }
             Plan::Sequence(plans) => {
                 let mut space = Space::default();
                 for (index, plan) in plans.iter().enumerate() {
@@ -1863,6 +2041,114 @@ impl<'p> Expanding<'p> {
         }
     }
 
+    /// Validates a fold body's outcome space against the accumulator's type:
+    /// every `@ok` shape must carry one value fitting `init_ty`, at least one
+    /// `@ok` shape must be reachable, and the fold's outcome space is
+    /// `@ok(init_ty) | rest`.
+    pub(super) fn check_fold_space(
+        &mut self,
+        body_space: &Space,
+        init_ty: &Ty,
+        acc: &str,
+        module: usize,
+        place: Place,
+        report: bool,
+    ) -> Space {
+        let ok_shape = Space::outcome(Head::Ok, vec![FieldTy::Ty(init_ty.clone())]);
+        let expected_ok = Space::of(vec![ok_shape.clone()]);
+        let mut out = expected_ok.clone();
+        let mut saw_ok = false;
+        let mut refused_body = false;
+        let ok_pat = Pat::Outcome {
+            head: Head::Ok,
+            fields: None,
+            bind: None,
+        };
+        for shape in &body_space.0 {
+            match shape {
+                Shape::Outcome { head: Head::Ok, .. } => {
+                    saw_ok = true;
+                    if !Space::of(vec![shape.clone()]).fits(&expected_ok) {
+                        if report {
+                            self.refuse(
+                                module,
+                                place,
+                                format!(
+                                    "body of `each ... with {acc}` can end with {shape}, and {acc} needs {ok_shape}"
+                                ),
+                            );
+                        }
+                        refused_body = true;
+                    }
+                }
+                Shape::Outcome { .. } => {
+                    out.add(shape.clone());
+                }
+                Shape::Anything => {
+                    if report {
+                        self.refuse(
+                            module,
+                            place,
+                            format!(
+                                "body of `each ... with {acc}` can end with anything, and {acc} needs {ok_shape}"
+                            ),
+                        );
+                    }
+                    refused_body = true;
+                }
+                Shape::List { .. } | Shape::ListOf(_) => {
+                    if report {
+                        self.refuse(
+                            module,
+                            place,
+                            format!(
+                                "body of `each ... with {acc}` ends with a list, and {acc} needs {ok_shape}"
+                            ),
+                        );
+                    }
+                    refused_body = true;
+                }
+                Shape::Var { name, bound } => {
+                    if bound.may(&ok_pat) {
+                        saw_ok = true;
+                        let empty = BTreeMap::new();
+                        let ok_part = bound.meet_typed(&TypedPat {
+                            pat: &ok_pat,
+                            types: &empty,
+                        });
+                        if !ok_part.fits(&expected_ok) {
+                            if report {
+                                self.refuse(
+                                    module,
+                                    place,
+                                    format!(
+                                        "body of `each ... with {acc}` can end with {shape}, and {acc} needs {ok_shape}"
+                                    ),
+                                );
+                            }
+                            refused_body = true;
+                        }
+                    }
+                    let rest = bound.minus(&ok_pat);
+                    if !rest.is_empty() {
+                        out.add(Shape::Var {
+                            name: name.clone(),
+                            bound: Box::new(rest),
+                        });
+                    }
+                }
+            }
+        }
+        if !saw_ok && !refused_body && !body_space.is_empty() && report {
+            self.refuse(
+                module,
+                place,
+                format!("body of `each ... with {acc}` never ends with {ok_shape}"),
+            );
+        }
+        out
+    }
+
     /// Validates DAG edge pattern reachability, non-redundancy, and branch
     /// startability (including diamond consistency), returning the DAG list's
     /// outcome `Space`.
@@ -2060,7 +2346,9 @@ fn term_uses_machine_param(term: &Term, machines: &BTreeMap<String, Taken<'_>>) 
         Term::Labeled { term, .. } | Term::After { term, .. } => {
             term_uses_machine_param(term, machines)
         }
-        Term::ForEach { body, .. } => term_uses_machine_param(body, machines),
+        Term::ForEach { body, .. } | Term::Each { body, .. } => {
+            term_uses_machine_param(body, machines)
+        }
         Term::Name {
             module,
             name,
@@ -2170,6 +2458,7 @@ pub(super) fn plan_label<'a>(plan: &'a Plan<'_>) -> &'a str {
         Plan::Named { name, .. } => name,
         Plan::Side(_) => "&",
         Plan::ForEach(fe) => plan_label(&fe.body),
+        Plan::Fold(fold) => plan_label(&fold.body),
         Plan::Sequence(plans) => plans.first().map_or("()", plan_label),
     }
 }
@@ -2179,6 +2468,7 @@ fn plan_origin(plan: &Plan<'_>) -> (usize, Place) {
         Plan::One(run) => (run.module, run.place),
         Plan::Named { plan, place, .. } => (plan_origin(plan).0, *place),
         Plan::ForEach(fe) => (plan_origin(&fe.body).0, fe.place),
+        Plan::Fold(fold) => (fold.module, fold.place),
         Plan::Sequence(plans) => plans.first().map_or((0, Place::default()), plan_origin),
         Plan::Side(items) => items
             .first()

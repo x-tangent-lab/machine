@@ -292,6 +292,16 @@ pub enum Term {
         list: Box<Term>,
         place: Place,
     },
+    /// `deploy(R) each R in REGIONS` (sequential dynamic iteration ending with
+    /// `[Out]`) or `apply(F, CUR) each F in FILES with CUR = BASE` (stateful
+    /// sequential fold ending with `@ok(T) | Rest`).
+    Each {
+        body: Box<Term>,
+        item: String,
+        list: Box<Term>,
+        with: Option<(String, Box<Term>)>,
+        place: Place,
+    },
     /// `PR`, `PR.number`: a value, or one of its fields.
     Value {
         name: String,

@@ -417,11 +417,16 @@ impl<'de> Deserialize<'de> for Branch {
 
 /// Dynamic parallel fan-out: evaluates `items` at runtime to a list, binds
 /// each element into `slot`, and runs `body` once per element side by side.
+/// Dynamic fan-out or sequential iteration: evaluates `items` at runtime to a
+/// list, binds each element into `slot`, and runs `body` once per element
+/// (side by side when `sequential` is `false`, or one at a time in list order
+/// when `sequential` is `true`).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ForEach {
     pub items: Expr,
     pub slot: String,
+    pub sequential: bool,
     pub body: Flat,
 }
 
@@ -438,6 +443,8 @@ struct FlatBody {
 struct ForEachWire {
     items: Expr,
     slot: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    sequential: bool,
     body: FlatBody,
 }
 
@@ -446,6 +453,7 @@ impl Serialize for ForEach {
         ForEachWire {
             items: self.items.clone(),
             slot: self.slot.clone(),
+            sequential: self.sequential,
             body: FlatBody {
                 machine: self.body.machine.clone(),
                 item: self.body.item.clone(),
@@ -463,6 +471,68 @@ impl<'de> Deserialize<'de> for ForEach {
         Ok(ForEach {
             items: wire.items,
             slot: wire.slot,
+            sequential: wire.sequential,
+            body: Flat {
+                machine: wire.body.machine,
+                item: wire.body.item,
+                start: wire.body.start,
+                states: wire.body.states,
+            },
+        })
+    }
+}
+
+/// Stateful sequential fold: evaluates `items` to a list and `init` to the
+/// initial accumulator, then runs `body` once per element in list order,
+/// binding each element to `slot` and the current accumulator to `acc_slot`.
+/// `@ok(NEXT)` advances the accumulator; any non-`@ok` outcome ends the fold
+/// immediately with that outcome; completing all elements (or an empty list)
+/// ends with `@ok(ACC)`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Fold {
+    pub items: Expr,
+    pub slot: String,
+    pub init: Expr,
+    pub acc_slot: String,
+    pub body: Flat,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FoldWire {
+    items: Expr,
+    slot: String,
+    init: Expr,
+    acc_slot: String,
+    body: FlatBody,
+}
+
+impl Serialize for Fold {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FoldWire {
+            items: self.items.clone(),
+            slot: self.slot.clone(),
+            init: self.init.clone(),
+            acc_slot: self.acc_slot.clone(),
+            body: FlatBody {
+                machine: self.body.machine.clone(),
+                item: self.body.item.clone(),
+                start: self.body.start.clone(),
+                states: self.body.states.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Fold {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Fold, D::Error> {
+        let wire = FoldWire::deserialize(deserializer)?;
+        Ok(Fold {
+            items: wire.items,
+            slot: wire.slot,
+            init: wire.init,
+            acc_slot: wire.acc_slot,
             body: Flat {
                 machine: wire.body.machine,
                 item: wire.body.item,
@@ -561,10 +631,15 @@ pub enum Does {
     /// static dependencies on earlier branches. The state ends with the list
     /// of their outcomes once every branch has ended or been blocked.
     Parallel(Vec<Branch>),
-    /// Dynamic fan-out: runs one flat machine once per element of a runtime
-    /// list, side by side, ending with the list of their outcomes in element
-    /// order (or `[]` when the list is empty).
+    /// Dynamic fan-out or sequential iteration: runs one flat machine once per
+    /// element of a runtime list, side by side (`sequential = false`) or in
+    /// order (`sequential = true`), ending with the list of their outcomes in
+    /// element order (or `[]` when the list is empty).
     ForEach(Box<ForEach>),
+    /// Stateful sequential fold: runs one flat machine once per element of a
+    /// runtime list in order while threading an accumulator value (`@ok(NEXT)`
+    /// advances the accumulator; any non-`@ok` outcome stops early).
+    Fold(Box<Fold>),
     /// A call, a sequence or `()`: it starts this, and takes the outcome
     /// that the end of what it started gives it.
     Call {
@@ -865,6 +940,7 @@ impl Flat {
                     branches.iter().find_map(|branch| branch.flat.unrunnable())
                 }
                 Does::ForEach(for_each) => for_each.body.unrunnable(),
+                Does::Fold(fold) => fold.body.unrunnable(),
                 _ => None,
             }
         })
@@ -886,6 +962,7 @@ impl Flat {
                         .flat_map(|branch| branch.flat.shell_check()),
                 ),
                 Does::ForEach(for_each) => wrong.extend(for_each.body.shell_check()),
+                Does::Fold(fold) => wrong.extend(fold.body.shell_check()),
                 _ => {}
             }
         }
@@ -969,6 +1046,13 @@ impl Flat {
                     }
                 }
             }
+            Does::Fold(fold) => {
+                for state in &position.branches {
+                    if let BranchState::Active(branch_pos) = state {
+                        fold.body.validate_position(branch_pos)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1000,6 +1084,25 @@ impl Flat {
                         let prefix = format!("{state}/{index}/");
                         for_each
                             .body
+                            .tasks(branch_position)
+                            .into_iter()
+                            .map(move |mut task| {
+                                task.state = format!("{prefix}{}", task.state);
+                                task
+                            })
+                            .collect()
+                    }
+                    BranchState::Pending | BranchState::Blocked => Vec::new(),
+                })
+                .collect(),
+            Does::Fold(fold) => position
+                .branches
+                .iter()
+                .enumerate()
+                .flat_map(|(index, branch_state)| match branch_state {
+                    BranchState::Active(branch_position) => {
+                        let prefix = format!("{state}/{index}/");
+                        fold.body
                             .tasks(branch_position)
                             .into_iter()
                             .map(move |mut task| {
@@ -1072,6 +1175,15 @@ impl Flat {
                             chain,
                             keys,
                         );
+                    }
+                }
+            }
+            Does::Fold(fold) => {
+                for (index, state) in position.branches.iter().enumerate() {
+                    if let BranchState::Active(branch_position) = state {
+                        let branch_prefix = format!("{prefix}{}/{index}/", position.state);
+                        fold.body
+                            .collect_task_keys(branch_position, &branch_prefix, chain, keys);
                     }
                 }
             }
@@ -1179,6 +1291,24 @@ impl Flat {
                 let mut position = position.clone();
                 position.branches[index] = BranchState::Active(moved);
                 let here = position.state.clone();
+                if for_each.sequential {
+                    let none = Bindings::new();
+                    let list = for_each.items.eval(&Scope {
+                        slots: &position.slots,
+                        bound: &none,
+                    });
+                    let Val::List(elements) = list else {
+                        return Err(Refused {
+                            state: here,
+                            outcome: list.to_string(),
+                        });
+                    };
+                    return self
+                        .settle_sequential_for_each(
+                            for_each, &elements, position, &here, &mut moves,
+                        )
+                        .map(Some);
+                }
                 match self.joined(&position) {
                     Some(list) => self
                         .feed(position, &here, list, &mut moves, false)
@@ -1197,6 +1327,47 @@ impl Flat {
                         }
                     }
                 }
+            }
+            Does::Fold(fold) => {
+                let Some(rest) = state
+                    .strip_prefix(&position.state)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                else {
+                    return Ok(None);
+                };
+                let Some((index_str, inner_state)) = rest.split_once('/') else {
+                    return Ok(None);
+                };
+                let Ok(index) = index_str.parse::<usize>() else {
+                    return Ok(None);
+                };
+                let Some(BranchState::Active(branch_position)) = position.branches.get(index)
+                else {
+                    return Ok(None);
+                };
+                let Some(moved) = fold.body.advance(branch_position, inner_state, outcome)? else {
+                    return Ok(None);
+                };
+                let mut position = position.clone();
+                position.branches[index] = BranchState::Active(moved);
+                let here = position.state.clone();
+                let none = Bindings::new();
+                let list = fold.items.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                let Val::List(elements) = list else {
+                    return Err(Refused {
+                        state: here,
+                        outcome: list.to_string(),
+                    });
+                };
+                let init_val = fold.init.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                self.settle_fold(fold, &elements, init_val, position, &here, &mut moves)
+                    .map(Some)
             }
             Does::Work(_) | Does::Wait(_) if position.state == state => self
                 .feed(position.clone(), state, outcome.clone(), &mut moves, false)
@@ -1472,6 +1643,11 @@ impl Flat {
                     position.branches.clear();
                     return self.feed(position, state, Val::List(Vec::new()), moves, false);
                 }
+                if for_each.sequential {
+                    position.branches = vec![BranchState::Pending; elements.len()];
+                    return self
+                        .settle_sequential_for_each(for_each, &elements, position, state, moves);
+                }
                 let mut branches = Vec::with_capacity(elements.len());
                 for element in elements {
                     let mut branch_slots = position.slots.clone();
@@ -1496,7 +1672,173 @@ impl Flat {
                     }
                 }
             }
+            Does::Fold(fold) => {
+                if exploring {
+                    position.branches.clear();
+                    return Ok(position);
+                }
+                let none = Bindings::new();
+                let list = fold.items.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                let Val::List(elements) = list else {
+                    return Err(Refused {
+                        state: state.to_owned(),
+                        outcome: list.to_string(),
+                    });
+                };
+                let init_val = fold.init.eval(&Scope {
+                    slots: &position.slots,
+                    bound: &none,
+                });
+                if elements.is_empty() {
+                    position.branches.clear();
+                    return self.feed(
+                        position,
+                        state,
+                        Val::outcome(syntax::Head::Ok, vec![init_val]),
+                        moves,
+                        false,
+                    );
+                }
+                position.branches = vec![BranchState::Pending; elements.len()];
+                self.settle_fold(fold, &elements, init_val, position, state, moves)
+            }
             Does::Work(_) | Does::Wait(_) | Does::Open {} | Does::End {} => Ok(position),
+        }
+    }
+
+    /// Advances a sequential `ForEach` one element at a time: checks early
+    /// (`!`) arms after each finished element, joins when all elements finish,
+    /// or starts the next `Pending` element.
+    fn settle_sequential_for_each(
+        &self,
+        for_each: &ForEach,
+        elements: &[Val],
+        mut position: Position,
+        state: &str,
+        moves: &mut usize,
+    ) -> Result<Position, Refused> {
+        loop {
+            if let Some(list) = self.joined(&position) {
+                position.branches.clear();
+                return self.feed(position, state, list, moves, false);
+            }
+            let partial: Vec<Option<Val>> =
+                position.branches.iter().map(BranchState::outcome).collect();
+            if let Some((_, arm, bound)) = self.early_match_partial(state, &partial) {
+                let to = arm.to.clone();
+                position.state = state.to_owned();
+                position.branches.clear();
+                return self.follow(position, &to, &bound, moves, false);
+            }
+            if position
+                .branches
+                .iter()
+                .any(|b| matches!(b, BranchState::Active(p) if p.ended.is_none()))
+            {
+                return Ok(position);
+            }
+            let Some(next_idx) = position
+                .branches
+                .iter()
+                .position(|b| matches!(b, BranchState::Pending))
+            else {
+                return Ok(position);
+            };
+            *moves += 1;
+            if *moves > MOVES {
+                return Err(Refused {
+                    state: state.to_owned(),
+                    outcome: "too many internal moves".into(),
+                });
+            }
+            let Some(element) = elements.get(next_idx).cloned() else {
+                return Err(Refused {
+                    state: state.to_owned(),
+                    outcome: "list length changed during sequential iteration".into(),
+                });
+            };
+            let mut branch_slots = position.slots.clone();
+            branch_slots.insert(for_each.slot.clone(), element);
+            let started = for_each.body.start_with(branch_slots, false)?;
+            position.branches[next_idx] = BranchState::Active(started);
+        }
+    }
+
+    /// Advances a stateful `Fold` one element at a time: `@ok(NEXT)` advances
+    /// the accumulator into the next element, any other outcome ends the fold
+    /// immediately with that outcome, and completing the last element ends
+    /// with `@ok(FINAL)`.
+    fn settle_fold(
+        &self,
+        fold: &Fold,
+        elements: &[Val],
+        init_val: Val,
+        mut position: Position,
+        state: &str,
+        moves: &mut usize,
+    ) -> Result<Position, Refused> {
+        loop {
+            let last_active =
+                position
+                    .branches
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, b)| match b {
+                        BranchState::Active(p) => Some((i, p)),
+                        _ => None,
+                    });
+            let (next_idx, acc) = match last_active {
+                None => (0, init_val.clone()),
+                Some((_, p)) if p.ended.is_none() => return Ok(position),
+                Some((idx, p)) => {
+                    let outcome = p.ended.clone().unwrap_or_else(Val::fail);
+                    match outcome {
+                        Val::Outcome {
+                            head: syntax::Head::Ok,
+                            mut values,
+                        } if values.len() == 1 => {
+                            let next_acc = values.pop().unwrap_or_else(Val::ok);
+                            if idx + 1 >= position.branches.len() {
+                                position.branches.clear();
+                                return self.feed(
+                                    position,
+                                    state,
+                                    Val::outcome(syntax::Head::Ok, vec![next_acc]),
+                                    moves,
+                                    false,
+                                );
+                            }
+                            (idx + 1, next_acc)
+                        }
+                        other => {
+                            position.branches.clear();
+                            return self.feed(position, state, other, moves, false);
+                        }
+                    }
+                }
+            };
+            *moves += 1;
+            if *moves > MOVES {
+                return Err(Refused {
+                    state: state.to_owned(),
+                    outcome: "too many internal moves".into(),
+                });
+            }
+            let Some(element) = elements.get(next_idx).cloned() else {
+                return Err(Refused {
+                    state: state.to_owned(),
+                    outcome: "list length changed during fold".into(),
+                });
+            };
+            let mut branch_slots = position.slots.clone();
+            branch_slots.insert(fold.slot.clone(), element);
+            branch_slots.insert(fold.acc_slot.clone(), acc);
+            let started = fold.body.start_with(branch_slots, false)?;
+            position.branches[next_idx] = BranchState::Active(started);
         }
     }
 
