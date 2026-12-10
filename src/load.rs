@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::parse::{self, Error as ParseError};
 use crate::syntax::{
-    Argument, Body, Definition, Ending, MachineDefinition, Module, ModulePath, Parameter, Pattern,
-    PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
+    Argument, Body, Definition, Dep, Ending, MachineDefinition, Module, ModulePath, Parameter,
+    Pattern, PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
 };
 
 /// The standard library, which ships with the command.
@@ -683,7 +683,11 @@ fn term_names(term: &Term, used: &mut BTreeSet<String>) {
         Term::Side(each) | Term::Sequence(each) => {
             each.iter().for_each(|term| term_names(term, used))
         }
-        Term::Labeled { term, .. } | Term::After { term, .. } => term_names(term, used),
+        Term::Labeled { term, .. } => term_names(term, used),
+        Term::After { term, after, .. } => {
+            term_names(term, used);
+            dep_names(after, used);
+        }
         Term::ForEach { body, list, .. } => {
             term_names(body, used);
             term_names(list, used);
@@ -706,6 +710,13 @@ fn term_names(term: &Term, used: &mut BTreeSet<String>) {
                 .for_each(|argument| argument_names(argument, used));
         }
         Term::Unit | Term::Item { .. } | Term::Value { .. } | Term::Text(_) | Term::Number(_) => {}
+    }
+}
+
+fn dep_names(dep: &Dep, used: &mut BTreeSet<String>) {
+    match dep {
+        Dep::Branch { when, .. } => when.iter().for_each(|p| pattern_names(p, used)),
+        Dep::All(items) | Dep::Any(items) => items.iter().for_each(|d| dep_names(d, used)),
     }
 }
 
