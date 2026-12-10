@@ -5683,3 +5683,110 @@ bad(MODE) -> @ok
             .any(|d| d.message.contains("go round for ever"))
     );
 }
+
+#[test]
+fn large_chained_and_dense_diamond_dags_check_and_flatten_cleanly() {
+    // 1. 160-branch chained DAG (`s0 & s1 < s0 & ... & s159 < s158`).
+    let mut chain_lines = vec!["use std: all".to_owned()];
+    for i in 0..160 {
+        chain_lines.push(format!("s{i} = $ true"));
+    }
+    let chain_branches: Vec<String> = (0..160)
+        .map(|i| {
+            if i == 0 {
+                "s0".into()
+            } else {
+                format!("s{i} < s{}", i - 1)
+            }
+        })
+        .collect();
+    chain_lines.push(format!("check = all({})", chain_branches.join(" & ")));
+    let chain_src = chain_lines.join("\n") + "\n";
+    let chain_program = Program::of(machine::parse(&chain_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(
+        chain_program
+            .check(Some("check"), &BTreeMap::new())
+            .is_empty()
+    );
+    let chain_flat = chain_program
+        .flatten(Some("check"), &BTreeMap::new())
+        .unwrap();
+    assert!(chain_flat.check().is_empty());
+    let chain_branches_compiled = chain_flat
+        .states()
+        .values()
+        .find_map(|step| match &step.does {
+            Does::Parallel(branches) => Some(branches.len()),
+            _ => None,
+        });
+    assert_eq!(chain_branches_compiled, Some(160));
+
+    // 2. 168-branch dense-diamond DAG with value-passing `|` gates.
+    let mut diamond_lines = vec![
+        "run-all<Out>(jobs: [Out]) -> @ok | @fail(failed)".to_owned(),
+        "  run: jobs".to_owned(),
+        "    [..., @fail(*, ...), ...]  -> ^@fail(failed)".to_owned(),
+        "    [...]                      -> ^@ok".to_owned(),
+        "leaf -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)".to_owned(),
+        "  guard: $ true".to_owned(),
+        "    @fail(1, *, *)  -> ^skipped".to_owned(),
+        "    @ok             -> work".to_owned(),
+        "    @fail as F      -> ^F".to_owned(),
+        "  work: $ true".to_owned(),
+        "    @ok as O        -> ^O".to_owned(),
+        "    @fail as F      -> ^F".to_owned(),
+        "mid1(G0: @ok(...) | skipped) -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)"
+            .to_owned(),
+        "  g0: match G0".to_owned(),
+        "    skipped         -> ^skipped".to_owned(),
+        "    @ok             -> work".to_owned(),
+        "  work: $ true".to_owned(),
+        "    @ok as O        -> ^O".to_owned(),
+        "    @fail as F      -> ^F".to_owned(),
+        "mid2(G0: @ok(...) | skipped, G1: @ok(...) | skipped) -> @ok(Text, Text) | skipped | @fail(Number, Text, Text)"
+            .to_owned(),
+        "  g0: match G0".to_owned(),
+        "    skipped         -> ^skipped".to_owned(),
+        "    @ok             -> g1".to_owned(),
+        "  g1: match G1".to_owned(),
+        "    skipped         -> ^skipped".to_owned(),
+        "    @ok             -> work".to_owned(),
+        "  work: $ true".to_owned(),
+        "    @ok as O        -> ^O".to_owned(),
+        "    @fail as F      -> ^F".to_owned(),
+    ];
+    let mut diamond_branches = vec!["p0: leaf".to_owned()];
+    for i in 1..168usize {
+        if i < 3 {
+            diamond_branches.push(format!("p{i}: mid1(G0) < p0(@ok as G0 | skipped as G0)"));
+        } else {
+            let d1 = i / 3;
+            let d2 = (i / 2) - 1;
+            if d1 == d2 {
+                diamond_branches.push(format!("p{i}: mid1(G0) < p{d1}(@ok as G0 | skipped as G0)"));
+            } else {
+                let (lo, hi) = if d1 < d2 { (d1, d2) } else { (d2, d1) };
+                diamond_branches.push(format!(
+                    "p{i}: mid2(G0, G1) < (p{lo}(@ok as G0 | skipped as G0), p{hi}(@ok as G1 | skipped as G1))"
+                ));
+            }
+        }
+    }
+    diamond_lines.push(format!("check = run-all({})", diamond_branches.join(" & ")));
+    let diamond_src = diamond_lines.join("\n") + "\n";
+    let diamond_program =
+        Program::of(machine::parse(&diamond_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(diamond_program.check_all(&BTreeMap::new()).is_empty());
+    let diamond_flat = diamond_program
+        .flatten(Some("check"), &BTreeMap::new())
+        .unwrap();
+    assert!(diamond_flat.check().is_empty());
+    let diamond_count = diamond_flat
+        .states()
+        .values()
+        .find_map(|step| match &step.does {
+            Does::Parallel(branches) => Some(branches.len()),
+            _ => None,
+        });
+    assert_eq!(diamond_count, Some(168));
+}

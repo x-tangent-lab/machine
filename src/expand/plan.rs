@@ -14,7 +14,7 @@ use crate::syntax::{
     Step as Written, Target, Term,
 };
 use crate::types::{
-    FieldTy, Fields, Shape, Space, Ty, TypedPat, infer_space, infer_ty, ty_fits, unify_ty,
+    DagState, FieldTy, Fields, Shape, Space, Ty, TypedPat, infer_space, infer_ty, ty_fits, unify_ty,
 };
 use crate::value::{Expr, Pat, Val};
 
@@ -119,10 +119,13 @@ impl<'p> Expanding<'p> {
                         other => side_term_name(other),
                     })
                     .collect();
+                let last_after = each
+                    .iter()
+                    .rposition(|term| matches!(term, Term::After { .. }));
                 let mut seen_indices: BTreeMap<&str, Option<Vec<usize>>> = BTreeMap::new();
                 let mut items: Vec<SideItem<'p>> = Vec::new();
-                let mut raw_spaces: Vec<Space> = Vec::new();
-                let mut afters_so_far: Vec<Option<BranchDep>> = Vec::new();
+                let mut dag =
+                    DagState::with_capacity(if last_after.is_some() { each.len() } else { 0 });
                 for (pos, raw_term) in each.iter().enumerate() {
                     let (inner_term, dep_expr, dep_place) = match raw_term {
                         Term::After {
@@ -133,55 +136,55 @@ impl<'p> Expanding<'p> {
                         other => (other, None, place),
                     };
                     let (resolved_dep, dep_bindings) = match dep_expr {
-                        Some(dep) => {
-                            let effective =
-                                Space::dag_list_checked(raw_spaces.clone(), afters_so_far.clone())
-                                    .1;
-                            self.resolve_dep(
-                                dep,
-                                pos,
-                                &term_names,
-                                &seen_indices,
-                                &effective,
-                                scope,
-                                module,
-                            )
-                        }
+                        Some(dep) => self.resolve_dep(
+                            dep,
+                            pos,
+                            &term_names,
+                            &seen_indices,
+                            dag.effective(),
+                            scope,
+                            module,
+                        ),
                         None => (None, BTreeMap::new()),
                     };
-                    let mut branch_scope = scope.clone();
-                    let mut tracked: Vec<(String, (usize, String, String), bool)> = Vec::new();
-                    for (name, ty) in dep_bindings {
-                        self.value_name(module, dep_place, &name);
-                        if scope.values.contains_key(&name) {
-                            self.refuse(
-                                module,
-                                dep_place,
-                                format!(
-                                    "{name} is already a value that {} sees: values never change, so a name is taken once",
-                                    scope.owner
-                                ),
-                            );
-                        }
-                        let origin = (
-                            module,
-                            format!("{}:dag@{}", scope.owner, dep_place.line),
-                            name.clone(),
-                        );
-                        let was_used = self.used.remove(&origin);
-                        branch_scope.values.insert(
-                            name.clone(),
-                            Known {
-                                expr: Expr::Slot(format!("@dag:{name}")),
-                                ty,
-                                origin: Some(origin.clone()),
-                            },
-                        );
-                        tracked.push((name, origin, was_used));
-                    }
                     let wrong_before = self.wrong.len();
                     let base = items.len();
-                    match self.plan(inner_term, &branch_scope, module, place) {
+                    let mut tracked: Vec<(String, (usize, String, String), bool)> = Vec::new();
+                    let planned = if dep_bindings.is_empty() {
+                        self.plan(inner_term, scope, module, place)
+                    } else {
+                        let mut branch_scope = scope.clone();
+                        for (name, ty) in dep_bindings {
+                            self.value_name(module, dep_place, &name);
+                            if scope.values.contains_key(&name) {
+                                self.refuse(
+                                    module,
+                                    dep_place,
+                                    format!(
+                                        "{name} is already a value that {} sees: values never change, so a name is taken once",
+                                        scope.owner
+                                    ),
+                                );
+                            }
+                            let origin = (
+                                module,
+                                format!("{}:dag@{}", scope.owner, dep_place.line),
+                                name.clone(),
+                            );
+                            let was_used = self.used.remove(&origin);
+                            branch_scope.values.insert(
+                                name.clone(),
+                                Known {
+                                    expr: Expr::Slot(format!("@dag:{name}")),
+                                    ty,
+                                    origin: Some(origin.clone()),
+                                },
+                            );
+                            tracked.push((name, origin, was_used));
+                        }
+                        self.plan(inner_term, &branch_scope, module, place)
+                    };
+                    match planned {
                         Plan::Side(inner) => {
                             for mut sub in inner {
                                 sub.after = match (sub.after, &resolved_dep) {
@@ -221,13 +224,14 @@ impl<'p> Expanding<'p> {
                         }
                     }
                     let added: Vec<usize> = (base..items.len()).collect();
-                    let saved_mod = self.modular;
-                    self.modular = false;
-                    for &idx in &added {
-                        raw_spaces.push(self.plan_space(&items[idx].plan));
-                        afters_so_far.push(items[idx].after.clone());
+                    if last_after.is_some_and(|last| pos < last) {
+                        let saved_mod = self.modular;
+                        self.modular = false;
+                        for &idx in &added {
+                            dag.push(self.plan_space(&items[idx].plan), items[idx].after.clone());
+                        }
+                        self.modular = saved_mod;
                     }
-                    self.modular = saved_mod;
                     if let Some(name) = term_names[pos] {
                         seen_indices
                             .entry(name)

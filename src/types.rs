@@ -276,55 +276,12 @@ impl Space {
         raw: Vec<Space>,
         after: Vec<Option<BranchDep>>,
     ) -> (Shape, Vec<Space>, Vec<bool>) {
-        if after.iter().all(Option::is_none) {
-            let can_run = vec![true; raw.len()];
-            let effective = raw.clone();
-            return (
-                Shape::List {
-                    elements: raw,
-                    after: Vec::new(),
-                },
-                effective,
-                can_run,
-            );
+        let mut dag = DagState::with_capacity(raw.len());
+        let mut afters = after.into_iter();
+        for space in raw {
+            dag.push(space, afters.next().flatten());
         }
-        let mut effective: Vec<Space> = Vec::with_capacity(raw.len());
-        let mut can_runs: Vec<bool> = Vec::with_capacity(raw.len());
-        for (index, mut space) in raw.into_iter().enumerate() {
-            let (can_run, can_block) = match &after[index] {
-                None => (true, false),
-                Some(dep) => {
-                    let local_run = dep_can_run(dep, &effective);
-                    let local_block = dep_can_block(dep, &effective);
-                    let can_run = local_run && {
-                        let mut trial = effective.clone();
-                        trial.push(Space::ok());
-                        prune_dag_row(trial, &after[..=index]).is_some()
-                    };
-                    let can_block = local_block && {
-                        let mut trial = effective.clone();
-                        trial.push(Space::blocked());
-                        prune_dag_row(trial, &after[..=index]).is_some()
-                    };
-                    (can_run, can_block)
-                }
-            };
-            if !can_run {
-                space = Space::blocked();
-            } else if can_block {
-                space.add(Space::outcome(Head::Blocked, Vec::new()));
-            }
-            effective.push(space);
-            can_runs.push(can_run);
-        }
-        (
-            Shape::List {
-                elements: effective.clone(),
-                after,
-            },
-            effective,
-            can_runs,
-        )
+        dag.into_checked()
     }
 
     /// Builds a `Shape::List` for a parallel or DAG state.
@@ -1307,31 +1264,268 @@ fn space_meet_when(space: &Space, when: &[Pat]) -> Space {
     }
 }
 
-fn dep_can_run(dep: &BranchDep, elements: &[Space]) -> bool {
+/// Incremental DAG reachability and effective-space tracker.
+///
+/// Branches are appended in topological order (`after` references only
+/// indices `< index`), computing each branch's effective outcome space and
+/// reachability (`can_run`) once without recomputing earlier prefixes.
+#[derive(Default)]
+pub(crate) struct DagState {
+    effective: Vec<Space>,
+    afters: Vec<Option<BranchDep>>,
+    can_runs: Vec<bool>,
+    /// Inclusive transitive ancestor bitset per branch (`ancestors[i]` has bit
+    /// `j` set iff `j == i` or `j` is a transitive predecessor of `i`).
+    ancestors: Vec<Vec<u64>>,
+    has_any_dep: bool,
+}
+
+impl DagState {
+    pub(crate) fn with_capacity(capacity: usize) -> DagState {
+        DagState {
+            effective: Vec::with_capacity(capacity),
+            afters: Vec::with_capacity(capacity),
+            can_runs: Vec::with_capacity(capacity),
+            ancestors: Vec::with_capacity(capacity),
+            has_any_dep: false,
+        }
+    }
+
+    pub(crate) fn effective(&self) -> &[Space] {
+        &self.effective
+    }
+
+    pub(crate) fn push(&mut self, mut space: Space, after: Option<BranchDep>) {
+        let index = self.effective.len();
+        let mut bits = vec![0u64; (index / 64) + 1];
+        bits[index / 64] |= 1u64 << (index % 64);
+
+        let (can_run, can_block) = match &after {
+            None => (true, false),
+            Some(dep) => {
+                self.has_any_dep = true;
+                let mut has_diamond = false;
+                dep.for_each_leaf(&mut |pred, _| {
+                    let pred_bits = &self.ancestors[pred];
+                    for (w, &pb) in pred_bits.iter().enumerate() {
+                        if (bits[w] & pb) != 0 {
+                            has_diamond = true;
+                        }
+                        bits[w] |= pb;
+                    }
+                });
+                let local_run = dep_can_run(dep, self.effective.as_slice());
+                let local_block = dep_can_block(dep, self.effective.as_slice());
+                if !has_diamond {
+                    (local_run, local_block)
+                } else {
+                    let can_run = local_run
+                        && dag_trial_satisfiable(&self.effective, &self.afters, dep, &bits, true);
+                    let can_block = local_block
+                        && dag_trial_satisfiable(&self.effective, &self.afters, dep, &bits, false);
+                    (can_run, can_block)
+                }
+            }
+        };
+
+        if !can_run {
+            space = Space::blocked();
+        } else if can_block {
+            space.add(Space::outcome(Head::Blocked, Vec::new()));
+        }
+        self.effective.push(space);
+        self.afters.push(after);
+        self.can_runs.push(can_run);
+        self.ancestors.push(bits);
+    }
+
+    pub(crate) fn into_checked(self) -> (Shape, Vec<Space>, Vec<bool>) {
+        if !self.has_any_dep {
+            let elements = self.effective.clone();
+            return (
+                Shape::List {
+                    elements,
+                    after: Vec::new(),
+                },
+                self.effective,
+                self.can_runs,
+            );
+        }
+        (
+            Shape::List {
+                elements: self.effective.clone(),
+                after: self.afters,
+            },
+            self.effective,
+            self.can_runs,
+        )
+    }
+}
+
+trait SpaceRow {
+    fn get(&self, index: usize) -> &Space;
+    fn set(&mut self, index: usize, space: Space);
+}
+
+impl SpaceRow for [Space] {
+    fn get(&self, index: usize) -> &Space {
+        &self[index]
+    }
+
+    fn set(&mut self, index: usize, space: Space) {
+        self[index] = space;
+    }
+}
+
+struct SparseRow<'a> {
+    base: &'a [Space],
+    overrides: BTreeMap<usize, Space>,
+}
+
+impl SpaceRow for SparseRow<'_> {
+    fn get(&self, index: usize) -> &Space {
+        self.overrides.get(&index).unwrap_or(&self.base[index])
+    }
+
+    fn set(&mut self, index: usize, space: Space) {
+        self.overrides.insert(index, space);
+    }
+}
+
+fn bitset_indices(bits: &[u64], limit: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (word_idx, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = word_idx * 64;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            let idx = base + bit;
+            if idx >= limit {
+                return out;
+            }
+            out.push(idx);
+            w &= w - 1;
+        }
+    }
+    out
+}
+
+/// Checks whether a diamond dependency `dep` on a new branch can be satisfied
+/// (`expect_run == true`) or falsified (`expect_run == false`) consistently
+/// with its ancestor cone, using copy-on-write overrides over `effective`.
+fn dag_trial_satisfiable(
+    effective: &[Space],
+    afters: &[Option<BranchDep>],
+    dep: &BranchDep,
+    cone_bits: &[u64],
+    expect_run: bool,
+) -> bool {
+    let mut row = SparseRow {
+        base: effective,
+        overrides: BTreeMap::new(),
+    };
+    let mut changed = false;
+    let ok = if expect_run {
+        enforce_dep_true(dep, &mut row, &mut changed)
+    } else {
+        enforce_dep_false(dep, &mut row, &mut changed)
+    };
+    if !ok {
+        return false;
+    }
+    if !changed {
+        return true;
+    }
+    let cone = bitset_indices(cone_bits, effective.len());
+    let blocked = Pat::Outcome {
+        head: Head::Blocked,
+        fields: None,
+        bind: None,
+    };
+    loop {
+        let mut iter_changed = false;
+        for &idx in cone.iter().rev() {
+            let Some(node_dep) = afters[idx].as_ref() else {
+                continue;
+            };
+            let space = row.get(idx);
+            if !space.may(&blocked) {
+                if !enforce_dep_true(node_dep, &mut row, &mut iter_changed) {
+                    return false;
+                }
+            } else if space.minus(&blocked).is_empty()
+                && !enforce_dep_false(node_dep, &mut row, &mut iter_changed)
+            {
+                return false;
+            }
+        }
+        for &idx in &cone {
+            let Some(node_dep) = afters[idx].as_ref() else {
+                continue;
+            };
+            let must_block = !dep_can_run(node_dep, &row);
+            let cannot_block = !dep_can_block(node_dep, &row);
+            if !must_block && !cannot_block {
+                continue;
+            }
+            let current = row.get(idx);
+            let narrowed = if must_block {
+                meet_pat(current, &blocked)
+            } else {
+                current.minus(&blocked)
+            };
+            if narrowed.is_empty() {
+                return false;
+            }
+            if narrowed != *current {
+                row.set(idx, narrowed);
+                iter_changed = true;
+            }
+        }
+        let ok = if expect_run {
+            enforce_dep_true(dep, &mut row, &mut iter_changed)
+        } else {
+            enforce_dep_false(dep, &mut row, &mut iter_changed)
+        };
+        if !ok {
+            return false;
+        }
+        if !iter_changed {
+            return true;
+        }
+    }
+}
+
+fn dep_can_run<R: SpaceRow + ?Sized>(dep: &BranchDep, elements: &R) -> bool {
     match dep {
-        BranchDep::On { branch, when } => space_may_when(&elements[*branch], when),
+        BranchDep::On { branch, when } => space_may_when(elements.get(*branch), when),
         BranchDep::All(items) => items.iter().all(|item| dep_can_run(item, elements)),
         BranchDep::Any(items) => items.iter().any(|item| dep_can_run(item, elements)),
     }
 }
 
-fn dep_can_block(dep: &BranchDep, elements: &[Space]) -> bool {
+fn dep_can_block<R: SpaceRow + ?Sized>(dep: &BranchDep, elements: &R) -> bool {
     match dep {
-        BranchDep::On { branch, when } => !space_minus_when(&elements[*branch], when).is_empty(),
+        BranchDep::On { branch, when } => !space_minus_when(elements.get(*branch), when).is_empty(),
         BranchDep::All(items) => items.iter().any(|item| dep_can_block(item, elements)),
         BranchDep::Any(items) => items.iter().all(|item| dep_can_block(item, elements)),
     }
 }
 
-fn enforce_dep_true(dep: &BranchDep, elements: &mut [Space], changed: &mut bool) -> bool {
+fn enforce_dep_true<R: SpaceRow + ?Sized>(
+    dep: &BranchDep,
+    elements: &mut R,
+    changed: &mut bool,
+) -> bool {
     match dep {
         BranchDep::On { branch, when } => {
-            let narrowed = space_meet_when(&elements[*branch], when);
+            let current = elements.get(*branch);
+            let narrowed = space_meet_when(current, when);
             if narrowed.is_empty() {
                 return false;
             }
-            if narrowed != elements[*branch] {
-                elements[*branch] = narrowed;
+            if narrowed != *current {
+                elements.set(*branch, narrowed);
                 *changed = true;
             }
             true
@@ -1340,28 +1534,39 @@ fn enforce_dep_true(dep: &BranchDep, elements: &mut [Space], changed: &mut bool)
             .iter()
             .all(|item| enforce_dep_true(item, elements, changed)),
         BranchDep::Any(items) => {
-            let viable: Vec<&BranchDep> = items
-                .iter()
-                .filter(|item| dep_can_run(item, elements))
-                .collect();
-            match viable.as_slice() {
-                [] => false,
-                [only] => enforce_dep_true(only, elements, changed),
-                _ => true,
+            let mut single: Option<&BranchDep> = None;
+            let mut count = 0usize;
+            for item in items {
+                if dep_can_run(item, elements) {
+                    single = Some(item);
+                    count += 1;
+                    if count > 1 {
+                        return true;
+                    }
+                }
+            }
+            match single {
+                None => false,
+                Some(only) => enforce_dep_true(only, elements, changed),
             }
         }
     }
 }
 
-fn enforce_dep_false(dep: &BranchDep, elements: &mut [Space], changed: &mut bool) -> bool {
+fn enforce_dep_false<R: SpaceRow + ?Sized>(
+    dep: &BranchDep,
+    elements: &mut R,
+    changed: &mut bool,
+) -> bool {
     match dep {
         BranchDep::On { branch, when } => {
-            let narrowed = space_minus_when(&elements[*branch], when);
+            let current = elements.get(*branch);
+            let narrowed = space_minus_when(current, when);
             if narrowed.is_empty() {
                 return false;
             }
-            if narrowed != elements[*branch] {
-                elements[*branch] = narrowed;
+            if narrowed != *current {
+                elements.set(*branch, narrowed);
                 *changed = true;
             }
             true
@@ -1370,14 +1575,20 @@ fn enforce_dep_false(dep: &BranchDep, elements: &mut [Space], changed: &mut bool
             .iter()
             .all(|item| enforce_dep_false(item, elements, changed)),
         BranchDep::All(items) => {
-            let blocking: Vec<&BranchDep> = items
-                .iter()
-                .filter(|item| dep_can_block(item, elements))
-                .collect();
-            match blocking.as_slice() {
-                [] => false,
-                [only] => enforce_dep_false(only, elements, changed),
-                _ => true,
+            let mut single: Option<&BranchDep> = None;
+            let mut count = 0usize;
+            for item in items {
+                if dep_can_block(item, elements) {
+                    single = Some(item);
+                    count += 1;
+                    if count > 1 {
+                        return true;
+                    }
+                }
+            }
+            match single {
+                None => false,
+                Some(only) => enforce_dep_false(only, elements, changed),
             }
         }
     }
@@ -1532,14 +1743,15 @@ fn prune_dag_row(mut elements: Vec<Space>, after: &[Option<BranchDep>]) -> Optio
             let Some(dep) = after.get(index).and_then(Option::as_ref) else {
                 continue;
             };
-            let must_block = !dep_can_run(dep, &elements);
-            let cannot_block = !dep_can_block(dep, &elements);
+            let must_block = !dep_can_run(dep, elements.as_slice());
+            let cannot_block = !dep_can_block(dep, elements.as_slice());
+            if !must_block && !cannot_block {
+                continue;
+            }
             let narrowed = if must_block {
                 meet_pat(&elements[index], &blocked)
-            } else if cannot_block {
-                elements[index].minus(&blocked)
             } else {
-                elements[index].clone()
+                elements[index].minus(&blocked)
             };
             if narrowed.is_empty() {
                 return None;
@@ -1554,11 +1766,11 @@ fn prune_dag_row(mut elements: Vec<Space>, after: &[Option<BranchDep>]) -> Optio
                 continue;
             };
             if !elements[index].may(&blocked) {
-                if !enforce_dep_true(dep, &mut elements, &mut changed) {
+                if !enforce_dep_true(dep, elements.as_mut_slice(), &mut changed) {
                     return None;
                 }
             } else if elements[index].minus(&blocked).is_empty()
-                && !enforce_dep_false(dep, &mut elements, &mut changed)
+                && !enforce_dep_false(dep, elements.as_mut_slice(), &mut changed)
             {
                 return None;
             }
@@ -2203,4 +2415,176 @@ pub(crate) fn is_word(text: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_lowercase())
         && characters.all(|one| one.is_ascii_lowercase() || one.is_ascii_digit() || one == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Brute-force full-prefix reference implementation of `dag_list_checked`.
+    fn reference_dag_list_checked(
+        raw: Vec<Space>,
+        after: Vec<Option<BranchDep>>,
+    ) -> (Shape, Vec<Space>, Vec<bool>) {
+        if after.iter().all(Option::is_none) {
+            let can_run = vec![true; raw.len()];
+            let effective = raw.clone();
+            return (
+                Shape::List {
+                    elements: raw,
+                    after: Vec::new(),
+                },
+                effective,
+                can_run,
+            );
+        }
+        let mut effective: Vec<Space> = Vec::with_capacity(raw.len());
+        let mut can_runs: Vec<bool> = Vec::with_capacity(raw.len());
+        for (index, mut space) in raw.into_iter().enumerate() {
+            let (can_run, can_block) = match &after[index] {
+                None => (true, false),
+                Some(dep) => {
+                    let local_run = dep_can_run(dep, effective.as_slice());
+                    let local_block = dep_can_block(dep, effective.as_slice());
+                    let can_run = local_run && {
+                        let mut trial = effective.clone();
+                        trial.push(Space::ok());
+                        prune_dag_row(trial, &after[..=index]).is_some()
+                    };
+                    let can_block = local_block && {
+                        let mut trial = effective.clone();
+                        trial.push(Space::blocked());
+                        prune_dag_row(trial, &after[..=index]).is_some()
+                    };
+                    (can_run, can_block)
+                }
+            };
+            if !can_run {
+                space = Space::blocked();
+            } else if can_block {
+                space.add(Space::outcome(Head::Blocked, Vec::new()));
+            }
+            effective.push(space);
+            can_runs.push(can_run);
+        }
+        (
+            Shape::List {
+                elements: effective.clone(),
+                after,
+            },
+            effective,
+            can_runs,
+        )
+    }
+
+    fn ok_fail() -> Space {
+        Space::of(vec![
+            Space::outcome(Head::Ok, Vec::new()),
+            Space::outcome(Head::Fail, Vec::new()),
+        ])
+    }
+
+    fn pat(head: Head) -> Pat {
+        Pat::Outcome {
+            head,
+            fields: None,
+            bind: None,
+        }
+    }
+
+    fn on(branch: usize, heads: &[Head]) -> BranchDep {
+        BranchDep::On {
+            branch,
+            when: heads.iter().cloned().map(pat).collect(),
+        }
+    }
+
+    #[test]
+    fn dag_state_matches_full_prefix_reference_across_diamonds_and_word_boundaries() {
+        // 1. Contradictory diamond, tautological diamond, nested All/Any,
+        //    repeated-predecessor deps, and disjoint subtrees.
+        let raw = vec![
+            ok_fail(),   // 0: x
+            Space::ok(), // 1: a < x(@ok)
+            Space::ok(), // 2: b < x(@fail)
+            Space::ok(), // 3: contra < (a, b) -> can_run = false
+            Space::ok(), // 4: taut < (a | b) -> can_run = true, can_block = false
+            Space::ok(), // 5: same_contra < (x(@ok), x(@fail)) -> can_run = false
+            Space::ok(), // 6: same_taut < (x(@ok) | x(@fail)) -> can_block = false
+            ok_fail(),   // 7: y (disjoint)
+            Space::ok(), // 8: nested_taut < (taut | y(@ok)) -> can_block = false
+            Space::ok(), // 9: nested_all < (taut, y(@ok)) -> can_block = true via y
+            ok_fail(),   // 10: z (disjoint)
+            Space::ok(), // 11: disjoint_all < (y(@ok), z(@ok))
+            Space::ok(), // 12: chain_after_taut < taut(@ok)
+        ];
+        let after = vec![
+            None,
+            Some(on(0, &[Head::Ok])),
+            Some(on(0, &[Head::Fail])),
+            Some(BranchDep::All(vec![on(1, &[]), on(2, &[])])),
+            Some(BranchDep::Any(vec![on(1, &[]), on(2, &[])])),
+            Some(BranchDep::All(vec![
+                on(0, &[Head::Ok]),
+                on(0, &[Head::Fail]),
+            ])),
+            Some(BranchDep::Any(vec![
+                on(0, &[Head::Ok]),
+                on(0, &[Head::Fail]),
+            ])),
+            None,
+            Some(BranchDep::Any(vec![on(4, &[]), on(7, &[Head::Ok])])),
+            Some(BranchDep::All(vec![on(4, &[]), on(7, &[Head::Ok])])),
+            None,
+            Some(BranchDep::All(vec![
+                on(7, &[Head::Ok]),
+                on(10, &[Head::Ok]),
+            ])),
+            Some(on(4, &[Head::Ok])),
+        ];
+        assert_eq!(
+            Space::dag_list_checked(raw.clone(), after.clone()),
+            reference_dag_list_checked(raw, after),
+        );
+
+        // 2. Multi-word ancestor bitsets spanning indices 0..135 (words 0, 1, 2)
+        //    with contradictory & tautological diamonds crossing 64-bit boundaries.
+        let mut big_raw = Vec::with_capacity(135);
+        let mut big_after = Vec::with_capacity(135);
+        big_raw.push(ok_fail()); // 0: root
+        big_after.push(None);
+        // Left chain: odd indices 1, 3, ..., 129 gated by root(@ok)
+        // Right chain: even indices 2, 4, ..., 130 gated by root(@fail)
+        for i in 1..=130usize {
+            big_raw.push(Space::ok());
+            if i == 1 {
+                big_after.push(Some(on(0, &[Head::Ok])));
+            } else if i == 2 {
+                big_after.push(Some(on(0, &[Head::Fail])));
+            } else {
+                big_after.push(Some(on(i - 2, &[])));
+            }
+        }
+        // 131: contradictory diamond across word 0/1/2 (129 & 130)
+        big_raw.push(Space::ok());
+        big_after.push(Some(BranchDep::All(vec![on(129, &[]), on(130, &[])])));
+        // 132: tautological diamond across word 0/1/2 (129 | 130)
+        big_raw.push(Space::ok());
+        big_after.push(Some(BranchDep::Any(vec![on(129, &[]), on(130, &[])])));
+        // 133: non-contradictory diamond on the same side (63 & 129)
+        big_raw.push(Space::ok());
+        big_after.push(Some(BranchDep::All(vec![on(63, &[]), on(129, &[])])));
+        // 134: branch after tautology (132)
+        big_raw.push(Space::ok());
+        big_after.push(Some(on(132, &[])));
+
+        let fast = Space::dag_list_checked(big_raw.clone(), big_after.clone());
+        let expected = reference_dag_list_checked(big_raw, big_after);
+        assert_eq!(fast, expected);
+        assert!(!fast.2[131]); // contradictory diamond cannot run
+        assert!(fast.2[132]); // tautological diamond runs
+        assert!(!fast.1[132].may(&pat(Head::Blocked))); // and never blocks
+        assert!(fast.2[133]);
+        assert!(!fast.1[134].may(&pat(Head::Blocked)));
+    }
 }
