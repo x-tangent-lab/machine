@@ -260,7 +260,7 @@ Where an arm leads:
 
 ### Patterns
 
-- A pattern is matched against an outcome, or against the list of outcomes of machines side by side.
+- A pattern is matched against an outcome, against a list of outcomes or values, or against a runtime value in a `match` state.
 
 | Pattern | Matches |
 | --- | --- |
@@ -280,6 +280,9 @@ Where an arm leads:
 | `[@ok, *]` | a list of two outcomes, the first a success |
 | `[..., @fail as F, ...]` | a list that holds a failure: the first one is taken as `F` |
 | `[...] as OKS` | any list, taken whole as `OKS` |
+| `"prod"`, `0`, `-1` | a literal text or number value (in `match` or inside lists/outcomes) |
+| `PR: Pr`, `N: Number`, `X` | a value read/checked as a type, or bound whole as `X` |
+| `[]`, `[ONLY]`, `[FIRST, ...]` | an empty, singleton, or non-empty list of values or outcomes |
 
 - A kind or a name without parentheses matches whatever values the outcome carries. With parentheses, the values are matched by position, and there are as many values as places, unless `...` stands among them.
 - A place of an outcome's parentheses holds one of these:
@@ -314,6 +317,7 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 | Dynamic fan-out | `deploy(T) for T in TARGETS` | `[Out]`: the list of outcomes of running the body once per element of the runtime list side by side (`[]` when empty) |
 | Sequential iteration | `deploy(R) each R in REGIONS` | `[Out]`: the list of outcomes of running the body once per element of the runtime list one after another (`[]` when empty) |
 | Stateful fold | `apply(F, CUR) each F in FILES with CUR = BASE` | `@ok(T) \| Rest`: threads `CUR` from `BASE` through each `@ok(NEXT)` of the body, stopping early on any non-`@ok` (`@ok(BASE)` when empty) |
+| Value / outcome match | `match PR.env`, `match REGIONS`, `match RES` | synchronous dispatch of a value (`Text`, `Number`, `[T]`, record, or bound outcome) against the state's arms with full exhaustiveness and reachability checking |
 | Machines one after the other | `empty, todo` | the outcome of the last one that ran |
 | `()` | `()` | `@ok` |
 
@@ -335,6 +339,7 @@ A step is what a state does, or the one step of a machine. Each ends with an out
 - `term for ITEM in LIST` runs `term` side by side once for each element of `LIST` evaluated at runtime (`[T]` or a list of outcomes), binding each element to `ITEM` (which cannot shadow an outer value, take a system name, or go unused). It ends with `[Out]` in element order, or `[]` when `LIST` is empty. `for` and `in` are parsed contextually and are not reserved keywords. It composes directly with `all`, `any`, `fail-fast`, `race`, `!` early-exit arms, waits, `save`/`resume`, nested `for`, and `&` / `<` DAGs.
 - `term each ITEM in LIST` is the sequential counterpart to `for`: it runs `term` one element at a time in list order and ends with `[Out]` (`[]` when empty). Early-exit (`!`) arms (and `std: fail-fast` / `race`) are checked after each element finishes, stopping before later elements are started. `each` and `with` are parsed contextually and are not reserved keywords.
 - `term each ITEM in LIST with ACC = INIT` threads a typed accumulator `ACC` starting at `INIT` (of type `T`) sequentially across `LIST`. Both `ITEM` and `ACC` are bound in `term` (`ITEM != ACC`, neither shadows an outer value or takes a system name, and both must be used). Every `@ok` outcome that `term` can end with must carry a single value fitting `T`, and `term` must be able to end with `@ok(T)`. At runtime, `@ok(NEXT)` advances `ACC` into the next element, any non-`@ok` outcome stops iteration immediately with that outcome, and an empty list ends immediately with `@ok(INIT)`. Its static outcome space is `@ok(T) | Rest` (where `Rest` is every non-`@ok` outcome of `term`). `!` early-exit arms do not apply to folds.
+- `match EXPR` (in a state of a machine with states) evaluates a value expression (`Text`, `Number`, `[T]`, record, record field, template string, or bound outcome) synchronously on entry without creating a pending task, and dispatches directly against the state's arms. `match` is parsed contextually when followed by a value expression (a value name, field access, text literal, number literal, or record constructor) and is not a reserved keyword. Arms receive full exhaustiveness and reachability checking (including duplicate literal detection, list-length coverage across `[]` / `[ONLY]` / `[FIRST, ...]`, typed JSON readings such as `PR: Pr`, and exact outcome spaces for bound outcomes). `match` states respect visit caps on cycles, take no time limit or `!` early-exit arms, and cannot end a machine with bare `^` unless matching an outcome value.
 - `()` does nothing and ends with `@ok`.
 
 A machine whose step is data, from `tests/factory`. What data ends with is known only during the run, so each value is read with its type, and `*` takes the rest:
