@@ -2,6 +2,16 @@
 
 All notable changes to `machine` are documented in this file.
 
+## 2.0.3 — 2026-12-10
+
+### Fixes
+- Hardened `Flat::explore` (`src/explore.rs`) to guard out-of-bounds and non-predecessor `BranchDep` indices on corrupted externally deserialized `Flat` JSON documents instead of panicking.
+- Normalized comment break positions immediately following a `&` join token in `Layout::new` (`src/layout.rs`) so formatting comments placed between `&` and a bracketed branch is idempotent on the first pass.
+
+### Testing, Benchmarks & CI
+- Migrated CI to declarative selective execution (`ci.cimple`) with feature matrices, `wasm32`, `rustdoc`, and `musl` verification.
+- Added adversarial/property/resource-accounting stress tests (`tests/stress.rs`) and release throughput, scaling, and latency benchmarks (`tests/bench.rs`), and isolated test scratch directories by process ID for parallel CI execution.
+
 ## 2.0.2 — 2026-12-10
 
 ### Performance
