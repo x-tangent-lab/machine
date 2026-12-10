@@ -46,7 +46,7 @@ enum Change {
 fn refused_with(name: &str, changes: &[Change], start: Option<&str>) -> Vec<String> {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("language")
-        .join(name);
+        .join(format!("{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     copy(&fixture(), &folder);
     for change in changes {
@@ -1744,7 +1744,7 @@ pipeline -> @ok | @fail(...)
     // and labeling a bare `&` list is refused.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("language")
-        .join("label-refusals");
+        .join(format!("label-refusals-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let dup_seq = dir.join("dup-seq.machine");
@@ -1928,7 +1928,7 @@ top -> @ok | @fail(a-failed) | @fail(b-failed)
     // 3. Semantic refusals for malformed DAGs and impossible positional arms.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("language")
-        .join("dag-refusals");
+        .join(format!("dag-refusals-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let cases = [
@@ -2003,7 +2003,7 @@ fn library_check_all_typed_data_json_negative_numbers_and_record_args() {
 
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("language")
-        .join("check-all");
+        .join(format!("check-all-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
