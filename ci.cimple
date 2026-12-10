@@ -29,6 +29,7 @@ groups:
     test-musl,
   ]
   deep = [test-release, test-stress-heavy]
+  benchmarks = [bench]
 
 defaults:
   timeout = 10m
@@ -105,3 +106,6 @@ step test-release [] (clippy):
 
 step test-stress-heavy [./tests/stress.rs] (@checks, test-release):
   $ cargo test --locked --release --test stress -- --ignored --nocapture
+
+step bench [./tests/bench.rs] (@checks, @deep):
+  $ cargo test --locked --release --test bench -- --ignored --nocapture --test-threads=1
