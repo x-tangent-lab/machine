@@ -276,11 +276,12 @@ pub enum Term {
         term: Box<Term>,
         place: Place,
     },
-    /// `tests < build`, `e2e < (api, web)`: a parallel branch that starts
-    /// only after the named earlier branches end with `@ok`.
+    /// `tests < build`, `summary < (probe(@ok | skipped), other)`,
+    /// `notify < (api(@fail) | web(@fail))`: a parallel branch gated on
+    /// earlier branches in the same parallel list.
     After {
         term: Box<Term>,
-        after: Vec<String>,
+        after: Dep,
         place: Place,
     },
     /// `deploy(T) for T in TARGETS`: runs `body` once per element of `list`
@@ -306,6 +307,24 @@ pub enum Term {
         arguments: Vec<Argument>,
         place: Place,
     },
+}
+
+/// A DAG dependency expression on a parallel branch: a predecessor with
+/// optional outcome patterns (`probe`, `probe(@ok | skipped)`), a conjunction
+/// (`(a, b)`), or a disjunction (`(a | b)`).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Dep {
+    /// `probe` (empty `when` defaults to `@ok`) or `probe(P1 | P2)`.
+    Branch {
+        name: String,
+        when: Vec<Pattern>,
+        place: Place,
+    },
+    /// `(d1, d2, …)`: every sub-dependency must be satisfied.
+    All(Vec<Dep>),
+    /// `(d1 | d2 | …)`: any sub-dependency satisfied starts the branch.
+    Any(Vec<Dep>),
 }
 
 /// An argument of a call.

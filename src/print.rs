@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::layout::format;
 use crate::parse::{Error as ParseError, parse};
 use crate::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Limit, Literal, MachineDefinition, Module,
+    Argument, Arm, Body, Cap, Definition, Dep, Ending, Limit, Literal, MachineDefinition, Module,
     Parameter, Pattern, PatternField, Rename, StateDefinition, Step, Target, Term, TypeBody,
     TypeDefinition, TypeExpression, TypeField, Use,
 };
@@ -365,11 +365,7 @@ pub(crate) fn written_term(term: &Term, nested: bool) -> String {
                 Term::Side(_) | Term::Sequence(_) => format!("({})", written_term(term, false)),
                 _ => written_term(term, true),
             };
-            if after.len() == 1 {
-                format!("{base} < {}", after[0])
-            } else {
-                format!("{base} < ({})", after.join(", "))
-            }
+            format!("{base} < {}", written_dep(after))
         }
         Term::ForEach {
             body, item, list, ..
@@ -414,11 +410,7 @@ pub(crate) fn shown_term(term: &Term) -> String {
         Term::Item { name, .. } => name.clone(),
         Term::Labeled { label, term, .. } => format!("{label}: {}", shown_term(term)),
         Term::After { term, after, .. } => {
-            if after.len() == 1 {
-                format!("{} < {}", shown_term(term), after[0])
-            } else {
-                format!("{} < ({})", shown_term(term), after.join(", "))
-            }
+            format!("{} < {}", shown_term(term), written_dep(after))
         }
         Term::ForEach {
             body, item, list, ..
@@ -429,6 +421,27 @@ pub(crate) fn shown_term(term: &Term) -> String {
             "({})",
             each.iter().map(shown_term).collect::<Vec<_>>().join(", ")
         ),
+    }
+}
+
+/// How a DAG dependency expression is written, for messages and formatting.
+pub(crate) fn written_dep(dep: &Dep) -> String {
+    match dep {
+        Dep::Branch { name, when, .. } => {
+            if when.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}({})", written_patterns(when))
+            }
+        }
+        Dep::All(items) => {
+            let each: Vec<String> = items.iter().map(written_dep).collect();
+            format!("({})", each.join(", "))
+        }
+        Dep::Any(items) => {
+            let each: Vec<String> = items.iter().map(written_dep).collect();
+            format!("({})", each.join(" | "))
+        }
     }
 }
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::syntax::{
-    Argument, Arm, Body, Cap, Definition, Ending, Field, Head, Imported, Limit, Literal,
+    Argument, Arm, Body, Cap, Definition, Dep, Ending, Field, Head, Imported, Limit, Literal,
     MachineDefinition, Module, ModulePath, Parameter, Pattern, PatternField, Place, Rename,
     StateDefinition, States, Step, Target, Term, TypeBody, TypeDefinition, TypeExpression,
     TypeField, TypeParameter, Use,
@@ -1139,30 +1139,83 @@ impl Cursor {
         if !self.take(&Token::Less) {
             return Ok(term);
         }
-        let after = if self.take(&Token::Open) {
+        let after = self.dep_term()?;
+        Ok(Term::After {
+            term: Box::new(term),
+            after,
+            place,
+        })
+    }
+
+    fn dep_term(&mut self) -> Read<Dep> {
+        let place = self.place();
+        if self.take(&Token::Open) {
             if self.take(&Token::Close) {
                 return Err(Error {
                     line: place.line,
                     message: "expected a predecessor name after `<`".into(),
                 });
             }
-            let mut deps = Vec::new();
-            loop {
-                deps.push(self.name("the name of a predecessor")?);
-                if self.take(&Token::Close) {
-                    break;
-                }
-                self.expect(&Token::Comma, "`,` or `)`")?;
+            let first = self.dep_term()?;
+            if self.take(&Token::Close) {
+                return Ok(first);
             }
-            deps
+            if self.take(&Token::Comma) {
+                let mut deps = vec![first, self.dep_term()?];
+                while self.take(&Token::Comma) {
+                    deps.push(self.dep_term()?);
+                }
+                if self.peek() == Some(&Token::Bar) {
+                    return self.wrong("cannot mix `,` and `|` in `<`: group with parentheses");
+                }
+                self.expect(&Token::Close, "`,` or `)`")?;
+                return Ok(Dep::All(deps));
+            }
+            if self.take(&Token::Bar) {
+                let mut deps = vec![first, self.dep_term()?];
+                while self.take(&Token::Bar) {
+                    deps.push(self.dep_term()?);
+                }
+                if self.peek() == Some(&Token::Comma) {
+                    return self.wrong("cannot mix `,` and `|` in `<`: group with parentheses");
+                }
+                self.expect(&Token::Close, "`|` or `)`")?;
+                return Ok(Dep::Any(deps));
+            }
+            return self.wrong(format!(
+                "expected `,`, `|` or `)` in `<`, and {} stands here",
+                self.here()
+            ));
+        }
+        let name = self.name("the name of a predecessor")?;
+        let when = if self.take(&Token::Open) {
+            if self.take(&Token::Close) {
+                return Err(Error {
+                    line: place.line,
+                    message: format!("expected an outcome pattern inside `{name}(…)`"),
+                });
+            }
+            let pats = self.alternatives()?;
+            self.expect(&Token::Close, "`|` or `)`")?;
+            for pat in &pats {
+                if matches!(pat, Pattern::List { .. }) {
+                    return Err(Error {
+                        line: place.line,
+                        message: "a dependency pattern matches an outcome, not a list".into(),
+                    });
+                }
+                if Self::pattern_has_bindings(pat) {
+                    return Err(Error {
+                        line: place.line,
+                        message: "a dependency pattern cannot bind values".into(),
+                    });
+                }
+            }
+            pats
         } else {
-            vec![self.name("the name of a predecessor")?]
+            Vec::new()
         };
-        Ok(Term::After {
-            term: Box::new(term),
-            after,
-            place,
-        })
+        Ok(Dep::Branch { name, when, place })
     }
 
     fn term(&mut self) -> Read<Term> {
@@ -1469,6 +1522,30 @@ impl Cursor {
                     self.here()
                 ))
             }
+        }
+    }
+
+    /// Whether a pattern contains any value binding (`NAME`, `NAME: Type`, `as NAME`).
+    fn pattern_has_bindings(pattern: &Pattern) -> bool {
+        match pattern {
+            Pattern::Outcome { fields, bind, .. } => {
+                bind.is_some()
+                    || fields
+                        .as_ref()
+                        .is_some_and(|fs| fs.iter().any(Self::field_has_bindings))
+            }
+            Pattern::Kind { bind } | Pattern::Anything { bind } => bind.is_some(),
+            Pattern::List { fields, bind } => {
+                bind.is_some() || fields.iter().any(Self::field_has_bindings)
+            }
+        }
+    }
+
+    fn field_has_bindings(field: &PatternField) -> bool {
+        match field {
+            PatternField::Bind { .. } => true,
+            PatternField::Pattern(p) => Self::pattern_has_bindings(p),
+            _ => false,
         }
     }
 
