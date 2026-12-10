@@ -2,6 +2,14 @@
 
 All notable changes to `machine` are documented in this file.
 
+## 2.0.2 — 2026-12-10
+
+### Performance
+- Eliminated `O(N^3)` / `O(N^4)` blowup when planning and checking large parallel DAGs with `<` dependencies (`src/types.rs`, `src/expand/plan.rs`):
+  - Introduced incremental `DagState` (shared by `Space::dag_list_checked` and `Term::Side` planning) to avoid recomputing `0..pos` prefixes on every dependent branch.
+  - Tracked compact per-branch transitive ancestor bitsets to skip trial pruning completely when a branch's dependency is `BranchDep::On` or has pairwise-disjoint leaf ancestor cones.
+  - Restricted diamond satisfiability checks to copy-on-write sparse overrides over the branch's ancestor cone with an `O(1)` short-circuit when the branch's own constraint narrows no predecessors, and eliminated unnecessary `Scope` and `Vec` clones.
+
 ## 2.0.1 — 2026-12-10
 
 ### Fixes
