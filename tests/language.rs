@@ -1886,9 +1886,12 @@ top -> @ok | @fail(a-err) | @fail(b-err) | @fail(c-err) | @fail(d-err)
     assert!(dot.contains("compound=true"), "{dot}");
     assert!(dot.contains("style=dotted label=\"@ok\""), "{dot}");
 
-    // JSON for plain `a & b` omits `after`, while DAG emits `"after": [0, 1]`.
+    // JSON for plain `a & b` omits `after`, while DAG emits structured `BranchDep`.
     let flat_json = serde_json::to_string(&flat).unwrap();
-    assert!(flat_json.contains("\"after\":[0,1]"), "{flat_json}");
+    assert!(
+        flat_json.contains("\"after\":{\"all\":[{\"on\":{\"branch\":0}},{\"on\":{\"branch\":1}}]}"),
+        "{flat_json}"
+    );
     let plain = loaded(
         "use std: all\na = $ true\nb = $ true\ntop = all(a & b)\n",
         "top",
@@ -3784,5 +3787,332 @@ poll(TRIES: Number) -> @ok | @fail(done)
     assert!(
         huge.0.iter().any(|d| d.message.contains("1 to 4294967295")),
         "{huge}"
+    );
+}
+
+#[test]
+fn filtered_and_or_dag_edges_schedule_typecheck_explore_and_refuse() {
+    // 1. Mixed hard + soft + always-run + OR triggers in one concurrent DAG:
+    //    probe -> @ok | skipped | @fail
+    //    other -> @ok | @fail
+    //    report < probe                                 (hard @ok)
+    //    summary < (probe(@ok | skipped), other)        (soft on probe, hard on other)
+    //    alert < (probe(@fail) | other(@fail))          (OR trigger, starts immediately!)
+    //    collect < (report(*), summary(*))              (always-run barrier, never blocks)
+    let src = r#"
+probe -> @ok | skipped | @fail
+  p: $ echo probe
+    @ok(skip, *)                -> ^skipped
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+
+other -> @ok | @fail
+  o: $ echo other
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+
+report = $ echo report
+summary = $ echo summary
+alert = $ echo alert
+collect = $ echo collect
+
+flow -> @ok(ran) | @ok(skipped) | @fail(failed)
+  run: (
+    probe
+    & other
+    & report < probe
+    & summary < (probe(@ok | skipped), other)
+    & alert < (probe(@fail) | other(@fail))
+    & collect < (report(*), summary(*))
+  )
+    [@ok, @ok, @ok, @ok, @blocked, @ok]             -> ^@ok(ran)
+    [skipped, @ok, @blocked, @ok, @blocked, @ok]    -> ^@ok(skipped)
+    *                                               -> ^@fail(failed)
+"#;
+    let prog = Program::of(machine::parse(src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(prog.check_all(&BTreeMap::new()).is_empty());
+    let flat = prog.flatten(Some("flow"), &BTreeMap::new()).unwrap();
+    assert!(flat.check().is_empty());
+
+    // Formatter round-trip (both `format` and `format_module`).
+    let formatted = machine::format(src).unwrap();
+    assert_eq!(machine::format(&formatted).unwrap(), formatted);
+    assert!(formatted.contains("summary < (probe(@ok | skipped), other)"));
+    assert!(formatted.contains("alert < (probe(@fail) | other(@fail))"));
+    assert!(formatted.contains("collect < (report(*), summary(*))"));
+    let parsed_fmt = machine::parse(&formatted).unwrap();
+    let reprinted = machine::format_module(&parsed_fmt).unwrap();
+    assert_eq!(machine::parse(&reprinted).unwrap(), parsed_fmt);
+
+    // DOT graph prints filtered and OR edge labels.
+    let dot = flat.graph();
+    assert!(dot.contains("label=\"@ok | skipped\""), "{dot}");
+    assert!(dot.contains("style=dashed label=\"| @fail\""), "{dot}");
+    assert!(dot.contains("label=\"*\""), "{dot}");
+
+    // Exploration reaches every end with zero unreached/untaken/refused.
+    let exp = flat.explore();
+    assert!(exp.ends.contains_key("^@ok(ran)"), "{exp:?}");
+    assert!(exp.ends.contains_key("^@ok(skipped)"), "{exp:?}");
+    assert!(exp.ends.contains_key("^@fail(failed)"), "{exp:?}");
+    assert!(exp.unreached.is_empty(), "{exp:?}");
+    assert!(exp.untaken.is_empty(), "{exp:?}");
+    assert!(exp.refused.is_empty(), "{exp:?}");
+
+    // Runtime trace A (probe = skipped): report blocks immediately; summary
+    // still runs once other succeeds; alert blocks once both probe & other
+    // finish non-@fail; collect runs after report(@blocked) and summary(@ok)!
+    let pending_names = |pos: &machine::Position| -> Vec<String> {
+        let At::Pending(tasks) = flat.at(pos) else {
+            panic!("expected pending");
+        };
+        tasks.into_iter().map(|t| t.state).collect()
+    };
+    let pos = flat.start().unwrap();
+    assert_eq!(pending_names(&pos), vec!["run/probe/p", "run/other/o"]);
+
+    let pos = flat
+        .next(
+            &pos,
+            "run/probe/p",
+            &Val::outcome(
+                Head::Ok,
+                vec![Val::Text("skip".into()), Val::Text("".into())],
+            ),
+        )
+        .unwrap();
+    // report is already @blocked, summary still waits for other, alert still waits for other.
+    assert_eq!(pending_names(&pos), vec!["run/other/o"]);
+
+    let pos = flat.next(&pos, "run/other/o", &Val::ok()).unwrap();
+    // summary starts now; alert becomes @blocked (both probe=skipped and other=@ok).
+    assert_eq!(pending_names(&pos), vec!["run/summary"]);
+
+    let pos = flat.next(&pos, "run/summary", &Val::ok()).unwrap();
+    // collect starts now (report=@blocked matches *, summary=@ok matches *).
+    assert_eq!(pending_names(&pos), vec!["run/collect"]);
+
+    let pos = flat.next(&pos, "run/collect", &Val::ok()).unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^@ok(skipped)",
+            &Val::outcome(Head::Ok, vec![Val::Text("skipped".into())])
+        )
+    );
+
+    // Runtime trace B (OR immediate trigger + always-run barrier): probe fails
+    // while other is STILL running -> report and summary block immediately, so
+    // BOTH alert (via OR) and collect (via *) start immediately alongside other;
+    // when other also fails later, alert does NOT re-run!
+    let pos = flat.start().unwrap();
+    let pos = flat.next(&pos, "run/probe/p", &Val::fail()).unwrap();
+    assert_eq!(
+        pending_names(&pos),
+        vec!["run/other/o", "run/alert", "run/collect"]
+    );
+    // Finish alert first, then fail other -> alert stays done (never re-runs!).
+    let pos = flat.next(&pos, "run/alert", &Val::ok()).unwrap();
+    assert_eq!(pending_names(&pos), vec!["run/other/o", "run/collect"]);
+    let pos = flat.next(&pos, "run/other/o", &Val::fail()).unwrap();
+    assert_eq!(pending_names(&pos), vec!["run/collect"]);
+    let pos = flat.next(&pos, "run/collect", &Val::ok()).unwrap();
+    assert_eq!(
+        flat.at(&pos),
+        At::End(
+            "^@fail(failed)",
+            &Val::outcome(Head::Fail, vec![Val::Text("failed".into())])
+        )
+    );
+
+    // 3. Tautological OR diamond: b < a(@ok), c < a(@fail), d < (b | c) where
+    //    b and c always end @ok when run -> prune_dag_row proves d NEVER blocks!
+    let taut_src = r#"
+a -> @ok | @fail
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+
+ok-step -> @ok
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@ok
+
+taut -> @ok
+  run: (
+    a
+    & b: ok-step < a(@ok)
+    & c: ok-step < a(@fail)
+    & d: ok-step < (b | c)
+  )
+    [@ok, @ok, @blocked, @ok]   -> ^@ok
+    [@fail, @blocked, @ok, @ok] -> ^@ok
+"#;
+    let taut_prog = Program::of(machine::parse(taut_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(taut_prog.check_all(&BTreeMap::new()).is_empty());
+    let taut_flat = taut_prog.flatten(Some("taut"), &BTreeMap::new()).unwrap();
+    assert!(taut_flat.check().is_empty());
+    let taut_exp = taut_flat.explore();
+    assert!(taut_exp.unreached.is_empty(), "{taut_exp:?}");
+    assert!(taut_exp.untaken.is_empty(), "{taut_exp:?}");
+
+    // 4. Overlapping diamond: a -> @ok | skipped, b < a(@ok | skipped), c < a(@ok), d < (b, c).
+    //    d IS reachable (when a = @ok) and explore synthesizes the exact witness!
+    let diamond_src = r#"
+a -> @ok | skipped
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^skipped
+
+ok-step -> @ok
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@ok
+
+diamond -> @ok(both) | @ok(partial)
+  run: (
+    a
+    & b: ok-step < a(@ok | skipped)
+    & c: ok-step < a(@ok)
+    & d: ok-step < (b, c)
+  )
+    [@ok, @ok, @ok, @ok]             -> ^@ok(both)
+    [skipped, @ok, @blocked, @blocked] -> ^@ok(partial)
+"#;
+    let d_prog = Program::of(machine::parse(diamond_src).unwrap(), &BTreeMap::new()).unwrap();
+    assert!(d_prog.check_all(&BTreeMap::new()).is_empty());
+    let d_flat = d_prog.flatten(Some("diamond"), &BTreeMap::new()).unwrap();
+    let d_exp = d_flat.explore();
+    assert!(d_exp.ends.contains_key("^@ok(both)"), "{d_exp:?}");
+    assert!(d_exp.ends.contains_key("^@ok(partial)"), "{d_exp:?}");
+    assert!(d_exp.unreached.is_empty(), "{d_exp:?}");
+    assert!(d_exp.untaken.is_empty(), "{d_exp:?}");
+
+    // 5. Static refusals (both modular `check_all` and `flatten` agree):
+    // 5a. Contradictory diamond: b < a(@ok), c < a(@fail), d < (b, c).
+    let contra = r#"
+a -> @ok | @fail
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+
+ok-step -> @ok
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@ok
+
+bad -> @ok
+  run: a & b: ok-step < a(@ok) & c: ok-step < a(@fail) & d: ok-step < (b, c)
+    *                           -> ^@ok
+"#;
+    let c_prog = Program::of(machine::parse(contra).unwrap(), &BTreeMap::new()).unwrap();
+    let c_check = c_prog.check_all(&BTreeMap::new());
+    let c_flat = c_prog.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+    assert!(
+        c_check
+            .iter()
+            .any(|d| d.message.contains("can never start")),
+        "{c_check:?}"
+    );
+    assert!(
+        c_flat
+            .0
+            .iter()
+            .any(|d| d.message.contains("can never start")),
+        "{c_flat}"
+    );
+
+    // 5b. Impossible edge pattern & redundant edge pattern.
+    let bad_pat = r#"
+a -> @ok | @fail
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^@fail
+
+b = $ true
+
+bad -> @ok
+  run: a & b < a(@ok | nope | @ok)
+    *                           -> ^@ok
+"#;
+    let bp_prog = Program::of(machine::parse(bad_pat).unwrap(), &BTreeMap::new()).unwrap();
+    let bp_check = bp_prog.check_all(&BTreeMap::new());
+    let bp_flat = bp_prog.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+    assert!(
+        bp_check
+            .iter()
+            .any(|d| d.message.contains("`nope` can never match")),
+        "{bp_check:?}"
+    );
+    assert!(
+        bp_check
+            .iter()
+            .any(|d| d.message.contains("already covered by an earlier pattern")),
+        "{bp_check:?}"
+    );
+    assert!(
+        bp_flat
+            .0
+            .iter()
+            .any(|d| d.message.contains("`nope` can never match")),
+        "{bp_flat}"
+    );
+    assert!(
+        bp_flat
+            .0
+            .iter()
+            .any(|d| d.message.contains("already covered by an earlier pattern")),
+        "{bp_flat}"
+    );
+
+    // 5c. Dead OR branch (`a` never ends `@ok`).
+    let dead_or = r#"
+a -> @fail
+  s: $ true
+    @ok                         -> ^@fail
+    @fail                       -> ^@fail
+
+b = $ true
+c = $ true
+
+bad -> @ok
+  run: a & b & c < (a | b)
+    *                           -> ^@ok
+"#;
+    let do_prog = Program::of(machine::parse(dead_or).unwrap(), &BTreeMap::new()).unwrap();
+    let do_check = do_prog.check_all(&BTreeMap::new());
+    let do_flat = do_prog.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+    assert!(
+        do_check
+            .iter()
+            .any(|d| d.message.contains("`@ok` can never match")),
+        "{do_check:?}"
+    );
+    assert!(
+        do_flat
+            .0
+            .iter()
+            .any(|d| d.message.contains("`@ok` can never match")),
+        "{do_flat}"
+    );
+
+    // 5d. Duplicate predecessor inside `< (...)`.
+    let dup_dep = r#"
+a -> @ok | skipped
+  s: $ true
+    @ok                         -> ^@ok
+    @fail                       -> ^skipped
+
+b = $ true
+
+bad -> @ok
+  run: a & b < (a(@ok) | a(skipped))
+    *                           -> ^@ok
+"#;
+    let dd_prog = Program::of(machine::parse(dup_dep).unwrap(), &BTreeMap::new()).unwrap();
+    let dd_err = dd_prog.flatten(Some("bad"), &BTreeMap::new()).unwrap_err();
+    assert!(
+        dd_err.0.iter().any(|d| d.message.contains("listed twice")),
+        "{dd_err}"
     );
 }

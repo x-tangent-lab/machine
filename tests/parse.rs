@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use machine::syntax::{
-    Argument, Body, Cap, Definition, Ending, Head, Limit, Literal, MachineDefinition, Module,
+    Argument, Body, Cap, Definition, Dep, Ending, Head, Limit, Literal, MachineDefinition, Module,
     Parameter, Pattern, PatternField, Step, Target, Term, TypeBody, TypeExpression, TypeField,
 };
 use machine::{ParseError, parse};
@@ -458,17 +458,68 @@ fn what_cannot_be_read_is_said_with_its_line() {
     assert_eq!(branches.len(), 4);
     assert!(matches!(
         &branches[2],
-        Term::After { after, .. } if after == &["api-build"]
+        Term::After {
+            after: Dep::Branch { name, when, .. },
+            ..
+        } if name == "api-build" && when.is_empty()
     ));
     assert!(matches!(
         &branches[3],
-        Term::After { term, after, .. }
-            if matches!(term.as_ref(), Term::Labeled { label, .. } if label == "e2e")
-            && after == &["api-build", "web-build"]
+        Term::After {
+            term,
+            after: Dep::All(deps),
+            ..
+        } if matches!(term.as_ref(), Term::Labeled { label, .. } if label == "e2e")
+            && deps.len() == 2
+            && matches!(&deps[0], Dep::Branch { name, when, .. } if name == "api-build" && when.is_empty())
+            && matches!(&deps[1], Dep::Branch { name, when, .. } if name == "web-build" && when.is_empty())
+    ));
+    let filtered = parse(
+        "flow = (a & b & c < a(@ok | skipped) & d < (a(@fail) | b(*)) & e < ((a(@ok) | b(@ok)), c(@ok)))\n",
+    )
+    .unwrap();
+    let Body::Step(Step::Run(Term::Side(fbranches))) = &machine(&filtered, "flow").body else {
+        panic!("filtered side")
+    };
+    assert!(matches!(
+        &fbranches[2],
+        Term::After {
+            after: Dep::Branch { name, when, .. },
+            ..
+        } if name == "a" && when.len() == 2
+    ));
+    assert!(matches!(
+        &fbranches[3],
+        Term::After {
+            after: Dep::Any(items),
+            ..
+        } if items.len() == 2
+    ));
+    assert!(matches!(
+        &fbranches[4],
+        Term::After {
+            after: Dep::All(items),
+            ..
+        } if items.len() == 2 && matches!(&items[0], Dep::Any(inner) if inner.len() == 2)
     ));
     let wrong = refused("a = b < ()\n");
     assert_eq!(wrong.line, 1);
     assert!(wrong.message.contains("predecessor"));
+    let wrong = refused("a = b < c()\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("outcome pattern"));
+    let wrong = refused("a = (b & c & d < (b, c | b))\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("mix"));
+    let wrong = refused("a = (b & c & d < (b | c, b))\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("mix"));
+    let wrong = refused("a = (b & c < b([@ok]))\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("not a list"));
+    let wrong = refused("a = (b & c < b(@ok(X)))\n");
+    assert_eq!(wrong.line, 1);
+    assert!(wrong.message.contains("cannot bind"));
     let wrong = refused("a = c < b < a\n");
     assert_eq!(wrong.line, 1);
 

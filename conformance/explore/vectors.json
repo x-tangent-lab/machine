@@ -194,5 +194,41 @@
       "refused": [],
       "cut_short": false
     }
+  },
+  {
+    "name": "filtered-diamond-dag",
+    "source": "a -> @ok | skipped\n  s: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^skipped\n\nok-step -> @ok\n  s: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@ok\n\ndiamond -> @ok(both) | @ok(partial)\n  run: a & b: ok-step < a(@ok | skipped) & c: ok-step < a(@ok) & d: ok-step < (b, c)\n    [@ok, @ok, @ok, @ok]               -> ^@ok(both)\n    [skipped, @ok, @blocked, @blocked] -> ^@ok(partial)\n",
+    "start": "diamond",
+    "args": {},
+    "expected": {
+      "ends": {
+        "^@ok(both)": {
+          "paths": 1,
+          "shortest": [
+            "run:[@ok, @ok, @ok, @ok]",
+            "^@ok(both)"
+          ],
+          "longest": [
+            "run:[@ok, @ok, @ok, @ok]",
+            "^@ok(both)"
+          ]
+        },
+        "^@ok(partial)": {
+          "paths": 1,
+          "shortest": [
+            "run:[skipped, @ok, @blocked, @blocked]",
+            "^@ok(partial)"
+          ],
+          "longest": [
+            "run:[skipped, @ok, @blocked, @blocked]",
+            "^@ok(partial)"
+          ]
+        }
+      },
+      "unreached": [],
+      "untaken": [],
+      "refused": [],
+      "cut_short": false
+    }
   }
 ]

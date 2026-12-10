@@ -5,10 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::BranchDep;
+use crate::graph::written_pat;
 use crate::load::Name;
 use crate::print::shown_term;
 use crate::syntax::{
-    Argument, Body, Cap, Definition, Head, Limit, MachineDefinition, Parameter, Place, Rename,
+    Argument, Body, Cap, Definition, Dep, Head, Limit, MachineDefinition, Parameter, Place, Rename,
     Step as Written, Target, Term,
 };
 use crate::types::{
@@ -120,87 +122,42 @@ impl<'p> Expanding<'p> {
                 let mut seen_indices: BTreeMap<&str, Option<Vec<usize>>> = BTreeMap::new();
                 let mut items: Vec<SideItem<'p>> = Vec::new();
                 for (pos, raw_term) in each.iter().enumerate() {
-                    let (inner_term, dep_names, dep_place) = match raw_term {
+                    let (inner_term, dep_expr, dep_place) = match raw_term {
                         Term::After {
                             term,
                             after,
                             place: after_place,
-                        } => (term.as_ref(), after.as_slice(), *after_place),
-                        other => (other, &[][..], place),
+                        } => (term.as_ref(), Some(after), *after_place),
+                        other => (other, None, place),
                     };
-                    let mut resolved_deps = Vec::new();
-                    let mut seen_dep_names: BTreeSet<&str> = BTreeSet::new();
-                    for dep in dep_names {
-                        if !seen_dep_names.insert(dep.as_str()) {
-                            self.refuse(
-                                module,
-                                dep_place,
-                                format!("`{dep}` is listed twice after `<`"),
-                            );
-                            continue;
-                        }
-                        if term_names[pos] == Some(dep.as_str()) {
-                            self.refuse(
-                                module,
-                                dep_place,
-                                format!("`{dep}` cannot depend on itself"),
-                            );
-                            continue;
-                        }
-                        match seen_indices.get(dep.as_str()) {
-                            Some(Some(indices)) => {
-                                for &idx in indices {
-                                    if !resolved_deps.contains(&idx) {
-                                        resolved_deps.push(idx);
-                                    }
-                                }
-                            }
-                            Some(None) => {
-                                self.refuse(
-                                    module,
-                                    dep_place,
-                                    format!(
-                                        "`{dep}` matches more than one earlier branch: give each a label"
-                                    ),
-                                );
-                            }
-                            None => {
-                                if term_names[pos + 1..].contains(&Some(dep.as_str())) {
-                                    self.refuse(
-                                        module,
-                                        dep_place,
-                                        format!(
-                                            "`{dep}` must appear earlier in the list to be depended on"
-                                        ),
-                                    );
-                                } else {
-                                    self.refuse(
-                                        module,
-                                        dep_place,
-                                        format!("no earlier branch named `{dep}` in this list"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    resolved_deps.sort_unstable();
+                    let resolved_dep = dep_expr.and_then(|dep| {
+                        self.resolve_dep(dep, pos, &term_names, &seen_indices, scope, module)
+                    });
                     let base = items.len();
                     match self.plan(inner_term, scope, module, place) {
                         Plan::Side(inner) => {
                             for mut sub in inner {
-                                if sub.after.is_empty() {
-                                    sub.after = resolved_deps.clone();
-                                } else {
-                                    for dep in &mut sub.after {
-                                        *dep += base;
+                                sub.after = match (sub.after, &resolved_dep) {
+                                    (None, outer) => outer.clone(),
+                                    (Some(mut inner_dep), None) => {
+                                        inner_dep.shift(base);
+                                        Some(inner_dep)
                                     }
+                                    (Some(mut inner_dep), Some(outer)) => {
+                                        inner_dep.shift(base);
+                                        Some(BranchDep::All(vec![outer.clone(), inner_dep]))
+                                    }
+                                };
+                                if dep_expr.is_some() {
+                                    sub.after_place = dep_place;
                                 }
                                 items.push(sub);
                             }
                         }
                         plan => items.push(SideItem {
                             plan,
-                            after: resolved_deps,
+                            after: resolved_dep,
+                            after_place: dep_place,
                         }),
                     }
                     let added: Vec<usize> = (base..items.len()).collect();
@@ -853,7 +810,8 @@ impl<'p> Expanding<'p> {
                     .into_iter()
                     .map(|plan| SideItem {
                         plan,
-                        after: Vec::new(),
+                        after: None,
+                        after_place: place,
                     })
                     .collect(),
             )
@@ -914,6 +872,7 @@ impl<'p> Expanding<'p> {
                                 plan: Box::new(side_item.plan),
                             },
                             after: side_item.after,
+                            after_place: side_item.after_place,
                         })
                         .collect(),
                 ),
@@ -1358,31 +1317,31 @@ impl<'p> Expanding<'p> {
                     .iter()
                     .map(|item| self.plan_space(&item.plan))
                     .collect();
-                let after: Vec<Vec<usize>> = items.iter().map(|item| item.after.clone()).collect();
+                let after: Vec<Option<BranchDep>> =
+                    items.iter().map(|item| item.after.clone()).collect();
                 if self.modular {
-                    let ok = Pat::Outcome {
-                        head: Head::Ok,
-                        fields: None,
-                        bind: None,
-                    };
-                    for (index, deps) in after.iter().enumerate() {
-                        for &dep in deps {
-                            if !spaces[dep].may(&ok) {
-                                let (branch_mod, branch_place) = plan_origin(&items[index].plan);
-                                self.refuse(
-                                    branch_mod,
-                                    branch_place,
-                                    format!(
-                                        "branch `{}` can never start because `{}` never ends with `@ok`",
-                                        plan_label(&items[index].plan),
-                                        plan_label(&items[dep].plan),
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                    let names: Vec<String> = items
+                        .iter()
+                        .map(|item| plan_label(&item.plan).to_owned())
+                        .collect();
+                    let origins: Vec<(usize, Place)> = items
+                        .iter()
+                        .map(|item| {
+                            let (m, p) = plan_origin(&item.plan);
+                            (
+                                m,
+                                if item.after.is_some() {
+                                    item.after_place
+                                } else {
+                                    p
+                                },
+                            )
+                        })
+                        .collect();
+                    self.check_dag_deps(spaces, after, &names, &origins)
+                } else {
+                    Space::of(vec![Space::dag_list(spaces, after)])
                 }
-                Space::of(vec![Space::dag_list(spaces, after)])
             }
             Plan::ForEach(fe) => {
                 let each = self.plan_space(&fe.body);
@@ -1599,6 +1558,260 @@ impl<'p> Expanding<'p> {
         self.origins = saved_origins;
         self.wrong = saved_wrong;
         Some(space)
+    }
+
+    /// Resolves a parsed DAG dependency expression into compiled branch
+    /// indices and patterns, refusing unknown, forward, duplicate, or
+    /// ambiguous predecessor names.
+    fn resolve_dep(
+        &mut self,
+        dep: &Dep,
+        pos: usize,
+        term_names: &[Option<&str>],
+        seen_indices: &BTreeMap<&str, Option<Vec<usize>>>,
+        scope: &Scope<'p>,
+        module: usize,
+    ) -> Option<BranchDep> {
+        match dep {
+            Dep::Branch { name, when, place } => {
+                if term_names[pos] == Some(name.as_str()) {
+                    self.refuse(module, *place, format!("`{name}` cannot depend on itself"));
+                    return None;
+                }
+                match seen_indices.get(name.as_str()) {
+                    Some(Some(indices)) => {
+                        let saved_here = self.here;
+                        self.here = *place;
+                        let mut compiled = Vec::with_capacity(when.len());
+                        for pat in when {
+                            let mut names = BTreeSet::new();
+                            let mut typed = BTreeMap::new();
+                            compiled.push(self.pattern(
+                                pat,
+                                module,
+                                &scope.declared_type_params,
+                                &mut names,
+                                &mut typed,
+                            ));
+                        }
+                        self.here = saved_here;
+                        if indices.len() == 1 {
+                            Some(BranchDep::On {
+                                branch: indices[0],
+                                when: compiled,
+                            })
+                        } else {
+                            Some(BranchDep::All(
+                                indices
+                                    .iter()
+                                    .map(|&branch| BranchDep::On {
+                                        branch,
+                                        when: compiled.clone(),
+                                    })
+                                    .collect(),
+                            ))
+                        }
+                    }
+                    Some(None) => {
+                        self.refuse(
+                            module,
+                            *place,
+                            format!(
+                                "`{name}` matches more than one earlier branch: give each a label"
+                            ),
+                        );
+                        None
+                    }
+                    None => {
+                        if term_names[pos + 1..].contains(&Some(name.as_str())) {
+                            self.refuse(
+                                module,
+                                *place,
+                                format!(
+                                    "`{name}` must appear earlier in the list to be depended on"
+                                ),
+                            );
+                        } else {
+                            self.refuse(
+                                module,
+                                *place,
+                                format!("no earlier branch named `{name}` in this list"),
+                            );
+                        }
+                        None
+                    }
+                }
+            }
+            Dep::All(items) | Dep::Any(items) => {
+                let is_any = matches!(dep, Dep::Any(_));
+                let mut seen_direct: BTreeSet<&str> = BTreeSet::new();
+                let mut resolved = Vec::new();
+                for item in items {
+                    if let Dep::Branch { name, place, .. } = item
+                        && !seen_direct.insert(name.as_str())
+                    {
+                        self.refuse(
+                            module,
+                            *place,
+                            format!("`{name}` is listed twice after `<`"),
+                        );
+                        continue;
+                    }
+                    if let Some(sub) =
+                        self.resolve_dep(item, pos, term_names, seen_indices, scope, module)
+                    {
+                        resolved.push(sub);
+                    }
+                }
+                match resolved.len() {
+                    0 => None,
+                    1 => resolved.into_iter().next(),
+                    _ if is_any => Some(BranchDep::Any(resolved)),
+                    _ => Some(BranchDep::All(resolved)),
+                }
+            }
+        }
+    }
+
+    /// Validates DAG edge pattern reachability, non-redundancy, and branch
+    /// startability (including diamond consistency), returning the DAG list's
+    /// outcome `Space`.
+    pub(super) fn check_dag_deps(
+        &mut self,
+        spaces: Vec<Space>,
+        afters: Vec<Option<BranchDep>>,
+        names: &[String],
+        origins: &[(usize, Place)],
+    ) -> Space {
+        let (shape, effective, can_runs) = Space::dag_list_checked(spaces, afters.clone());
+        for (index, after) in afters.iter().enumerate() {
+            let Some(dep) = after else { continue };
+            let (branch_mod, branch_place) = origins[index];
+            let mut reported_unrunnable = false;
+            self.check_dep_node(
+                dep,
+                false,
+                index,
+                &effective,
+                names,
+                branch_mod,
+                branch_place,
+                &mut reported_unrunnable,
+            );
+            if !can_runs[index] && !reported_unrunnable {
+                self.refuse(
+                    branch_mod,
+                    branch_place,
+                    format!(
+                        "branch `{}` can never start: no run satisfies its `<` dependency",
+                        names[index]
+                    ),
+                );
+            }
+        }
+        Space::of(vec![shape])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_dep_node(
+        &mut self,
+        dep: &BranchDep,
+        in_any: bool,
+        index: usize,
+        effective: &[Space],
+        names: &[String],
+        branch_mod: usize,
+        branch_place: Place,
+        reported_unrunnable: &mut bool,
+    ) {
+        match dep {
+            BranchDep::On { branch, when } => {
+                let pred = *branch;
+                if when.is_empty() {
+                    if !effective[pred].may(&BranchDep::ok_pat()) {
+                        if in_any {
+                            self.refuse(
+                                branch_mod,
+                                branch_place,
+                                format!(
+                                    "`@ok` can never match: `{}` never ends with it",
+                                    names[pred]
+                                ),
+                            );
+                        } else {
+                            self.refuse(
+                                branch_mod,
+                                branch_place,
+                                format!(
+                                    "branch `{}` can never start because `{}` never ends with `@ok`",
+                                    names[index], names[pred]
+                                ),
+                            );
+                            *reported_unrunnable = true;
+                        }
+                    }
+                } else {
+                    let mut remaining = effective[pred].clone();
+                    let mut any_matched = false;
+                    for pat in when {
+                        if !effective[pred].may(pat) {
+                            self.refuse(
+                                branch_mod,
+                                branch_place,
+                                format!(
+                                    "`{}` can never match: `{}` never ends with it",
+                                    written_pat(pat),
+                                    names[pred]
+                                ),
+                            );
+                        } else if !remaining.may(pat) {
+                            self.refuse(
+                                branch_mod,
+                                branch_place,
+                                format!(
+                                    "`{}` is already covered by an earlier pattern",
+                                    written_pat(pat)
+                                ),
+                            );
+                        } else {
+                            any_matched = true;
+                            remaining = remaining.minus(pat);
+                        }
+                    }
+                    if !any_matched && !in_any {
+                        *reported_unrunnable = true;
+                    }
+                }
+            }
+            BranchDep::All(items) => {
+                for item in items {
+                    self.check_dep_node(
+                        item,
+                        in_any,
+                        index,
+                        effective,
+                        names,
+                        branch_mod,
+                        branch_place,
+                        reported_unrunnable,
+                    );
+                }
+            }
+            BranchDep::Any(items) => {
+                for item in items {
+                    self.check_dep_node(
+                        item,
+                        true,
+                        index,
+                        effective,
+                        names,
+                        branch_mod,
+                        branch_place,
+                        reported_unrunnable,
+                    );
+                }
+            }
+        }
     }
 }
 

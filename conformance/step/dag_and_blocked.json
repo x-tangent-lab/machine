@@ -4,7 +4,7 @@
   "start": "top",
   "args": {},
   "flat": {
-    "schema_version": 1,
+    "schema_version": 2,
     "machine": "top",
     "start": "run",
     "states": {
@@ -454,9 +454,11 @@
                 ]
               }
             },
-            "after": [
-              0
-            ]
+            "after": {
+              "on": {
+                "branch": 0
+              }
+            }
           },
           {
             "machine": "d",
@@ -573,10 +575,20 @@
                 ]
               }
             },
-            "after": [
-              0,
-              1
-            ]
+            "after": {
+              "all": [
+                {
+                  "on": {
+                    "branch": 0
+                  }
+                },
+                {
+                  "on": {
+                    "branch": 1
+                  }
+                }
+              ]
+            }
           }
         ],
         "arms": [

@@ -145,5 +145,25 @@
     "start": "top",
     "ok": false,
     "contains": "is never used"
+  },
+  {
+    "name": "accepts-filtered-and-or-dag-edges",
+    "source": "probe -> @ok | skipped | @fail\n  p: $ true\n    @ok(skip, *)                -> ^skipped\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail\n\nother -> @ok | @fail\n  o: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail\n\nwork = $ true\n\nflow -> @ok | @fail\n  run: probe & other & r: work < probe & s: work < (probe(@ok | skipped), other) & a: work < (probe(@fail) | other(@fail))\n    [@ok, @ok, @ok, @ok, @blocked]          -> ^@ok\n    [skipped, @ok, @blocked, @ok, @blocked] -> ^@ok\n    *                                       -> ^@fail\n",
+    "start": "flow",
+    "ok": true
+  },
+  {
+    "name": "refuses-contradictory-diamond-dag",
+    "source": "a -> @ok | @fail\n  s: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@fail\n\nok-step -> @ok\n  s: $ true\n    @ok                         -> ^@ok\n    @fail                       -> ^@ok\n\nbad -> @ok\n  run: a & b: ok-step < a(@ok) & c: ok-step < a(@fail) & d: ok-step < (b, c)\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "can never start"
+  },
+  {
+    "name": "refuses-impossible-dag-edge-pattern",
+    "source": "a = $ true\nb = $ true\n\nbad -> @ok\n  run: a & b < a(nope)\n    *                           -> ^@ok\n",
+    "start": "bad",
+    "ok": false,
+    "contains": "`nope` can never match"
   }
 ]

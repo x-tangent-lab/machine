@@ -20,6 +20,11 @@
     "expected": "use std: fail-fast\n\nwork(T) = $ echo \"$T\"\n\nrollout(TARGETS: [Text]) -> @ok([@ok(...)]) | @fail(...)\n  run: fail-fast(work(T) for T in TARGETS)\n    @ok(OKS)                    -> ^@ok(OKS)\n    @fail as F                  -> ^F\n"
   },
   {
+    "name": "filtered-and-or-dag-edges",
+    "input": "flow -> @ok\n  run: probe & other & summary < (probe(@ok|skipped), other) & alert < (probe(@fail)|other(@fail))\n    * -> ^@ok\n",
+    "expected": "flow -> @ok\n  run: probe\n      & other\n      & summary < (probe(@ok | skipped), other)\n      & alert < (probe(@fail) | other(@fail))\n    *                           -> ^@ok\n"
+  },
+  {
     "name": "refuses-tab-indentation",
     "input": "top -> @ok\n\trun: ()\n\t\t@ok -> ^@ok\n",
     "error_line": 2

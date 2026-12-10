@@ -308,4 +308,51 @@ fn deserialized_corrupt_flat_and_position_never_panic() {
     .unwrap();
     assert!(flat.validate_position(&bad_branches_pos).is_err());
     assert!(flat.next(&bad_branches_pos, "run/a", &Val::ok()).is_err());
+
+    // 4. Corrupt deserialized `BranchDep` (empty group / out-of-range index) is
+    //    flagged by `Flat::check` and never panics in `graph()` or `start()`.
+    let bad_dep_flat: Flat = serde_json::from_value(serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "machine": "bad-dep",
+        "start": "run",
+        "states": {
+            "run": {
+                "parallel": [
+                    {
+                        "machine": "a",
+                        "start": "a/end",
+                        "states": { "a/end": { "end": {} } },
+                        "after": { "any": [] }
+                    },
+                    {
+                        "machine": "b",
+                        "start": "b/end",
+                        "states": { "b/end": { "end": {} } },
+                        "after": { "on": { "branch": 99 } }
+                    }
+                ],
+                "arms": [{
+                    "patterns": [{ "anything": {} }],
+                    "written": "*",
+                    "to": { "end": { "state": "^@ok", "outcome": { "known": { "kind": "@ok", "values": [] } } } }
+                }]
+            },
+            "^@ok": { "end": {} }
+        }
+    }))
+    .unwrap();
+    let bad_dep_diags = bad_dep_flat.check();
+    assert!(
+        bad_dep_diags
+            .iter()
+            .any(|d| d.message.contains("empty dependency group")),
+        "{bad_dep_diags:?}"
+    );
+    assert!(
+        bad_dep_diags
+            .iter()
+            .any(|d| d.message.contains("branch 99")),
+        "{bad_dep_diags:?}"
+    );
+    let _ = bad_dep_flat.graph();
 }
