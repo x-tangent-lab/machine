@@ -57,6 +57,10 @@ impl Flat {
 
     /// Explores the machine, and gives the outcomes it can end with too.
     fn explored(&self) -> (Exploration, Vec<Val>) {
+        self.explored_with(BTreeMap::new())
+    }
+
+    fn explored_with(&self, initial_slots: BTreeMap<String, Val>) -> (Exploration, Vec<Val>) {
         let mut exploring = Exploring {
             flat: self,
             found: Exploration::default(),
@@ -71,8 +75,21 @@ impl Flat {
             match &step.does {
                 Does::Parallel(branches) => {
                     let mut ends = Vec::new();
-                    for branch in branches {
-                        let (found, outcomes) = branch.flat.explored();
+                    for (index, branch) in branches.iter().enumerate() {
+                        let mut branch_slots = initial_slots.clone();
+                        if let Some(dep) = &branch.after
+                            && let Some(assigned) =
+                                solve_ancestors(&branches[..=index], &ends, index)
+                        {
+                            let refs: Vec<Option<&Val>> =
+                                assigned.iter().map(Option::as_ref).collect();
+                            if let crate::DepTruth::True(bound) = dep.eval_kleene(&refs) {
+                                for (k, v) in bound {
+                                    branch_slots.insert(format!("@dag:{k}"), v);
+                                }
+                            }
+                        }
+                        let (found, outcomes) = branch.flat.explored_with(branch_slots);
                         exploring.found.unreached.extend(found.unreached);
                         exploring.found.untaken.extend(found.untaken);
                         exploring.refused.extend(found.refused);
@@ -84,7 +101,7 @@ impl Flat {
                         .insert(name, joins(self, name, branches, &ends));
                 }
                 Does::ForEach(for_each) => {
-                    let (found, outcomes) = for_each.body.explored();
+                    let (found, outcomes) = for_each.body.explored_with(initial_slots.clone());
                     exploring
                         .found
                         .unreached
@@ -109,7 +126,7 @@ impl Flat {
                 _ => {}
             }
         }
-        match self.start_explore() {
+        match self.start_explore_with(initial_slots) {
             Ok(start) => exploring.walk(start, &mut Vec::new()),
             Err(refused) => {
                 exploring.refused.insert((refused.state, refused.outcome));

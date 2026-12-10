@@ -899,8 +899,11 @@ impl Flat {
 
     /// Where exploration starts: like [`Flat::start`], but leaves dynamic
     /// `for` states paused so `explore` can drive them with abstract joins.
-    pub(crate) fn start_explore(&self) -> Result<Position, Refused> {
-        self.start_with(BTreeMap::new(), true)
+    pub(crate) fn start_explore_with(
+        &self,
+        slots: BTreeMap<String, Val>,
+    ) -> Result<Position, Refused> {
+        self.start_with(slots, true)
     }
 
     /// Where a run starts with the values that it is given already: those a
@@ -1269,8 +1272,12 @@ impl Flat {
                 DepTruth::False => {
                     position.branches[index] = BranchState::Blocked;
                 }
-                DepTruth::True(_bound) => {
-                    let started = branch.flat.start_with(position.slots.clone(), exploring)?;
+                DepTruth::True(bound) => {
+                    let mut slots = position.slots.clone();
+                    for (name, val) in bound {
+                        slots.insert(format!("@dag:{name}"), val);
+                    }
+                    let started = branch.flat.start_with(slots, exploring)?;
                     position.branches[index] = BranchState::Active(started);
                 }
                 DepTruth::Unknown => {}
