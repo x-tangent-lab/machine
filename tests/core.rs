@@ -356,3 +356,124 @@ fn deserialized_corrupt_flat_and_position_never_panic() {
     );
     let _ = bad_dep_flat.graph();
 }
+
+#[test]
+fn guide_examples_parse_format_and_check() {
+    let guide = include_str!("../GUIDE.md");
+    let mut lines = guide.lines().enumerate().peekable();
+    let mut pending_refuse: Option<String> = None;
+    let mut pending_modules: Vec<String> = Vec::new();
+    let mut collected_modules: Vec<(String, String)> = Vec::new();
+    let mut valid_count = 0usize;
+    let mut refuse_count = 0usize;
+
+    let check_program = |label: &str, entry_src: &str, libs: &[(String, String)]| {
+        assert_eq!(
+            format(entry_src).unwrap_or_else(|e| panic!("{label}: format failed: {e}")),
+            entry_src,
+            "{label}: GUIDE.md example is not in canonical `machine fmt` layout"
+        );
+        let entry = parse(entry_src).unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
+        let mut modules = BTreeMap::new();
+        for (name, src) in libs {
+            assert_eq!(
+                format(src).unwrap_or_else(|e| panic!("{label} ({name}): format failed: {e}")),
+                *src,
+                "{label} ({name}): GUIDE.md module is not in canonical `machine fmt` layout"
+            );
+            let parsed =
+                parse(src).unwrap_or_else(|e| panic!("{label} ({name}): parse failed: {e}"));
+            modules.insert(PathBuf::from(name), parsed);
+        }
+        let machine_names: Vec<String> = entry
+            .definitions
+            .iter()
+            .filter_map(|def| match def {
+                machine::syntax::Definition::Machine(m) => Some(m.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let program =
+            Program::of(entry, &modules).unwrap_or_else(|e| panic!("{label}: load failed: {e}"));
+        let diags = program.check_all(&BTreeMap::new());
+        assert!(
+            diags.is_empty(),
+            "{label}: unexpected check_all diagnostics: {diags:?}"
+        );
+        for name in machine_names {
+            let flat = program
+                .flatten(Some(&name), &BTreeMap::new())
+                .unwrap_or_else(|e| panic!("{label} ({name}): flatten failed: {e}"));
+            let flat_diags = flat.check();
+            assert!(
+                flat_diags.is_empty(),
+                "{label} ({name}): unexpected Flat::check diagnostics: {flat_diags:?}"
+            );
+        }
+    };
+
+    while let Some((idx, line)) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("<!-- refuse:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            pending_refuse = Some(rest.trim().to_owned());
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("<!-- module-set:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            pending_modules = rest.split(',').map(|s| s.trim().to_owned()).collect();
+            collected_modules.clear();
+            continue;
+        }
+        if trimmed == "```machine" {
+            let start_line = idx + 1;
+            let mut block = String::new();
+            for (_, body_line) in lines.by_ref() {
+                if body_line.trim() == "```" {
+                    break;
+                }
+                block.push_str(body_line);
+                block.push('\n');
+            }
+            if let Some(expected) = pending_refuse.take() {
+                let parsed = parse(&block).unwrap_or_else(|e| {
+                    panic!("GUIDE.md line {start_line}: refused example failed to parse: {e}")
+                });
+                let program = Program::of(parsed, &BTreeMap::new()).unwrap_or_else(|e| {
+                    panic!("GUIDE.md line {start_line}: refused example failed to load: {e}")
+                });
+                let diags = program.check_all(&BTreeMap::new());
+                assert!(
+                    diags.iter().any(|d| d.message.contains(&expected)),
+                    "GUIDE.md line {start_line}: expected refusal containing `{expected}`, got {diags:?}"
+                );
+                refuse_count += 1;
+            } else if !pending_modules.is_empty() {
+                let name = pending_modules.remove(0);
+                collected_modules.push((name, block));
+                if pending_modules.is_empty() {
+                    let (entry_name, entry_src) = collected_modules.pop().expect("entry module");
+                    check_program(
+                        &format!("GUIDE.md line {start_line} ({entry_name})"),
+                        &entry_src,
+                        &collected_modules,
+                    );
+                    collected_modules.clear();
+                    valid_count += 1;
+                }
+            } else {
+                check_program(&format!("GUIDE.md line {start_line}"), &block, &[]);
+                valid_count += 1;
+            }
+        }
+    }
+
+    assert!(pending_refuse.is_none(), "dangling refuse directive");
+    assert!(pending_modules.is_empty(), "incomplete module-set");
+    assert!(valid_count >= 7, "expected >= 7 valid guide examples");
+    assert!(refuse_count >= 5, "expected >= 5 refused guide examples");
+}
