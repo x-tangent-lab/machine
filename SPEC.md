@@ -2,7 +2,7 @@
 
 Describe state machines in a language of their own, load their files into one flat machine, check it, explore every path it can take, draw it, run it, and write the files in one layout.
 
-This describes the crate as it is on `main` on 6 December 2026.
+This describes the crate as it is on `main` (v2, `schema_version = 2`). For the formal mathematical semantics see [MODEL.md](MODEL.md); for a progressive tutorial and cookbook see [GUIDE.md](GUIDE.md); for the JSON wire format see [IR.md](IR.md).
 
 ## Scope
 
@@ -15,9 +15,9 @@ This describes the crate as it is on `main` on 6 December 2026.
 - Write a machine file in one layout, which changes nothing it means.
 - Let a program build machines in code: the syntax tree of a file is public.
 - It does not know what data means, or what a wait is for. Both are for the caller.
-- It does not build a machine during a run. Every state and arm is known when the files load: a list that a run finds never becomes items.
+- It does not build arbitrary new machines during a run. Every state graph and arm is known and verified when the files load (dynamic `for`/`each` and stateful folds instantiate a statically checked body over a runtime list).
 - A work state (`$`, `[…]`, `{…}`) or a wait (`?`) may carry a time limit, as a duration literal (`10m`) or a machine parameter holding a duration (`TIMEOUT`); work commands that exceed their limit have their process group terminated and end with `@timeout`.
-- It does not let machines side by side tell each other anything.
+- It does not let independent concurrent branches communicate mid-flight (downstream DAG branches receive outcomes and typed values from earlier branches once they finish).
 
 ## Rules
 

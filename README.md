@@ -39,7 +39,7 @@ Describe state machines in a language of their own, load them into one flat mach
   - `run`: adds filesystem loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`), and shell command work/wait runners (`Running`, `answer`).
   - `command` (default, implies `run`): adds the `machine` CLI binary.
 
-See [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 2`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
+See [GUIDE.md](GUIDE.md) for a progressive guide and pattern cookbook, [MODEL.md](MODEL.md) for the formal mathematical model and operational semantics, [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 2`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
 
 ## What it does not do
 
