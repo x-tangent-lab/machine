@@ -70,7 +70,7 @@ step test-unit [crate] (clippy):
 step test-doc [crate, ./README.md] (clippy):
   $ cargo test --locked --doc
 
-step test-core [core, ./tests/{{suite}}.rs, ./tests/factory/**] (clippy):
+step test-core [core, ./tests/{{suite}}.rs, ./tests/factory/**, ./GUIDE.md] (clippy):
   matrix:
     axes:
       suite = [core, parse, layout]
@@ -94,7 +94,7 @@ step test-stress [crate, ./tests/stress.rs] (clippy):
       features = { default = "", no-default = "--no-default-features" }
   $ cargo test --locked {{features}} --test stress
 
-step test-musl [crate, ./tests/**, ./conformance/**] (clippy):
+step test-musl [crate, ./tests/**, ./conformance/**, ./GUIDE.md] (clippy):
   $ rustup target add x86_64-unknown-linux-musl
   $ cargo test --target x86_64-unknown-linux-musl --locked
 
