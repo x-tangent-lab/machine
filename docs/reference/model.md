@@ -1,6 +1,6 @@
 # Mathematical Model and Operational Semantics of `machine`
 
-This document defines the formal mathematical model of `machine`: its value and type domains, outcome-space lattice, pattern algebra, Kleene 3-valued static DAG semantics, call-scoped cap termination checking, small-step operational semantics, and symbolic exploration. For surface syntax, CLI, and library API rules see [SPEC.md](SPEC.md); for the `schema_version = 1` JSON wire format see [IR.md](IR.md); for practical modeling patterns and tutorials see [GUIDE.md](GUIDE.md).
+This document defines the formal mathematical model of `machine`: its value and type domains, outcome-space lattice, pattern algebra, Kleene 3-valued static DAG semantics, call-scoped cap termination checking, small-step operational semantics, and symbolic exploration. For surface syntax, CLI, and library API rules see [spec.md](../spec.md); for the `schema_version = 1` JSON wire format see [ir.md](ir.md); for practical modeling patterns and tutorials see [guide.md](../guide.md).
 
 ---
 

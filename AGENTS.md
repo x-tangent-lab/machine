@@ -6,16 +6,16 @@ These are the owner's rules. They come before any preference of yours.
 
 - Every piece of logic, every definition and every statement in a document lives in exactly one place: the right one. Never duplicate. When something is needed twice, it moves to a shared place, or one side depends on the other.
 - No dead code: no prototypes, reference copies, commented-out code or unused paths.
-- The spec of the crate is `SPEC.md`: what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
+- The spec of the crate is `docs/spec.md` (with architecture decision records in `docs/adr/`): what it does, what was decided and by whom, what is not built and what is open. A change to what the crate does changes it too, in the same pull request.
 
 ## A library and a command, with a scope
 
-- The repository holds one crate with a stated scope: an independent library, and the command `machine`. It holds no logic that belongs to another scope.
-- The command does the job from a description given as a chain of TOML files and operations, which holds what the library is given, under the same names. The command can do nothing that the library cannot.
+- The repository uses a virtual Cargo workspace under `crates/` (`crates/machine/` -> `x-tangent-lab-machine`, library name `machine`, binary name `machine`). It holds no logic that belongs to another scope.
+- The command does the job from a description given as a chain of TOML/JSON config files and CLI overrides, which holds what the library is given, under the same names. The command can do nothing that the library cannot.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
 - It is a generic solution to its problem. Do not assume it has one user: when it can offer everything its mechanism allows, it does.
-- The README states the crate's scope and shows a few toy examples, each showing several of the crate's capabilities, with comments that name each one. An example is a file for the command wherever a file can say it, with the same in code folded below it. The tests run the code.
+- The README states the crate's scope and shows concise examples demonstrating several of the crate's capabilities, with comments that name each one. The tests run the Rust code examples.
 - The version of each dependency is in one place, the manifest.
 
 ## Tests
@@ -41,6 +41,7 @@ These are the owner's rules. They come before any preference of yours.
 - A pull request's description has no template. It says why first, in one paragraph or under `## Motivation`. Then `## Design` has one bullet per notable choice, with its key words in bold. It ends with `## Tests`, or with one line that says which checks pass.
 - CI checks every pull request: the format, the lints with every warning refused, and the tests. A pull request is merged once that run has passed.
 - A pull request is merged with a merge commit.
+- A version is a tag on `main`, such as `v0.1.0`, on a commit whose check passed.
 - No credit to an AI in a commit or a pull request.
 
 ## Priorities

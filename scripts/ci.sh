@@ -28,6 +28,9 @@ step() {
   printf '\n==> %s\n' "$1"
 }
 
+step "llms-full-check"
+python3 scripts/build_llms_full.py --check
+
 step "fmt-rust"
 cargo fmt --check
 

@@ -1,6 +1,6 @@
 # Using `machine`: Guide and Cookbook
 
-This guide teaches how to model workflows in `machine`, pick the right construct, run machines from the CLI, embed the Rust library, and fix common static refusals. For the normative language and API reference see [SPEC.md](SPEC.md); for the formal mathematical semantics see [MODEL.md](MODEL.md); for the JSON wire format see [IR.md](IR.md).
+This guide teaches how to model workflows in `machine`, pick the right construct, run machines from the CLI, embed the Rust library, and fix common static refusals. For the normative language and API reference see [spec.md](spec.md); for the formal mathematical semantics see [reference/model.md](reference/model.md); for the JSON wire format see [reference/ir.md](reference/ir.md).
 
 ---
 
@@ -412,7 +412,7 @@ Both `Flat` and `Position` implement `serde::Serialize` and `serde::Deserialize`
 
 ### Multi-Threaded Runner (`features = ["run"]`)
 
-With `run` enabled, use `Program::load(entry, &roots)` and `flat.run_with(work_fn, wait_fn, RunOptions { concurrency: Some(4), cancel: Some(cancel), .. })` — or pass `Running::default()` to run `$` / `[…]` commands with Unix process-group cleanup on timeout, cancellation, or `!` early exit. See [SPEC.md](SPEC.md) for the full API signature list.
+With `run` enabled, use `Program::load(entry, &roots)` and `flat.run_with(work_fn, wait_fn, RunOptions { concurrency: Some(4), cancel: Some(cancel), .. })` — or pass `Running::default()` to run `$` / `[…]` commands with Unix process-group cleanup on timeout, cancellation, or `!` early exit. See [spec.md](spec.md) for the full API signature list.
 
 ---
 
