@@ -4794,7 +4794,7 @@ migrate(FILES: [Text], BASE: Acc) -> @ok(Acc) | conflict(Text) | @fail(Text)
         )
         .unwrap();
     assert!(fold_flat.check().is_empty());
-    // Flat JSON round-trip (`schema_version = 2`).
+    // Flat JSON round-trip (`schema_version = 1`).
     let flat_json = serde_json::to_string(&fold_flat).unwrap();
     let fold_flat: machine::Flat = serde_json::from_str(&flat_json).unwrap();
     assert!(fold_flat.graph().contains("each F in"));
@@ -5307,7 +5307,7 @@ spin(MODE) -> @ok | @fail(capped)
                 ]),
             )
             .unwrap();
-        // Flat JSON round-trip (`schema_version = 2`).
+        // Flat JSON round-trip (`schema_version = 1`).
         let flat: machine::Flat =
             serde_json::from_str(&serde_json::to_string(&flat).unwrap()).unwrap();
         let pos = flat.start().unwrap();

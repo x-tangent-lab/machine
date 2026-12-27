@@ -85,7 +85,7 @@ enum Command {
     },
     /// Explore every path of the flat machine and print JSON lines.
     Explore,
-    /// Print the flat machine as versioned JSON (`schema_version = 2`).
+    /// Print the flat machine as versioned JSON (`schema_version = 1`).
     Flatten,
     /// Print the flat machine as a Graphviz DOT graph.
     Graph,

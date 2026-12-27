@@ -24,7 +24,7 @@ Describe state machines in a language of their own, load them into one flat mach
 - Draw the flat machine as a graph in DOT, the language of Graphviz: each state with what it does and its cap, each arm with its pattern, and a box for each call and each machine side by side.
 - Run the flat machine, once nothing in it misses a value or a machine:
   - step by step: from a position, what it waits for, filled in, and the next position once one of them has ended with an outcome, which changes nothing;
-  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time (with optional work-only `concurrency` limit and `Cancel` handle), to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are versioned JSON (`schema_version = 2`) that can be kept or executed by any conformant runtime.
+  - or a whole run from a position, with the work and the waits done by the caller, those of machines side by side at the same time (with optional work-only `concurrency` limit and `Cancel` handle), to the end of the machine. A wait may have no answer yet: once nothing else is left to do, the run stops, at a position from which a run goes on later. A flat machine and a position are versioned JSON (`schema_version = 1`) that can be kept or executed by any conformant runtime.
 - Run work as commands, and answer a wait with a shell command, which writes the answer, or writes nothing when it asked for an answer that comes later. What commands write is always kept as their outcome's values, and is shown as it comes (automatically prefixed with `[<state>] ` when multiple work tasks run concurrently, or routed through a line-buffered `on_output` hook), kept in files for each run of each state, both, or neither. Working directory (`dir`), base environment (`env`), a prefix such as `time` or `nice`, and `before`/`after` hooks configure how commands run, and Unix process groups ensure timeouts, cancellation, and `!` early-exit arms terminate entire process trees.
 - Write a machine file in one layout, which changes nothing it means:
   - two spaces for each level, and the `->` of all the arms of a machine in one column: 32 columns in, or one space after its longest pattern;
@@ -39,7 +39,7 @@ Describe state machines in a language of their own, load them into one flat mach
   - `run`: adds filesystem loading (`Program::load`), multi-threaded execution (`Flat::run`, `Flat::run_with`), and shell command work/wait runners (`Running`, `answer`).
   - `command` (default, implies `run`): adds the `machine` CLI binary.
 
-See [GUIDE.md](GUIDE.md) for a progressive guide and pattern cookbook, [MODEL.md](MODEL.md) for the formal mathematical model and operational semantics, [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 2`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
+See [GUIDE.md](GUIDE.md) for a progressive guide and pattern cookbook, [MODEL.md](MODEL.md) for the formal mathematical model and operational semantics, [SPEC.md](SPEC.md) for the complete language specification, [IR.md](IR.md) for the versioned JSON IR (`schema_version = 1`) and stepping rules, and [conformance/](conformance/README.md) for the language-neutral golden conformance suite.
 
 ## What it does not do
 

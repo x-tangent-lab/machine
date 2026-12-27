@@ -42,11 +42,11 @@ pub use crate::value::{Bindings, Data, Expr, Pat, PatField, Piece, Reading, Scop
 /// Version of the `machine` JSON IR (`Flat`, `Position`, `Saved`).
 ///
 /// Top-level serialized `Flat`, `Position`, and `Saved` documents include
-/// `"schema_version": 2` and strictly reject missing or unsupported versions
+/// `"schema_version": 1` and strictly reject missing or unsupported versions
 /// on deserialization.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 1;
 
-/// Zero-sized serde marker emitting `"schema_version": 2` and strictly
+/// Zero-sized serde marker emitting `"schema_version": 1` and strictly
 /// rejecting missing or unsupported schema versions on deserialization.
 struct SchemaVersion;
 
