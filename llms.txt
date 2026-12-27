@@ -1,0 +1,28 @@
+# machine
+
+> Typed state-machine language, pure `wasm32`-ready core library (`x-tangent-lab-machine` -> `use machine`), strictly versioned JSON IR (`schema_version = 1`), static verifier/explorer/Graphviz drawer/canonical formatter, and `machine` CLI for running shell commands, external waits, static DAGs, dynamic `for`/`each` loops, stateful folds, and `save`/`resume` checkpoints.
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/README.md): Scope, install snippets, architecture diagram, quick start, feature tiers, and CLI overview.
+- [docs/README.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/README.md): Documentation index across guide, normative specification, formal model, JSON IR reference, and ADRs.
+- [docs/guide.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/guide.md): Progressive tutorial and pattern cookbook covering construct selection, DAGs, dynamic loops, folds, waits, `save`/`resume`, and Rust embedding.
+- [docs/spec.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/spec.md): Normative specification covering syntax, modules, types, outcome polymorphism, patterns, steps, caps, formatter rules, Rust library API, and CLI behavior.
+- [docs/reference/model.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/reference/model.md): Formal mathematical model, outcome-space lattice, Kleene 3-valued DAG semantics, cap-bounded termination, small-step operational semantics, and symbolic exploration.
+- [docs/reference/ir.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/reference/ir.md): Versioned JSON IR (`schema_version = 1`) for `Flat`, `Position`, `Task`/`Doing`, `Val`, `Exploration`, `Diagnostic`, `Saved`, and CLI NDJSON events.
+- [conformance/README.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/conformance/README.md): Language-neutral golden conformance test suite for independent compilers and runtimes.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/machine/main/llms-full.txt): Single-file concatenated documentation bundle.
+
+## Architecture Decision Records
+
+- [docs/adr/0001-explicit-arms-and-static-flattening.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/adr/0001-explicit-arms-and-static-flattening.md): Explicit arms for every outcome, acyclic call graph, and cap-bounded finite flattening.
+- [docs/adr/0002-typed-outcomes-and-polymorphic-std.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/adr/0002-typed-outcomes-and-polymorphic-std.md): Typed outcomes, fixed kind hierarchy, and polymorphic `std` combinators in `.machine` source.
+- [docs/adr/0003-pure-core-and-versioned-json-ir.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/adr/0003-pure-core-and-versioned-json-ir.md): Three-tier `wasm32`-ready feature split and strict `SCHEMA_VERSION = 1` JSON IR framing.
+- [docs/adr/0004-kleene-dag-gates-and-early-exit-cancellation.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/adr/0004-kleene-dag-gates-and-early-exit-cancellation.md): Kleene 3-valued static DAG gates, `!` early-exit arms, and Unix process-group cancellation.
+
+## Project Policies & Releases
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/CHANGELOG.md): Version history following Keep a Changelog and SemVer.
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/CONTRIBUTING.md): Issues-only contribution policy (bug reports and feature requests welcome; external pull requests closed).
+- [GOVERNANCE.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/GOVERNANCE.md): Maintainer authority, licensing, and SemVer/IR compatibility policy.
+- [SECURITY.md](https://raw.githubusercontent.com/x-tangent-lab/machine/main/SECURITY.md): Supported versions and private vulnerability reporting process.
