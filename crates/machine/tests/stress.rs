@@ -1,7 +1,7 @@
 //! Adversarial, property-based, and resource-accounting stress tests for `machine`.
 //!
 //! Pure-core invariants (fuzzing, AST round-tripping, randomized DAG oracles,
-//! `match`/fold/`each` soundness, explorer replay, and `schema_version = 2` wire
+//! `match`/fold/`each` soundness, explorer replay, and `schema_version = 1` wire
 //! hardening) run under `--no-default-features` as well as default features.
 //! Runtime concurrency, process-group cancellation, fd/thread accounting, and
 //! save/resume churn tests are gated on `#[cfg(feature = "run")]`.
@@ -1234,11 +1234,11 @@ top(ENV, XS: [Text]) -> @ok(Number) | @fail(Text)
 }
 
 // ============================================================================
-// 5. Wire Format (`schema_version = 2`) Adversarial Corruption Hardening
+// 5. Wire Format (`schema_version = 1`) Adversarial Corruption Hardening
 // ============================================================================
 
 #[test]
-fn wire_format_v2_adversarial_corruption_never_panics() {
+fn wire_format_adversarial_corruption_never_panics() {
     let src = r#"
 bump(X, N: Number) -> @ok(Number) | @fail(Text)
   work: {"x": "{{X}}", "n": "{{N}}"}
@@ -1271,7 +1271,7 @@ top(ENV, XS: [Text]) -> @ok(Number) | @fail(Text)
     assert_eq!(base_pos["schema_version"], SCHEMA_VERSION);
 
     // 5a. Wrong or missing schema_version strictly rejected.
-    for bad_ver in [json!(0), json!(1), json!(3), json!("2"), Value::Null] {
+    for bad_ver in [json!(0), json!(2), json!(3), json!("1"), Value::Null] {
         let mut f = base_flat.clone();
         f["schema_version"] = bad_ver.clone();
         assert!(serde_json::from_value::<Flat>(f).is_err());
@@ -1284,7 +1284,7 @@ top(ENV, XS: [Text]) -> @ok(Number) | @fail(Text)
     no_ver.as_object_mut().unwrap().remove("schema_version");
     assert!(serde_json::from_value::<Flat>(no_ver).is_err());
 
-    // 5b. Structural corruptions on valid schema_version = 2 documents must be caught cleanly.
+    // 5b. Structural corruptions on valid schema_version = 1 documents must be caught cleanly.
     let mut corrupt_flats: Vec<Value> = Vec::new();
     // Forward / cyclic / out-of-bounds / empty BranchDep groups.
     for bad_after in [
@@ -1353,11 +1353,11 @@ top(ENV, XS: [Text]) -> @ok(Number) | @fail(Text)
 
     // 5c. Corrupted positions never panic `validate_position`, `at`, or `next`.
     let bad_positions = [
-        json!({"schema_version": 2, "state": "ghost"}),
-        json!({"schema_version": 2, "state": "dag", "branches": []}),
-        json!({"schema_version": 2, "state": "dag", "branches": ["pending", "pending", "pending"]}),
-        json!({"schema_version": 2, "state": "fold", "branches": [{"active": {"state": "ghost"}}]}),
-        json!({"schema_version": 2, "state": "fold", "branches": ["blocked"]}),
+        json!({"schema_version": SCHEMA_VERSION, "state": "ghost"}),
+        json!({"schema_version": SCHEMA_VERSION, "state": "dag", "branches": []}),
+        json!({"schema_version": SCHEMA_VERSION, "state": "dag", "branches": ["pending", "pending", "pending"]}),
+        json!({"schema_version": SCHEMA_VERSION, "state": "fold", "branches": [{"active": {"state": "ghost"}}]}),
+        json!({"schema_version": SCHEMA_VERSION, "state": "fold", "branches": ["blocked"]}),
     ];
     for pdoc in bad_positions {
         let pos: Position = serde_json::from_value(pdoc).unwrap();

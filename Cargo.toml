@@ -1,51 +1,20 @@
-[package]
-name = "machine"
-version = "2.0.3"
+[workspace]
+resolver = "3"
+members = [
+    "crates/machine",
+]
+default-members = ["crates/machine"]
+
+[workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
-license = "MIT"
-readme = "README.md"
-repository = "https://github.com/gleize-genesis-ai/machine"
-keywords = ["state-machine", "workflow", "dag", "dsl", "fsm"]
-categories = ["development-tools", "compilers"]
-publish = false
-description = "Describe state machines, combine them, check them, explore every path they can take, and run them."
-
-# The crate is alone in its repository.
-[workspace]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/x-tangent-lab/machine"
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
-clic = { git = "ssh://git@github.com/gleize-genesis-ai/clic.git", tag = "v2.0.0", default-features = false }
+clic = { package = "x-tangent-lab-clic", version = "0.1.0", default-features = false }
 humantime-serde = "1.1.1"
-serde = "1.0.229"
-serde_json = "1.0.154"
-
-[features]
-default = ["command"]
-# Filesystem module loading (`Program::load`), multi-threaded execution
-# (`Flat::run`, `Flat::run_with`), and shell command work/wait runners.
-run = []
-# The `machine` command, which does what its chain of files and operations
-# describes.
-command = ["run", "dep:clic"]
-
-[[bin]]
-name = "machine"
-required-features = ["command"]
-# The documentation of the crate is that of its library.
-doc = false
-
-[[test]]
-name = "language"
-required-features = ["run"]
-
-[[test]]
-name = "run"
-required-features = ["run"]
-
-[dependencies]
-clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
-humantime-serde = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde = "1.0.230"
+serde_json = "1.0.157"

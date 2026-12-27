@@ -1,5 +1,4 @@
-# Checks every pull request, and `main` after every merge, using a pinned
-# release of cimple.
+# Checks every pull request, and `main` after every merge.
 name: CI
 
 on:
@@ -17,68 +16,51 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CIMPLE_VERSION: v1.0.0
 
 jobs:
   check:
     name: Check
-    # A machine of ours, which .github/runner.md describes. It has the key
-    # that fetches the crates of private repositories, and it keeps its files
-    # from one run to the next, so nothing is downloaded or built twice.
-    runs-on: self-hosted
-    timeout-minutes: 20
-    env:
-      # Outside the checkout, which is emptied before every run, so that
-      # only what changed is built again.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../machine-target
-      CIMPLE_BIN_ROOT: ${{ github.workspace }}/../machine-cimple-bin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Fetch the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
-          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
-          fetch-depth: 2
-          # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
-      - name: Ensure toolchains are on PATH
-        run: |
-          set -eu
-          if [ -d "$HOME/.cargo/bin" ]; then
-            echo "$HOME/.cargo/bin" >> "${GITHUB_PATH}"
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup toolchain install
+      - name: Install the toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
 
-      - name: Ensure pinned cimple release
-        run: |
-          set -eu
-          install_dir="${CIMPLE_BIN_ROOT}/${CIMPLE_VERSION}"
-          if [ ! -x "${install_dir}/bin/cimple" ]; then
-            mkdir -p "${CIMPLE_BIN_ROOT}"
-            staging_dir="${install_dir}.tmp.$$"
-            rm -rf "${staging_dir}"
-            trap 'rm -rf "${staging_dir}"' EXIT
-            CARGO_NET_GIT_FETCH_WITH_CLI=true \
-            CARGO_TARGET_DIR="${staging_dir}/target" \
-              cargo install \
-                --git ssh://git@github.com/gleize-genesis-ai/cimple.git \
-                --tag "${CIMPLE_VERSION}" \
-                --locked \
-                --root "${staging_dir}"
-            rm -rf "${staging_dir}/target"
-            rm -rf "${install_dir}"
-            mv "${staging_dir}" "${install_dir}"
-            trap - EXIT
-          fi
-          echo "${install_dir}/bin" >> "${GITHUB_PATH}"
-          "${install_dir}/bin/cimple" --version
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny
 
-      - name: Run cimple for pull request
+      - name: Run pull request checks
         if: github.event_name == 'pull_request'
-        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
+        run: ./scripts/ci.sh
 
-      - name: Run cimple for main
+      - name: Run full main checks
         if: github.event_name != 'pull_request'
-        run: cimple run -c ci.cimple --everything
+        run: ./scripts/ci.sh --full
+
+  macos:
+    name: macOS
+    # Run on `main` pushes only so PR turnaround stays fast on Linux
+    # without blocking on hosted macOS runner queues.
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+
+      - name: Check lints and run tests on macOS
+        run: |
+          cargo clippy --workspace --locked --all-targets -- --deny warnings
+          cargo test --workspace --locked

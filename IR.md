@@ -1,11 +1,11 @@
-# machine JSON IR (`schema_version = 2`)
+# machine JSON IR (`schema_version = 1`)
 
 This document specifies the versioned JSON wire formats produced and consumed by `machine`: compiled flat machines (`Flat`), execution positions (`Position`), pending tasks (`Task` / `Doing`), values (`Val`), exploration reports (`Exploration`), saved CLI runs (`Saved`), and CLI NDJSON event lines. It also specifies the deterministic stepping semantics so any runtime in any language can execute a verified `Flat` JSON document.
 
 ## Versioning
 
-- Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 2` (exposed as `machine::SCHEMA_VERSION`).
-- Deserialization strictly requires `"schema_version": 2`. Missing or unsupported versions are rejected with an error.
+- Top-level `Flat`, `Position`, and `Saved` JSON objects carry `"schema_version": 1` (exposed as `machine::SCHEMA_VERSION`).
+- Deserialization strictly requires `"schema_version": 1`. Missing or unsupported versions are rejected with an error.
 - Nested sub-machines (`Branch` inside `parallel`, `body` inside `for-each` and `fold`) and nested branch positions (`active` inside `branches`) inherit the enclosing document's version and omit `schema_version`.
 - Durations (`limit`) are serialized as human-readable duration strings via `humantime` (e.g. `"500ms"`, `"10m"`, `"1h30m"`). Timestamps (`since`, `until`) are RFC 3339 strings.
 - Unless noted otherwise, enums use Serde's default externally tagged representation with `kebab-case` variant names, and empty collections or `None` fields are omitted on serialization and default to empty/`None` on deserialization.
@@ -34,7 +34,7 @@ In `Work::Data` and `Wait.about` native JSON slots (`Data::Value`), records rend
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "machine": "flow",
   "item": "optional-item",
   "start": "write",
@@ -46,7 +46,7 @@ In `Work::Data` and `Wait.about` native JSON slots (`Data::Value`), records rend
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `schema_version` | integer | Required on root `Flat`; must equal `2`. |
+| `schema_version` | integer | Required on root `Flat`; must equal `1`. |
 | `machine` | string | Source machine or branch label name. |
 | `item` | string | Optional; present on item-expanded branch machines. |
 | `start` | string | Entry state key in `states`. |
@@ -235,7 +235,7 @@ Empty `environment` arrays are omitted.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "state": "run",
   "visits": { "run": 1 },
   "branches": [
@@ -250,7 +250,7 @@ Empty `environment` arrays are omitted.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `schema_version` | integer | Required on root `Position`; must equal `2`. Omitted inside `branches[*].active`. |
+| `schema_version` | integer | Required on root `Position`; must equal `1`. Omitted inside `branches[*].active`. |
 | `state` | string | Current state name in the enclosing `Flat`. |
 | `visits` | object | Optional; map from state name to visit count (`u32`). |
 | `branches` | array of `BranchState` | Optional; `"pending"`, `"blocked"`, or `{"active": <PositionBody>}`. |
@@ -345,8 +345,8 @@ One line per end: `{"end": "<state>", "paths": <u64>, "shortest": […], "longes
 
 ```json
 {
-  "schema_version": 2,
-  "machine": { /* Flat (with schema_version: 2) */ },
+  "schema_version": 1,
+  "machine": { /* Flat (with schema_version: 1) */ },
   "answer": null,
   "running": {
     "show": true,
@@ -360,7 +360,7 @@ One line per end: `{"end": "<state>", "paths": <u64>, "shortest": […], "longes
   "concurrency": 4,
   "run": {
     "waiting": {
-      "position": { /* Position (with schema_version: 2) */ },
+      "position": { /* Position (with schema_version: 1) */ },
       "waits": {
         "<state>": { "since": "2026-12-06T22:00:00Z", "until": "2026-12-06T23:00:00Z" }
       }

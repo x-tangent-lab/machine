@@ -2,7 +2,7 @@
 
 Describe state machines in a language of their own, load their files into one flat machine, check it, explore every path it can take, draw it, run it, and write the files in one layout.
 
-This describes the crate as it is on `main` (v2, `schema_version = 2`). For the formal mathematical semantics see [MODEL.md](MODEL.md); for a progressive tutorial and cookbook see [GUIDE.md](GUIDE.md); for the JSON wire format see [IR.md](IR.md).
+This describes the crate as it is on `main` (`schema_version = 1`). For the formal mathematical semantics see [MODEL.md](MODEL.md); for a progressive tutorial and cookbook see [GUIDE.md](GUIDE.md); for the JSON wire format see [IR.md](IR.md).
 
 ## Scope
 
@@ -678,7 +678,7 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
 - A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; a dynamic `for` fan-out; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
 - With what it does, a state holds the new names of its outcomes, its arms as they are written (marking early-exit arms with `early`), its cap, its optional work time `limit`, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
-- A flat machine is data: it is written and read as versioned JSON (`schema_version = 2`), specified in `IR.md`.
+- A flat machine is data: it is written and read as versioned JSON (`schema_version = 1`), specified in `IR.md`.
 
 ### The arguments of a run
 
@@ -1096,7 +1096,7 @@ publish(
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all `Diagnostic`s from loading/flattening and `Flat::check` so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: a list of structured `Diagnostic` values (`file`, `line`, `state`, `message`), each formatting as `file:line: message` (or `message`) and serializing cleanly to JSON.
-- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 2`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is. It also validates structural integrity of deserialized `Flat` graphs (missing `start` state, dangling `To` targets, and recursive branch/`for-each` integrity).
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
@@ -1231,7 +1231,7 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 ## Files
 
 - `README.md`: the scope of the crate, the language in a table, the command, and the examples.
-- `IR.md`: the versioned JSON IR specification (`schema_version = 2`) for `Flat`, `Position`, `Task`/`Doing`, `Val`, `Exploration`, `Saved`, CLI NDJSON events, and deterministic stepping semantics.
+- `IR.md`: the versioned JSON IR specification (`schema_version = 1`) for `Flat`, `Position`, `Task`/`Doing`, `Val`, `Exploration`, `Saved`, CLI NDJSON events, and deterministic stepping semantics.
 - `src/lib.rs`: the flat machine as data, its states, a position, and a run step by step. Its documentation is the README.
 - `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
 - `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.

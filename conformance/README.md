@@ -1,6 +1,6 @@
-# `machine` v2 Conformance Suite
+# `machine` Conformance Suite
 
-Language-neutral golden test vectors for verifying compliance with [SPEC.md](../SPEC.md) and [IR.md](../IR.md) (`schema_version = 2`). Any compiler, formatter, checker, explorer, or standalone `Flat` IR runtime in any language can execute these vectors.
+Language-neutral golden test vectors for verifying compliance with [SPEC.md](../SPEC.md) and [IR.md](../IR.md) (`schema_version = 1`). Any compiler, formatter, checker, explorer, or standalone `Flat` IR runtime in any language can execute these vectors.
 
 ## Suites
 
@@ -18,11 +18,11 @@ Array of compilation and static-checking vectors:
 ### `step/*.json`
 
 One JSON document per semantic domain (`caps_and_calls`, `dag_and_blocked`, `early_exit`, `data_and_records`):
-- Compilers verify that flattening `source` (with `modules`, `start`, `args`) equals `flat` (`schema_version = 2`).
+- Compilers verify that flattening `source` (with `modules`, `start`, `args`) equals `flat` (`schema_version = 1`).
 - Standalone IR runtimes load `flat` directly and execute each trace in `traces`:
   - `start(flat)` must produce `initial_pending` (`Task[]`) or `initial_end` (`{"state", "outcome"}`).
   - Each step feeds `(state, outcome)` to `next(flat, pos, state, outcome)` and asserts `expect_pending` (`Task[]`), `expect_end` (`{"state", "outcome"}`), or `expect_refused: true`.
-  - Serializing and deserializing `Position` at every step must preserve `schema_version = 2` and yield an equal position.
+  - Serializing and deserializing `Position` at every step must preserve `schema_version = 1` and yield an equal position.
 
 ### `explore/vectors.json`
 

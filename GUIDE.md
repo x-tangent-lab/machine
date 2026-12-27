@@ -11,7 +11,7 @@ Four ideas explain almost everything in `machine`:
 1. **Machines and states are functions.** A machine declares its inputs (values or other machines) and every outcome it can end with (`-> @ok | @fail(...)`). Each state inside it can take its own parameters (`fix(LINES): ...`), and transitions pass arguments to the next state (`-> fix(LINES)`) or end the machine (`^@ok`).
 2. **Values are immutable.** A name is bound once and never mutated or shadowed. To carry updated state across loop iterations, pass the new value to a state parameter (or use a stateful `each ... with` fold).
 3. **Control flow is pure and checked before any work runs.** Shell commands (`$`), argument lists (`[…]`), caller data (`{…}`), and external waits (`?`) are leaf effects. Every transition, type, pattern, DAG gate, and loop cap is statically verified before a single command executes.
-4. **All static calls flatten into one finite graph.** Machines cannot recurse; instead, loops live inside states and must be bounded by visit caps (`state[3]:`). A compiled machine (`Flat`) and its current run state (`Position`) are self-contained versioned JSON (`schema_version = 2`).
+4. **All static calls flatten into one finite graph.** Machines cannot recurse; instead, loops live inside states and must be bounded by visit caps (`state[3]:`). A compiled machine (`Flat`) and its current run state (`Position`) are self-contained versioned JSON (`schema_version = 1`).
 
 ---
 
@@ -346,7 +346,7 @@ $ machine check -c flow.toml --json
 # Symbolic path exploration (path counts, shortest/longest traces, untaken arms)
 $ machine explore -c flow.toml
 
-# Export compiled JSON IR (schema_version = 2) or Graphviz DOT
+# Export compiled JSON IR (schema_version = 1) or Graphviz DOT
 $ machine flatten -c flow.toml > flow.flat.json
 $ machine graph -c flow.toml | dot -Tsvg -o flow.svg
 
@@ -408,7 +408,7 @@ loop {
 }
 ```
 
-Both `Flat` and `Position` implement `serde::Serialize` and `serde::Deserialize` (`schema_version = 2`), so you can persist `pos` to a database or queue between steps and resume in another process.
+Both `Flat` and `Position` implement `serde::Serialize` and `serde::Deserialize` (`schema_version = 1`), so you can persist `pos` to a database or queue between steps and resume in another process.
 
 ### Multi-Threaded Runner (`features = ["run"]`)
 

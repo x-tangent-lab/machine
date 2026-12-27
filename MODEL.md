@@ -1,6 +1,6 @@
 # Mathematical Model and Operational Semantics of `machine`
 
-This document defines the formal mathematical model of `machine`: its value and type domains, outcome-space lattice, pattern algebra, Kleene 3-valued static DAG semantics, call-scoped cap termination checking, small-step operational semantics, and symbolic exploration. For surface syntax, CLI, and library API rules see [SPEC.md](SPEC.md); for the `schema_version = 2` JSON wire format see [IR.md](IR.md); for practical modeling patterns and tutorials see [GUIDE.md](GUIDE.md).
+This document defines the formal mathematical model of `machine`: its value and type domains, outcome-space lattice, pattern algebra, Kleene 3-valued static DAG semantics, call-scoped cap termination checking, small-step operational semantics, and symbolic exploration. For surface syntax, CLI, and library API rules see [SPEC.md](SPEC.md); for the `schema_version = 1` JSON wire format see [IR.md](IR.md); for practical modeling patterns and tutorials see [GUIDE.md](GUIDE.md).
 
 ---
 
@@ -414,7 +414,7 @@ When state $q$ yields outcome $v$:
   - In a `Parallel` or `for` state with **no early (`!`) arms** and **no disjunctive (`|`) value-passing DAG gates**, any permutation of branch completions reaches the exact same joined `Val::List` (ordered by branch index $0, \dots, n-1$).
   - When **early (`!`) arms** are present (e.g. `fail-fast`, `race`), the winning outcome depends on which matching branch finishes first.
   - When a **disjunctive (`|`) DAG gate** carries value bindings, Kleene `Any` binds from the left-most satisfied disjunct at the moment of evaluation (whichever predecessor completes first unlocks the branch).
-- **Immutability and checkpointing:** No runtime state exists outside `Position`. Values never mutate; a state parameter re-entered around a loop creates a new `Position` with that parameter's slot updated, while static scoping forbids shadowing any outer name. Every `Position` serializes to self-contained JSON (`schema_version = 2`), so pause/resume requires no runtime call stack.
+- **Immutability and checkpointing:** No runtime state exists outside `Position`. Values never mutate; a state parameter re-entered around a loop creates a new `Position` with that parameter's slot updated, while static scoping forbids shadowing any outer name. Every `Position` serializes to self-contained JSON (`schema_version = 1`), so pause/resume requires no runtime call stack.
 
 ---
 
@@ -448,4 +448,4 @@ When state $q$ yields outcome $v$:
 | **DAG acyclicity & satisfiability** | Topological `<` + `DagState` ($K_3$ + diamond propagation) | Branch indices strictly increase; diamond propagation is exact over finite abstract shapes. |
 | **Termination & end reachability** | Acyclic call graph + `Flat::check` (Tarjan SCC cap cutting) | Assumes external `Work`/`Wait` steps eventually return (or time out) and runtime `Val::List` inputs are finite. |
 | **Pure deterministic stepping** | `Flat::start`, `at`, `next` | Concurrent runners choose completion order when `!` early arms or `|` DAG gates race. |
-| **Versioned wire safety** | `SCHEMA_VERSION = 2` + `validate_position` | Deserialization rejects missing/mismatched `schema_version`; `MOVES` guards unchecked IR. |
+| **Versioned wire safety** | `SCHEMA_VERSION = 1` + `validate_position` | Deserialization rejects missing/mismatched `schema_version`; `MOVES` guards unchecked IR. |

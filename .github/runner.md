@@ -1,14 +1,18 @@
-# The runner of the CI
+# CI Runner Configuration
 
-CI runs on a machine of ours, which serves every repository of the organisation and runs several jobs at the same time. Jobs wait when the machine is off.
+Linux CI runs on GitHub-hosted `ubuntu-latest` executing [`scripts/ci.sh`](../scripts/ci.sh) (`--full` on pushes to `main` and release tags). macOS CI runs on GitHub-hosted `macos-latest` on pushes to `main` and release tags so macOS-specific process-group, signal, and shell execution paths and release binaries are verified on real macOS without slowing down pull-request turnaround.
 
-Each job runs as the user who set the runner up, with everything that user can reach, and does what the workflow of the pull request says. That is acceptable only while every repository of the organisation is private and every author is trusted.
+## Security boundary
 
-## What this repository needs of it
+- Workflows pin all third-party GitHub Actions to full commit SHAs and declare minimal `permissions` (`contents: read` by default).
+- Publishing uses keyless OIDC Trusted Publishing scoped to a protected GitHub Environment (`crates-io`) plus SLSA build provenance attestations on GitHub Release assets.
+- This repository operates in **issues-only** mode (no external pull requests; see [`CONTRIBUTING.md`](../CONTRIBUTING.md)).
 
-- Linux, with `git`, `rustup` and `/bin/sh`.
-- A key of that user that reads, over SSH, the private repositories that crates are fetched from. Cargo fetches them with the `git` of the machine, as `.cargo/config.toml` says.
+## Local verification
 
-## What it keeps
+Any Linux (`x86_64`) developer machine with `rustup`, `bash`, `/bin/sh`, and `cargo-deny` can run the exact same verification script as CI:
 
-The runner is several copies of GitHub's runner program, and a job runs on any of them. What cargo builds stays in `_work/machine/machine-target`, and the pinned `cimple` binary stays in `_work/machine/machine-cimple-bin`, from one run to the next. Deleting those folders makes the next run on that copy rebuild them.
+```bash
+./scripts/ci.sh          # standard pull-request suite
+./scripts/ci.sh --full   # release and heavy stress suites
+```

@@ -4,7 +4,7 @@
 //! and pure step-by-step execution without any filesystem, thread, or shell API.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use machine::syntax::Head;
 use machine::{
@@ -359,7 +359,9 @@ fn deserialized_corrupt_flat_and_position_never_panic() {
 
 #[test]
 fn guide_examples_parse_format_and_check() {
-    let guide = include_str!("../GUIDE.md");
+    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../GUIDE.md");
+    let guide = std::fs::read_to_string(&guide_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
     let mut lines = guide.lines().enumerate().peekable();
     let mut pending_refuse: Option<String> = None;
     let mut pending_modules: Vec<String> = Vec::new();

@@ -13,7 +13,7 @@ use machine::{
 use serde::Deserialize;
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance")
 }
 
 fn load_program(source: &str, modules: &BTreeMap<String, String>) -> Program {
@@ -252,7 +252,7 @@ fn conformance_step() {
 
     for path in entries {
         let vector: StepVector = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        // 1. Compiler check: source flattens to exact golden v2 Flat IR JSON.
+        // 1. Compiler check: source flattens to exact golden Flat IR JSON.
         let program = load_program(&vector.source, &vector.modules);
         let compiled = program
             .flatten(Some(&vector.start), &vector.args)

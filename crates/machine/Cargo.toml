@@ -1,0 +1,55 @@
+[package]
+name = "x-tangent-lab-machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-machine"
+readme = "README.md"
+keywords = ["state-machine", "workflow", "dag", "dsl", "fsm"]
+categories = ["development-tools", "compilers"]
+description = "Describe state machines, combine them, check them, explore every path they can take, and run them."
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "machine"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["command"]
+# Filesystem module loading (`Program::load`), multi-threaded execution
+# (`Flat::run`, `Flat::run_with`), and shell command work/wait runners.
+run = []
+# The `machine` command, which does what its chain of files and operations
+# describes.
+command = ["run", "dep:clic"]
+
+[[bin]]
+name = "machine"
+path = "src/main.rs"
+required-features = ["command"]
+# The documentation of the crate is that of its library.
+doc = false
+
+[[test]]
+name = "language"
+required-features = ["run"]
+
+[[test]]
+name = "run"
+required-features = ["run"]
+
+[dependencies]
+clic = { workspace = true, features = ["derive", "toml", "json", "completions"], optional = true }
+humantime-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
