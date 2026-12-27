@@ -267,7 +267,7 @@ fn held(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
 struct ArgValue(Val);
 
 impl clic::value::Value for ArgValue {
-    const TYPE_SPEC: clic::value::TypeSpec = clic::value::TypeSpec::Custom("value");
+    const TYPE_NAME: &'static str = "value";
 
     fn read(entry: &clic::tree::Entry, ctx: &mut clic::value::ReadCtx) -> Option<Self> {
         entry_to_json(entry, ctx).map(|value| Self(argument(&value)))

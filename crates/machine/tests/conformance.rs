@@ -13,7 +13,7 @@ use machine::{
 use serde::Deserialize;
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance")
 }
 
 fn load_program(source: &str, modules: &BTreeMap<String, String>) -> Program {
