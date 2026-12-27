@@ -1,6 +1,6 @@
 # `machine` Conformance Suite
 
-Language-neutral golden test vectors for verifying compliance with [SPEC.md](../SPEC.md) and [IR.md](../IR.md) (`schema_version = 1`). Any compiler, formatter, checker, explorer, or standalone `Flat` IR runtime in any language can execute these vectors.
+Language-neutral golden test vectors for verifying compliance with [docs/spec.md](../docs/spec.md) and [docs/reference/ir.md](../docs/reference/ir.md) (`schema_version = 1`). Any compiler, formatter, checker, explorer, or standalone `Flat` IR runtime in any language can execute these vectors.
 
 ## Suites
 
@@ -27,4 +27,4 @@ One JSON document per semantic domain (`caps_and_calls`, `dag_and_blocked`, `ear
 ### `explore/vectors.json`
 
 Array of exploration vectors:
-- Fields: `name`, `source`, optional `modules`, `start`, optional `args`, and `expected` (`Exploration` JSON as specified in [IR.md](../IR.md)).
+- Fields: `name`, `source`, optional `modules`, `start`, optional `args`, and `expected` (`Exploration` JSON as specified in [docs/reference/ir.md](../docs/reference/ir.md)).

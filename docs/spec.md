@@ -2,7 +2,7 @@
 
 Describe state machines in a language of their own, load their files into one flat machine, check it, explore every path it can take, draw it, run it, and write the files in one layout.
 
-This describes the crate as it is on `main` (`schema_version = 1`). For the formal mathematical semantics see [MODEL.md](MODEL.md); for a progressive tutorial and cookbook see [GUIDE.md](GUIDE.md); for the JSON wire format see [IR.md](IR.md).
+This describes the crate as it is on `main` (`schema_version = 1`). For the formal mathematical semantics see [reference/model.md](reference/model.md); for a progressive tutorial and cookbook see [guide.md](guide.md); for the JSON wire format see [reference/ir.md](reference/ir.md); for architectural rationale see [adr/](adr/).
 
 ## Scope
 
@@ -678,7 +678,7 @@ ending   = ( kind | name ) [ "(" [ term { "," term } ] ")" ] | VALUE
 - The values that a state is given are kept under the name of the state, `:` and the name of the value.
 - A state of the flat machine does one of these: work, which is a command line, an argument list or data; a wait; flat machines side by side; a dynamic `for` fan-out; the start of what it calls; an end; or nothing yet, for a machine that the run was not given.
 - With what it does, a state holds the new names of its outcomes, its arms as they are written (marking early-exit arms with `early`), its cap, its optional work time `limit`, the calls that copied it in, the values that it uses and that no run gives, and one outcome for each way its arms can go, which exploring takes.
-- A flat machine is data: it is written and read as versioned JSON (`schema_version = 1`), specified in `IR.md`.
+- A flat machine is data: it is written and read as versioned JSON (`schema_version = 1`), specified in [`reference/ir.md`](reference/ir.md).
 
 ### The arguments of a run
 
@@ -1096,7 +1096,7 @@ publish(
 - `Program::flatten` gives the flat machine of a machine of the entry, named or the only one, with the values that the run gives its parameters, by name.
 - `Program::check_all` flattens and checks every top-level machine (and every top-level type) in the entry file, returning all `Diagnostic`s from loading/flattening and `Flat::check` so standalone `.machine` library files can be validated without a dummy entry wrapper.
 - Loading and flattening give `Refusals` when anything is wrong: a list of structured `Diagnostic` values (`file`, `line`, `state`, `message`), each formatting as `file:line: message` (or `message`) and serializing cleanly to JSON.
-- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see `IR.md`). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
+- `Flat` is the flat machine. It is versioned JSON data (`SCHEMA_VERSION = 1`, see [`reference/ir.md`](reference/ir.md)). It gives its source machine name with `machine`, its branch item with `item`, its start state with `start_state`, and its states by their names with `states`: each is a `Step`, which holds what it `Does`, its `Work` or what it is `Asking`, its new names and its arms as `Rule`s that lead `To` a state or an end, and the `Call`s that copied it in.
 - `check` gives the list of `Diagnostic`s for what is wrong with the flat machine (each naming its `state`), which is empty when nothing is. It also validates structural integrity of deserialized `Flat` graphs (missing `start` state, dangling `To` targets, and recursive branch/`for-each` integrity).
 - `explore` gives an `Exploration`: an `Ending` for each end, with its number of paths, the shortest and the longest; the states that no path reaches; the arms that no path takes; the outcomes that no run can take; and whether it was cut short.
 - `graph` gives the graph in DOT, as text.
@@ -1117,7 +1117,7 @@ publish(
 
 ## The command
 
-`machine`, then a subcommand (`check`, `explore`, `flatten`, `graph`, `run`, `resume`, `fmt`), then its options and arguments, read by `clic` (`v2.0.0`). `check`, `explore`, `flatten`, `graph` and `run` accept TOML or JSON config files via `-c` / `--config` (repeatable, merged in order), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` to clear inherited keys. `fmt` and `resume` take positional file paths. Built-in flags include `--help`, `--version`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`. Automatic `MACHINE_*` CLI environment binding is disabled (`no_env`) so hook variables (`MACHINE_STATE`, `MACHINE_WORK`, …) and `MACHINE_PATH` never collide with CLI options.
+`machine`, then a subcommand (`check`, `explore`, `flatten`, `graph`, `run`, `resume`, `fmt`), then its options and arguments, read by `clic` (`x-tangent-lab-clic`). `check`, `explore`, `flatten`, `graph` and `run` accept TOML or JSON config files via `-c` / `--config` (repeatable, merged in order), POSIX `--flag` options, bare `key=value` overrides (`overrides = "both"`), and `--unset <path>` to clear inherited keys. `fmt` and `resume` take positional file paths. Built-in flags include `--help`, `--version`, `--print-config [toml|json]`, `--print-default-config [toml|json]`, and `--completions <bash|zsh|fish>`. Automatic `MACHINE_*` CLI environment binding is disabled (`no_env`) so hook variables (`MACHINE_STATE`, `MACHINE_WORK`, …) and `MACHINE_PATH` never collide with CLI options.
 
 ```text
 machine check -c flow.toml
@@ -1230,28 +1230,28 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 ## Files
 
-- `README.md`: the scope of the crate, the language in a table, the command, and the examples.
-- `IR.md`: the versioned JSON IR specification (`schema_version = 1`) for `Flat`, `Position`, `Task`/`Doing`, `Val`, `Exploration`, `Saved`, CLI NDJSON events, and deterministic stepping semantics.
-- `src/lib.rs`: the flat machine as data, its states, a position, and a run step by step. Its documentation is the README.
-- `src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
-- `src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.
-- `src/load.rs`: loading: the entry file, every module it imports, found under the roots, and the standard library, each read once; and the names that each file sees, with what is wrong in them.
-- `src/typecheck.rs`: modular static checking (`Program::check`, `Program::check_all`): checks types, call-graph acyclicity, and each reachable machine once in post-order against callee signatures without inlining call trees.
-- `src/expand/mod.rs`: expanding: entry lowering, call-cycle detection, type and value resolution, templating, and shared expansion state.
-- `src/expand/plan.rs`: call planning: resolving machine names, binding arguments and items, checking machine-parameter fit, and deriving declared and specialized outcome spaces.
-- `src/expand/compile.rs`: compiling: turning planned calls, sequences, parallel lists, states, patterns, arms, renames and targets into states of a flat machine.
-- `src/types.rs`: types: of values and of outcomes, what fits what, and what a pattern can match, takes surely, and leaves to the arms after it.
-- `src/value.rs`: values during a run: what outcomes carry and states are given, the patterns that arms match them against, and the expressions that make new values.
-- `src/check.rs`: what a flat machine must be before it runs: every state can reach an end, and no loop is left once every cap that bounds it is used up.
-- `src/explore.rs`: exploring a flat machine without running anything, and generating sample outcomes for its states.
-- `src/graph.rs`: drawing: the graph of a flat machine in DOT.
-- `src/layout.rs`: formatting: the text of a machine file in its one layout, with its comments where they stand, and what it means unchanged.
-- `src/print.rs`: printing: syntax trees as machine text, for canonical formatting of programmatic modules (`format_module`) and for diagnostics, graphs and exploration.
-- `src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
-- `src/main.rs`: the `machine` command.
-- `src/std.machine`: the standard library, `all`, `any`, `fail-fast`, `race`, `retry`, `fallback` and `with-cleanup`.
-- `conformance/`: language-neutral golden conformance vectors (`format/`, `check/`, `step/`, `explore/`) against `SPEC.md` and `IR.md`, executed by `tests/conformance.rs` under both default features and `--no-default-features`.
-- `tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
+- `README.md`: public overview, install snippets, architecture diagram, quick start, feature tiers, and documentation links.
+- `docs/spec.md`, `docs/guide.md`, `docs/reference/model.md`, `docs/reference/ir.md`, `docs/adr/`: normative specification, user guide, formal mathematical model, versioned JSON IR specification (`schema_version = 1`), and architecture decision records.
+- `crates/machine/src/lib.rs`: the flat machine as data, its states, a position, and a run step by step. Its documentation is the README.
+- `crates/machine/src/syntax.rs`: the syntax tree of a machine file: what a file says, as the parser reads it, or as a program builds it in code.
+- `crates/machine/src/parse.rs`: parsing: the text of a machine file into its syntax tree, or the first thing wrong in it, with its line.
+- `crates/machine/src/load.rs`: loading: the entry file, every module it imports, found under the roots, and the standard library, each read once; and the names that each file sees, with what is wrong in them.
+- `crates/machine/src/typecheck.rs`: modular static checking (`Program::check`, `Program::check_all`): checks types, call-graph acyclicity, and each reachable machine once in post-order against callee signatures without inlining call trees.
+- `crates/machine/src/expand/mod.rs`: expanding: entry lowering, call-cycle detection, type and value resolution, templating, and shared expansion state.
+- `crates/machine/src/expand/plan.rs`: call planning: resolving machine names, binding arguments and items, checking machine-parameter fit, and deriving declared and specialized outcome spaces.
+- `crates/machine/src/expand/compile.rs`: compiling: turning planned calls, sequences, parallel lists, states, patterns, arms, renames and targets into states of a flat machine.
+- `crates/machine/src/types.rs`: types: of values and of outcomes, what fits what, and what a pattern can match, takes surely, and leaves to the arms after it.
+- `crates/machine/src/value.rs`: values during a run: what outcomes carry and states are given, the patterns that arms match them against, and the expressions that make new values.
+- `crates/machine/src/check.rs`: what a flat machine must be before it runs: every state can reach an end, and no loop is left once every cap that bounds it is used up.
+- `crates/machine/src/explore.rs`: exploring a flat machine without running anything, and generating sample outcomes for its states.
+- `crates/machine/src/graph.rs`: drawing: the graph of a flat machine in DOT.
+- `crates/machine/src/layout.rs`: formatting: the text of a machine file in its one layout, with its comments where they stand, and what it means unchanged.
+- `crates/machine/src/print.rs`: printing: syntax trees as machine text, for canonical formatting of programmatic modules (`format_module`) and for diagnostics, graphs and exploration.
+- `crates/machine/src/run.rs`: running a flat machine from a position, with its work and its waits done by the caller; work as a command; and the answer to a wait from a shell command.
+- `crates/machine/src/main.rs`: the `machine` command.
+- `crates/machine/src/std.machine`: the standard library, `all`, `any`, `fail-fast`, `race`, `retry`, `fallback` and `with-cleanup`.
+- `conformance/`: language-neutral golden conformance vectors (`format/`, `check/`, `step/`, `explore/`) against `docs/spec.md` and `docs/reference/ir.md`, executed by `crates/machine/tests/conformance.rs` under both default features and `--no-default-features`.
+- `crates/machine/tests/factory/`: the complete example of the language, which uses every part of it: thirteen machine files in two folders, and the description of a run.
 
 ## Tests
 
@@ -1322,8 +1322,8 @@ The command ends with standard `clic::exit` codes (plus `75` for saved runs):
 
 ## Not built
 
-None for v2.0.0.
+None for `0.1.0`.
 
 ## Open
 
-None for v2.0.0.
+None for `0.1.0`.

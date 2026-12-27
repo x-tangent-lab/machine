@@ -359,7 +359,7 @@ fn deserialized_corrupt_flat_and_position_never_panic() {
 
 #[test]
 fn guide_examples_parse_format_and_check() {
-    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../GUIDE.md");
+    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide.md");
     let guide = std::fs::read_to_string(&guide_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
     let mut lines = guide.lines().enumerate().peekable();
@@ -373,7 +373,7 @@ fn guide_examples_parse_format_and_check() {
         assert_eq!(
             format(entry_src).unwrap_or_else(|e| panic!("{label}: format failed: {e}")),
             entry_src,
-            "{label}: GUIDE.md example is not in canonical `machine fmt` layout"
+            "{label}: docs/guide.md example is not in canonical `machine fmt` layout"
         );
         let entry = parse(entry_src).unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
         let mut modules = BTreeMap::new();
@@ -381,7 +381,7 @@ fn guide_examples_parse_format_and_check() {
             assert_eq!(
                 format(src).unwrap_or_else(|e| panic!("{label} ({name}): format failed: {e}")),
                 *src,
-                "{label} ({name}): GUIDE.md module is not in canonical `machine fmt` layout"
+                "{label} ({name}): docs/guide.md module is not in canonical `machine fmt` layout"
             );
             let parsed =
                 parse(src).unwrap_or_else(|e| panic!("{label} ({name}): parse failed: {e}"));
@@ -443,15 +443,15 @@ fn guide_examples_parse_format_and_check() {
             }
             if let Some(expected) = pending_refuse.take() {
                 let parsed = parse(&block).unwrap_or_else(|e| {
-                    panic!("GUIDE.md line {start_line}: refused example failed to parse: {e}")
+                    panic!("docs/guide.md line {start_line}: refused example failed to parse: {e}")
                 });
                 let program = Program::of(parsed, &BTreeMap::new()).unwrap_or_else(|e| {
-                    panic!("GUIDE.md line {start_line}: refused example failed to load: {e}")
+                    panic!("docs/guide.md line {start_line}: refused example failed to load: {e}")
                 });
                 let diags = program.check_all(&BTreeMap::new());
                 assert!(
                     diags.iter().any(|d| d.message.contains(&expected)),
-                    "GUIDE.md line {start_line}: expected refusal containing `{expected}`, got {diags:?}"
+                    "docs/guide.md line {start_line}: expected refusal containing `{expected}`, got {diags:?}"
                 );
                 refuse_count += 1;
             } else if !pending_modules.is_empty() {
@@ -460,7 +460,7 @@ fn guide_examples_parse_format_and_check() {
                 if pending_modules.is_empty() {
                     let (entry_name, entry_src) = collected_modules.pop().expect("entry module");
                     check_program(
-                        &format!("GUIDE.md line {start_line} ({entry_name})"),
+                        &format!("docs/guide.md line {start_line} ({entry_name})"),
                         &entry_src,
                         &collected_modules,
                     );
@@ -468,7 +468,7 @@ fn guide_examples_parse_format_and_check() {
                     valid_count += 1;
                 }
             } else {
-                check_program(&format!("GUIDE.md line {start_line}"), &block, &[]);
+                check_program(&format!("docs/guide.md line {start_line}"), &block, &[]);
                 valid_count += 1;
             }
         }
