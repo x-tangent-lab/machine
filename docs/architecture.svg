@@ -1,98 +1,184 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" aria-labelledby="title desc">
-  <title id="title">machine architecture</title>
-  <desc id="desc">Machine modules and polymorphic std combinators pass through modular type-checking, flattening, cap verification, exploration, and graphing into a pure wasm32-ready JSON IR core and execution runtimes.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" role="img" aria-labelledby="title desc">
+  <title id="title">machine static verification and execution architecture</title>
+  <desc id="desc">A typed .machine state graph with parallel value-passing DAGs, early-exit failure cancellation, and cap-bounded wait loops passes through a static verification gate that refuses unbounded loops or missing arms before producing a pure wasm32-ready JSON IR for exhaustive path exploration and immutable stepping.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.8" fill="#e2e8f0"/>
+    </pattern>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
     </marker>
-    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488"/>
     </marker>
-    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4f46e5"/>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e11d48"/>
     </marker>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
-      .kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }
-      .h2 { font-size: 13px; font-weight: 700; fill: #0f172a; }
-      .body { font-size: 11px; fill: #475569; }
-      .code { font-size: 10.5px; fill: #334155; }
-      .foot { font-size: 10.5px; fill: #475569; }
+      .kicker { font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em; }
+      .title { font-size: 11.8px; font-weight: 700; fill: #0f172a; }
+      .sub { font-size: 9.8px; fill: #475569; }
+      .code { font-size: 9.5px; fill: #1e293b; }
+      .edge { font-size: 8.6px; font-weight: 600; }
+      .foot { font-size: 10.2px; fill: #475569; }
     </style>
   </defs>
 
-  <!-- Container card -->
-  <rect x="1" y="1" width="878" height="298" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <!-- Outer card -->
+  <rect x="1" y="1" width="918" height="388" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="2" y="2" width="916" height="348" rx="13" fill="url(#dots)" opacity="0.65"/>
 
-  <!-- Top bar: One Language -->
-  <rect x="24" y="20" width="832" height="44" rx="9" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
-  <text x="42" y="46" class="sans kicker" fill="#3730a3">ONE LANGUAGE</text>
-  <line x1="156" y1="30" x2="156" y2="54" stroke="#c7d2fe" stroke-width="1.2"/>
-  <text x="270" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">.machine</tspan> modules &amp; std</text>
-  <text x="384" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
-  <text x="506" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">DAGs</tspan>, for/each, fold, match</text>
-  <text x="630" y="46" text-anchor="middle" class="sans body" fill="#818cf8">·</text>
-  <text x="742" y="46" text-anchor="middle" class="mono code" fill="#1e1b4b"><tspan font-weight="700">Rust AST</tspan> Program::of</text>
+  <!-- ZONE 1 (LEFT): Concrete Typed State Machine Graph -->
+  <text x="24" y="30" class="sans kicker" fill="#6d28d9">1. TYPED .MACHINE SOURCE GRAPH</text>
+  <rect x="24" y="40" width="384" height="296" rx="11" fill="#ffffff" stroke="#ddd6fe" stroke-width="1.4"/>
 
-  <!-- Drop arrows -->
-  <line x1="150" y1="64" x2="150" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
-  <line x1="440" y1="64" x2="440" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
-  <line x1="730" y1="64" x2="730" y2="85" stroke="#4f46e5" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arrow-indigo)"/>
+  <!-- Parallel DAG container: stage -->
+  <rect x="40" y="54" width="352" height="104" rx="9" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="52" y="70" class="mono edge" fill="#6d28d9">stage: build &amp; smoke(ART) &lt; build(@ok(ART))</text>
 
-  <!-- Column 1: Static Checking & Analysis -->
-  <text x="24" y="102" class="sans kicker" fill="#64748b">STATIC VERIFICATION</text>
+  <!-- Node: build -->
+  <rect x="52" y="82" width="114" height="44" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="109" y="101" text-anchor="middle" class="mono title" style="font-size:11px;fill:#4c1d95">build</text>
+  <text x="109" y="116" text-anchor="middle" class="mono sub" style="font-size:8.8px;fill:#6d28d9">run 30s · Artifact</text>
 
-  <rect x="24" y="112" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="132" class="sans h2" style="font-size:11.5px">Parse &amp; Typecheck</text>
-  <text x="258" y="132" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">arms · records · poly</text>
+  <!-- Value-passing gate arrow build -> smoke -->
+  <line x1="166" y1="104" x2="254" y2="104" stroke="#7c3aed" stroke-width="1.7" marker-end="url(#arr-violet)"/>
+  <rect x="176" y="96" width="66" height="16" rx="4" fill="#ede9fe"/>
+  <text x="209" y="107" text-anchor="middle" class="mono edge" fill="#5b21b6" style="font-size:8.4px">@ok(ART)</text>
 
-  <rect x="24" y="150" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="170" class="sans h2" style="font-size:11.5px">Flatten &amp; Cap Check</text>
-  <text x="258" y="170" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">acyclic · [CAP] loops</text>
+  <!-- Node: smoke -->
+  <rect x="260" y="82" width="118" height="44" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="319" y="101" text-anchor="middle" class="mono title" style="font-size:11px;fill:#4c1d95">smoke(ART)</text>
+  <text x="319" y="116" text-anchor="middle" class="mono sub" style="font-size:8.8px;fill:#6d28d9">gated by &lt;</text>
 
-  <rect x="24" y="188" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="208" class="sans h2" style="font-size:11.5px">Explore &amp; Graph</text>
-  <text x="258" y="208" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">paths · Graphviz DOT</text>
+  <!-- Early-exit label inside stage -->
+  <text x="52" y="146" class="mono edge" fill="#be123c" style="font-size:8.6px">![..., @fail as F, ...] early-exit cancel</text>
 
-  <rect x="24" y="226" width="248" height="32" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="38" y="246" class="sans h2" style="font-size:11.5px">Canonical Formatter</text>
-  <text x="258" y="246" text-anchor="end" class="mono code" style="font-size:10px;fill:#64748b">machine fmt [--check]</text>
+  <!-- Arrow stage -> approve -->
+  <line x1="140" y1="158" x2="140" y2="196" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+  <rect x="52" y="169" width="78" height="16" rx="4" fill="#f1f5f9"/>
+  <text x="91" y="180" text-anchor="middle" class="mono edge" fill="#334155" style="font-size:8.4px">[@ok, @ok]</text>
 
-  <!-- Arrow 1 -> 2 -->
-  <line x1="274" y1="185" x2="306" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- Early-exit dashed red arrow straight to ^@fail -->
+  <line x1="336" y1="158" x2="336" y2="278" stroke="#e11d48" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-rose)"/>
+  <rect x="292" y="176" width="88" height="17" rx="4" fill="#fff1f2" stroke="#fecdd3" stroke-width="0.8"/>
+  <text x="336" y="187.5" text-anchor="middle" class="mono edge" fill="#be123c" style="font-size:8.4px">! @fail as F</text>
 
-  <!-- Column 2: Pure Core Engine -->
-  <text x="312" y="102" class="sans kicker" fill="#0f766e">PURE CORE (WASM32-READY)</text>
-  <rect x="312" y="112" width="256" height="146" rx="10" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="1.5"/>
+  <!-- Wait state node with loop cap [3]: approve -->
+  <rect x="68" y="202" width="144" height="46" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="140" y="221" text-anchor="middle" class="mono title" style="font-size:11px;fill:#92400e">? approve</text>
+  <text x="140" y="236" text-anchor="middle" class="mono sub" style="font-size:8.8px;fill:#b45309">wait 1h · external</text>
+  <!-- Cap badge [3] -->
+  <rect x="180" y="193" width="38" height="18" rx="9" fill="#d97706"/>
+  <text x="199" y="205.5" text-anchor="middle" class="mono edge" fill="#ffffff">[3]</text>
 
-  <rect x="326" y="126" width="228" height="52" rx="7" fill="#ffffff" stroke="#99f6e4"/>
-  <text x="340" y="146" class="sans h2" style="font-size:12px">Versioned JSON IR</text>
-  <text x="340" y="164" class="mono code" style="font-size:10px;fill:#0f766e">Flat · Position · schema_version=1</text>
+  <!-- Capped self-loop on approve -->
+  <path d="M 212 214 C 254 206, 254 242, 214 234" fill="none" stroke="#d97706" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <text x="252" y="228" class="mono edge" fill="#b45309" style="font-size:8.4px">@ok</text>
 
-  <line x1="440" y1="178" x2="440" y2="192" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arrow-accent)"/>
+  <!-- approve -> ^@ok(ART) -->
+  <line x1="110" y1="248" x2="110" y2="280" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <rect x="44" y="256" width="58" height="16" rx="4" fill="#ecfdf5"/>
+  <text x="73" y="267" text-anchor="middle" class="mono edge" fill="#047857" style="font-size:8.3px">@ok(yes)</text>
 
-  <rect x="326" y="195" width="228" height="50" rx="7" fill="#ffffff" stroke="#99f6e4"/>
-  <text x="340" y="215" class="sans h2" style="font-size:12px">Pure Immutable Stepper</text>
-  <text x="340" y="233" class="mono code" style="font-size:10px;fill:#475569">start() · at(&amp;pos) · next(&amp;pos, …)</text>
+  <rect x="46" y="286" width="128" height="36" rx="18" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="110" y="308" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#065f46">^@ok(ART)</text>
 
-  <!-- Arrow 2 -> 3 -->
-  <line x1="570" y1="185" x2="602" y2="185" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- approve -> ^@fail(...) with clean pill label -->
+  <path d="M 180 248 C 194 274, 224 288, 252 298" fill="none" stroke="#e11d48" stroke-width="1.5" marker-end="url(#arr-rose)"/>
+  <rect x="190" y="254" width="96" height="16" rx="4" fill="#fff1f2"/>
+  <text x="238" y="265" text-anchor="middle" class="mono edge" fill="#be123c" style="font-size:8px">no|timeout|cap</text>
 
-  <!-- Column 3: Execution & CLI -->
-  <text x="608" y="102" class="sans kicker" fill="#b45309">EXECUTION &amp; CLI</text>
+  <rect x="258" y="286" width="134" height="36" rx="18" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="325" y="308" text-anchor="middle" class="mono title" style="font-size:10.5px;fill:#9f1239">^@fail(...)</text>
 
-  <rect x="608" y="112" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
-  <text x="624" y="135" class="sans h2" style="font-size:12px">Embedded Rust Runtime</text>
-  <text x="624" y="153" class="mono code" style="font-size:10px;fill:#92400e">Flat::run_with · concurrency · Cancel</text>
-  <text x="624" y="169" class="sans body" style="font-size:10px">Custom JSON work &amp; wait callbacks</text>
+  <!-- Arrow Zone 1 -> Zone 2 -->
+  <line x1="408" y1="168" x2="434" y2="168" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-violet)"/>
 
-  <rect x="608" y="190" width="248" height="68" rx="9" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.3"/>
-  <text x="624" y="213" class="sans h2" style="font-size:12px">machine CLI</text>
-  <text x="624" y="231" class="mono code" style="font-size:10px;fill:#92400e">check · explore · graph · run · fmt</text>
-  <text x="624" y="247" class="mono code" style="font-size:10px;fill:#92400e">save/resume · PGID cleanup · NDJSON</text>
+  <!-- ZONE 2 (CENTER): Static Verification Gate -->
+  <text x="440" y="30" class="sans kicker" fill="#0f766e">2. STATIC GATE</text>
+  <rect x="440" y="40" width="170" height="224" rx="11" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.7"/>
+  <text x="525" y="64" text-anchor="middle" class="sans title" style="font-size:11.5px;fill:#115e59">Verified Before Run</text>
+  <line x1="454" y1="74" x2="596" y2="74" stroke="#99f6e4" stroke-width="1"/>
 
-  <!-- Footer caption -->
-  <line x1="24" y1="272" x2="856" y2="272" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="440" y="289" text-anchor="middle" class="sans foot">Three Cargo tiers: pure core (<tspan class="mono" fill="#0f766e">--no-default-features</tspan>), runtime (<tspan class="mono" fill="#0f766e">run</tspan>), and CLI (<tspan class="mono" fill="#0f766e">command</tspan>).</text>
+  <rect x="452" y="84" width="146" height="34" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="462" y="99" class="sans title" style="font-size:10px;fill:#0f766e">✓ Exhaustive Arms</text>
+  <text x="462" y="112" class="mono sub" style="font-size:8.5px">no unhandled outcomes</text>
+
+  <rect x="452" y="126" width="146" height="34" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="462" y="141" class="sans title" style="font-size:10px;fill:#0f766e">✓ Typed Outcomes</text>
+  <text x="462" y="154" class="mono sub" style="font-size:8.5px">records · poly std</text>
+
+  <rect x="452" y="168" width="146" height="34" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="462" y="183" class="sans title" style="font-size:10px;fill:#0f766e">✓ Kleene DAG Gates</text>
+  <text x="462" y="196" class="mono sub" style="font-size:8.5px">satisfiable diamonds</text>
+
+  <rect x="452" y="210" width="146" height="38" rx="6" fill="#ffffff" stroke="#99f6e4"/>
+  <text x="462" y="226" class="sans title" style="font-size:10px;fill:#0f766e">✓ Bounded Loops</text>
+  <text x="462" y="239" class="mono sub" style="font-size:8.5px">acyclic calls · [N] cap</text>
+
+  <!-- Downward refusal stub from Static Gate -->
+  <line x1="525" y1="264" x2="525" y2="288" stroke="#e11d48" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#arr-rose)"/>
+  <rect x="440" y="294" width="170" height="42" rx="8" fill="#fff1f2" stroke="#fda4af" stroke-width="1.3"/>
+  <text x="525" y="312" text-anchor="middle" class="sans title" style="font-size:10.5px;fill:#9f1239">✕ Refused Statically</text>
+  <text x="525" y="326" text-anchor="middle" class="sans sub" style="font-size:9px;fill:#be123c">Zero commands executed</text>
+
+  <!-- Arrow Zone 2 -> Zone 3 -->
+  <line x1="610" y1="152" x2="638" y2="152" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+
+  <!-- ZONE 3 (RIGHT): Pure wasm32 IR -> Explore & Immutable Stepper -->
+  <text x="644" y="30" class="sans kicker" fill="#0f766e">3. PURE CORE (WASM32) &amp; RUNTIME</text>
+
+  <!-- Top box: Versioned Flat IR -->
+  <rect x="644" y="40" width="252" height="58" rx="10" fill="#eef2ff" stroke="#818cf8" stroke-width="1.4"/>
+  <text x="658" y="61" class="sans title" style="font-size:11.5px;fill:#312e81">Flat JSON IR</text>
+  <rect x="780" y="49" width="104" height="17" rx="4" fill="#4f46e5"/>
+  <text x="832" y="60.5" text-anchor="middle" class="mono edge" fill="#ffffff" style="font-size:8.4px">schema_version=1</text>
+  <text x="658" y="83" class="mono code" style="font-size:9.1px;fill:#4338ca">--no-default-features · zero OS deps</text>
+
+  <!-- Split arrow -->
+  <line x1="770" y1="98" x2="770" y2="116" stroke="#6366f1" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+
+  <!-- Middle box: Exhaustive Exploration & DOT -->
+  <rect x="644" y="122" width="252" height="66" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="658" y="142" class="sans title" style="font-size:11.5px">Explore &amp; Graph (Offline)</text>
+  <text x="658" y="159" class="mono code" style="font-size:9.1px;fill:#475569">explore: all endings · min/max paths</text>
+  <text x="658" y="175" class="mono code" style="font-size:9.1px;fill:#475569">graph: Graphviz DOT · fmt [--check]</text>
+
+  <!-- Arrow to Stepper Loop -->
+  <line x1="770" y1="188" x2="770" y2="204" stroke="#0d9488" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+
+  <!-- Bottom box: Immutable Stepper Cycle + Runtime -->
+  <rect x="644" y="210" width="252" height="126" rx="10" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.4"/>
+  <text x="658" y="230" class="sans title" style="font-size:11.5px;fill:#115e59">Immutable Step Loop &amp; Runners</text>
+
+  <!-- Mini cycle diagram: Position -> at() -> Pending -> next() -> Position -->
+  <rect x="656" y="242" width="76" height="28" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.2"/>
+  <text x="694" y="260" text-anchor="middle" class="mono edge" fill="#0f766e">Position</text>
+
+  <line x1="732" y1="256" x2="796" y2="256" stroke="#0d9488" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <text x="764" y="251" text-anchor="middle" class="mono edge" fill="#0f766e" style="font-size:8.4px">at()</text>
+
+  <rect x="802" y="242" width="82" height="28" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.2"/>
+  <text x="843" y="260" text-anchor="middle" class="mono edge" fill="#0f766e">Pending</text>
+
+  <!-- Return arc underneath -->
+  <path d="M 843 270 C 843 294, 694 294, 694 274" fill="none" stroke="#0d9488" stroke-width="1.4" marker-end="url(#arr-teal)"/>
+  <rect x="726" y="279" width="88" height="16" rx="4" fill="#ccfbf1"/>
+  <text x="770" y="290" text-anchor="middle" class="mono edge" fill="#115e59" style="font-size:8.4px">next(outcome)</text>
+
+  <text x="658" y="314" class="mono code" style="font-size:8.9px;fill:#334155">run: Flat::run_with · Cancel · PGID</text>
+  <text x="658" y="328" class="mono code" style="font-size:8.9px;fill:#334155">CLI: NDJSON · save / resume lock</text>
+
+  <!-- Footer -->
+  <line x1="24" y1="350" x2="896" y2="350" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="460" y="373" text-anchor="middle" class="sans foot">Every arm, type, DAG gate, and loop cap is proven before a single command runs; pure core compiles cleanly to <tspan class="mono" fill="#6d28d9">wasm32-unknown-unknown</tspan>.</text>
 </svg>
