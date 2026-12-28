@@ -1,9 +1,9 @@
 # machine
 
 [![CI](https://github.com/x-tangent-lab/machine/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/machine/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-machine.svg)](https://crates.io/crates/x-tangent-lab-machine)
-[![docs.rs](https://docs.rs/x-tangent-lab-machine/badge.svg)](https://docs.rs/x-tangent-lab-machine)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e.svg)](https://github.com/x-tangent-lab/machine/blob/main/LICENSE-MIT)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-machine)](https://crates.io/crates/x-tangent-lab-machine)
+[![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-machine)](https://docs.rs/x-tangent-lab-machine)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](https://github.com/x-tangent-lab/machine/blob/main/LICENSE-MIT)
 
 Describe state machines in a small typed language, verify every arm, type, DAG gate, and loop cap before anything runs, explore every path, draw them as DOT graphs, and run them — as a Rust library or the `machine` CLI.
 

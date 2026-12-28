@@ -1,4 +1,5 @@
-# Checks every pull request, and `main` after every merge.
+# Checks every pull request, and `main` after every merge, using a pinned
+# public release of cimple.
 name: CI
 
 on:
@@ -21,11 +22,14 @@ jobs:
   check:
     name: Check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Fetch the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
+          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Install the toolchain that rust-toolchain.toml names
@@ -36,13 +40,16 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run pull request checks
-        if: github.event_name == 'pull_request'
-        run: ./scripts/ci.sh
+      - name: Install pinned cimple release
+        uses: ./.github/actions/install-cimple
 
-      - name: Run full main checks
+      - name: Run cimple for pull request
+        if: github.event_name == 'pull_request'
+        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
+
+      - name: Run cimple for main
         if: github.event_name != 'pull_request'
-        run: ./scripts/ci.sh --full
+        run: cimple run -c ci.cimple --everything
 
   macos:
     name: macOS
