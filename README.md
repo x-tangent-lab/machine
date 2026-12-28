@@ -7,7 +7,7 @@
 
 Describe state machines in a small typed language, verify every arm, type, DAG gate, and loop cap before anything runs, explore every path, draw them as DOT graphs, and run them — as a Rust library or the `machine` CLI.
 
-![machine architecture](docs/architecture.svg)
+![machine architecture](https://raw.githubusercontent.com/x-tangent-lab/machine/main/docs/architecture.svg)
 
 ## Install
 
