@@ -1,0 +1,148 @@
+# Single-source CI description for this repository, run by a pinned public
+# `cimple` release binary on GitHub-hosted runners and developer machines.
+
+files:
+  core = [
+    ./crates/machine/src/**,
+    not ./crates/machine/src/run.rs,
+    not ./crates/machine/src/main.rs,
+    ./Cargo.toml,
+    ./crates/machine/Cargo.toml,
+    ./Cargo.lock,
+    ./rust-toolchain.toml,
+    ./deny.toml,
+  ]
+  run-src = [./crates/machine/src/run.rs]
+  cmd = [./crates/machine/src/main.rs]
+  crate = [core, run-src, cmd]
+  all-rust = [crate, ./crates/machine/tests/**, ./conformance/**, ./README.md, ./docs/guide.md]
+  docs-bundle = [
+    ./README.md,
+    ./docs/**,
+    ./conformance/README.md,
+    ./CONTRIBUTING.md,
+    ./SECURITY.md,
+    ./llms.txt,
+    ./llms-full.txt,
+    ./scripts/build_llms_full.py,
+  ]
+
+groups:
+  quick = [llms-full, fmt-rust, fmt-cimple, cargo-deny, wasm32, rustdoc]
+  checks = [
+    clippy,
+    test-unit,
+    test-doc,
+    test-core,
+    test-conformance,
+    test-language,
+    test-run,
+    test-stress,
+    test-musl,
+    package,
+  ]
+  deep = [test-release, test-stress-heavy]
+  benchmarks = [bench]
+
+defaults:
+  timeout = 10m
+
+step llms-full [docs-bundle]:
+  $ python3 scripts/build_llms_full.py --check
+
+step fmt-rust [all-rust]:
+  $ cargo fmt --check
+
+step fmt-cimple [./ci.cimple]:
+  $ cimple fmt --check ci.cimple
+
+step cargo-deny [./Cargo.toml, ./crates/machine/Cargo.toml, ./Cargo.lock, ./deny.toml]:
+  $ cargo deny check
+
+step clippy [all-rust] (fmt-rust):
+  matrix:
+    axes:
+      features:
+        default = ""
+        no-default = "--no-default-features"
+        run = "--no-default-features --features run"
+  $ cargo clippy --workspace --locked {{features}} --all-targets -- --deny warnings
+
+step wasm32 [core] (clippy):
+  $ rustup target add wasm32-unknown-unknown
+  $ cargo check --workspace --locked --no-default-features --target wasm32-unknown-unknown
+
+step rustdoc [crate, ./README.md] (clippy):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  env = { RUSTDOCFLAGS = "-D warnings" }
+  $ cargo doc --workspace --locked --no-deps {{features}}
+
+step test-unit [crate] (clippy):
+  matrix:
+    axes:
+      features:
+        default = ""
+        no-default = "--no-default-features"
+        run = "--no-default-features --features run"
+  $ cargo test --workspace --locked --lib --bins {{features}}
+
+step test-doc [crate, ./README.md] (clippy):
+  $ cargo test --workspace --locked --doc
+
+step test-core [
+  core,
+  ./crates/machine/tests/{{suite}}.rs,
+  ./crates/machine/tests/factory/**,
+  ./docs/guide.md,
+] (clippy):
+  matrix:
+    axes:
+      suite = [core, parse, layout]
+  $ cargo test --workspace --locked --no-default-features --test {{suite}}
+
+step test-conformance [core, ./crates/machine/tests/conformance.rs, ./conformance/**] (clippy):
+  $ cargo test --workspace --locked --no-default-features --test conformance
+
+step test-language [
+  core,
+  run-src,
+  ./crates/machine/tests/language.rs,
+  ./crates/machine/tests/factory/**,
+] (clippy):
+  $ cargo test --workspace --locked --no-default-features --features run --test language
+
+step test-run [crate, ./crates/machine/tests/run.rs] (clippy):
+  matrix:
+    axes:
+      features = { default = "", run = "--no-default-features --features run" }
+  $ cargo test --workspace --locked {{features}} --test run
+
+step test-stress [crate, ./crates/machine/tests/stress.rs] (clippy):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  $ cargo test --workspace --locked {{features}} --test stress
+
+step test-musl [crate, ./crates/machine/tests/**, ./conformance/**, ./docs/guide.md] (clippy):
+  $ rustup target add x86_64-unknown-linux-musl
+  $ cargo test -p x-tangent-lab-machine --target x86_64-unknown-linux-musl --locked
+
+step package [crate, ./README.md, ./LICENSE-MIT, ./LICENSE-APACHE] (clippy):
+  $ rm -rf "${CARGO_TARGET_DIR:-target}/package-verify" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/x-tangent-lab-machine-*
+  $ cargo package --workspace --target-dir "${CARGO_TARGET_DIR:-target}/package-verify"
+
+# Heavy release and soak steps: run on a PR when their own files change,
+# and unconditionally on `main` (`--everything`) or via `--only @deep`.
+step test-release [] (clippy):
+  matrix:
+    axes:
+      features = { default = "", no-default = "--no-default-features" }
+  $ cargo test --workspace --locked --release {{features}}
+
+step test-stress-heavy [./crates/machine/tests/stress.rs] (@checks, test-release):
+  $ cargo test --workspace --locked --release --test stress -- --ignored --nocapture
+
+step bench [./crates/machine/tests/bench.rs] (@checks, @deep):
+  $ cargo test --workspace --locked --release --test bench -- --ignored --nocapture --test-threads=1
