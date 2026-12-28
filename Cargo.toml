@@ -14,7 +14,7 @@ repository = "https://github.com/x-tangent-lab/machine"
 
 # The one place for the version of each dependency.
 [workspace.dependencies]
-clic = { package = "x-tangent-lab-clic", version = "0.1.0", default-features = false }
+clic = { package = "x-tangent-lab-clic", version = "0.1.2", default-features = false }
 humantime-serde = "1.1.1"
 serde = "1.0.230"
 serde_json = "1.0.157"

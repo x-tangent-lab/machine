@@ -186,9 +186,9 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "x-tangent-lab-clic"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20c06f95929d93571281d9d197580fbbe79b14c820962002cc9ffb0ac4b95ad0"
+checksum = "053e84c57163fbdd69082420d6e1bf763c23d40b833124b3ccfa9fe6f8c9c6b4"
 dependencies = [
  "toml",
  "x-tangent-lab-clic-derive",
@@ -197,18 +197,18 @@ dependencies = [
 
 [[package]]
 name = "x-tangent-lab-clic-derive"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35d6aa2379ba45c7171ccc8e855d0b25e688bc88e6747ef01e209c7feeafeeba"
+checksum = "4271b2a639eda1a2623f102709c22692b29d3833ff789875d8070dba136eaefa"
 dependencies = [
  "x-tangent-lab-clic-syntax",
 ]
 
 [[package]]
 name = "x-tangent-lab-clic-syntax"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab0becc2984f96e5cda8f67ae840db2c27b4d524cc10a2bc9c737ab1c3a5d2fc"
+checksum = "f3d74a5548340ac73d3d64931ddebb573028a0472e8efdb16801ecaab5446953"
 
 [[package]]
 name = "x-tangent-lab-machine"
